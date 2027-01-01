@@ -449,3 +449,102 @@ class StaticRouteCreate(BaseModel):
         if not self.gateway and not self.device:
             raise ValueError("Informe ao menos um Gateway ou uma Interface de saída.")
         return self
+
+
+ZONE_ROLES = ("WAN1", "WAN2", "LAN", "LAN_BACKUP")
+
+
+class ZonePortConfig(BaseModel):
+    role: Literal["WAN1", "WAN2", "LAN", "LAN_BACKUP"]
+    interface: Optional[str] = None
+    mode: Literal["dhcp", "static", "manual"] = "dhcp"
+    address: Optional[str] = None
+    gateway: Optional[str] = None
+    metric: Optional[int] = Field(default=None, ge=1, le=9999)
+    description: Optional[str] = None
+
+    @field_validator("interface")
+    @classmethod
+    def check_iface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return cleaned
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        try:
+            iface_ip = ipaddress.IPv4Interface(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Endereço IP/máscara inválido (ex: 10.10.20.1/24): '{value}'") from exc
+        return str(iface_ip)
+
+    @field_validator("gateway")
+    @classmethod
+    def check_gw(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"Gateway IPv4 inválido: '{value}'") from exc
+
+    @field_validator("description")
+    @classmethod
+    def check_desc(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip()[:80]
+
+    @model_validator(mode="after")
+    def check_static_fields(self) -> "ZonePortConfig":
+        if self.interface and self.mode == "static" and not self.address:
+            raise ValueError(f"Porta {self.role} em modo estático exige um endereço IP/CIDR (ex: 10.10.20.1/24).")
+        return self
+
+
+class FailoverConfig(BaseModel):
+    enabled: bool = False
+    check_host: str = "1.1.1.1"
+    interval_seconds: int = Field(default=15, ge=5, le=300)
+    failback: bool = True
+
+    @field_validator("check_host")
+    @classmethod
+    def check_target(cls, value: str) -> str:
+        cleaned = value.strip()
+        try:
+            return str(ipaddress.IPv4Address(cleaned))
+        except ValueError as exc:
+            raise ValueError(f"IP de monitoramento inválido: '{value}'") from exc
+
+
+class ZonesApplyRequest(BaseModel):
+    ports: list[ZonePortConfig]
+    allow_lan_to_backup: bool = True
+    apply_network: bool = True
+    apply_firewall_rules: bool = True
+    failover: FailoverConfig = Field(default_factory=FailoverConfig)
+
+    @model_validator(mode="after")
+    def check_unique_roles_and_interfaces(self) -> "ZonesApplyRequest":
+        seen_roles: set[str] = set()
+        seen_ifaces: set[str] = set()
+        for p in self.ports:
+            if p.role in seen_roles:
+                raise ValueError(f"Papel duplicado na configuração: {p.role}")
+            seen_roles.add(p.role)
+            if p.interface:
+                if p.interface in seen_ifaces:
+                    raise ValueError(
+                        f"A interface '{p.interface}' foi atribuída a mais de uma porta."
+                    )
+                seen_ifaces.add(p.interface)
+        return self
+

@@ -68,6 +68,10 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           <span>Visão Geral</span>
         </button>
+        <button class="nav-item" data-view="zones" id="nav-zones">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/></svg>
+          <span>Portas &amp; Zonas</span>
+        </button>
         <button class="nav-item" data-view="rules" id="nav-rules">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span>Regras IPTables</span>
@@ -188,8 +192,8 @@
 
             <section class="panel">
               <div class="panel-header">
-                <h2>Interfaces de Rede</h2>
-                <button class="btn btn-ghost btn-xs" data-goto="network">Ver Rotas e Conntrack</button>
+                <h2>Portas &amp; Zonas (2 WAN · LAN · Backup)</h2>
+                <button class="btn btn-ghost btn-xs" data-goto="zones">Configurar 4 Portas</button>
               </div>
               <div id="overview-interfaces" class="compact-list"></div>
             </section>
@@ -214,6 +218,75 @@
               </table>
             </div>
           </section>
+        </section>
+
+        <!-- VIEW: ZONES (4 PORTS: WAN1, WAN2, LAN, LAN_BACKUP) -->
+        <section id="view-zones" class="view hidden">
+          <form id="zones-form" class="form-stack">
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Mapeamento das 4 Portas (2 WAN · LAN · Backup LAN)</h2>
+                  <p class="panel-subtitle">Use a detecção automática ou atribua manualmente cada placa de rede da VM Debian ao seu papel.</p>
+                </div>
+                <div class="action-row">
+                  <button type="button" id="btn-zones-autodetect" class="btn btn-secondary btn-sm">Auto-Detectar Portas</button>
+                  <button type="submit" id="btn-zones-apply" class="btn btn-primary btn-sm">Salvar e Aplicar Portas</button>
+                </div>
+              </div>
+
+              <div id="zones-cards-grid" class="zones-grid"></div>
+
+              <div class="zones-options">
+                <label class="checkbox-row">
+                  <input id="zones-apply-network" type="checkbox" checked />
+                  <span>Aplicar IPs/rotas agora e persistir em <code>/etc/network/interfaces.d/99-fw-zones</code></span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="zones-apply-firewall" type="checkbox" checked />
+                  <span>Aplicar NAT (<code>MASQUERADE</code>) em WAN1/WAN2 e regras stateful <code>FORWARD</code> para LAN e LAN Backup</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="zones-allow-lan-backup" type="checkbox" checked />
+                  <span>Permitir comunicação entre <code>LAN</code> e <code>LAN Backup</code></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Failover Automático Dual-WAN (WAN1 → WAN2)</h2>
+                  <p class="panel-subtitle">Monitora a conectividade dos dois links WAN e alterna a rota padrão automaticamente em caso de queda.</p>
+                </div>
+                <button type="button" id="btn-failover-check" class="btn btn-secondary btn-sm">Testar Links WAN Agora</button>
+              </div>
+
+              <div class="form-row-3">
+                <div class="field">
+                  <label class="switch-control">
+                    <input type="checkbox" id="failover-enabled" />
+                    <span>Ativar Failover Dual-WAN</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="failover-check-host">IP de Monitoramento (ping)</label>
+                  <input id="failover-check-host" type="text" value="1.1.1.1" placeholder="1.1.1.1" />
+                </div>
+                <div class="field">
+                  <label for="failover-interval">Intervalo (segundos)</label>
+                  <input id="failover-interval" type="number" min="5" max="300" value="15" />
+                </div>
+              </div>
+
+              <label class="checkbox-row mt-md">
+                <input id="failover-failback" type="checkbox" checked />
+                <span>Retornar automaticamente para <code>WAN1</code> assim que o link principal voltar (failback)</span>
+              </label>
+
+              <div id="failover-live-grid" class="split-grid mt-md"></div>
+            </div>
+          </form>
         </section>
 
         <!-- VIEW: RULES -->

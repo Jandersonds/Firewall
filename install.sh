@@ -119,6 +119,25 @@ fi
 EOF
 chmod +x "${RESTORE_HELPER}"
 
+# Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
+"${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true
+import sys
+sys.path.insert(0, "/opt/fw")
+from app.config import load_settings
+from app.network_manager import NetworkManager
+from app.iptables_manager import IptablesManager
+from app.zones_manager import ZonesManager
+
+cfg = load_settings()
+net = NetworkManager(cfg)
+fw = IptablesManager(cfg, net)
+zm = ZonesManager(cfg, net, fw)
+data = zm.ensure_initial_config()
+print("      Mapeamento inicial de portas (/etc/fw/interfaces.json):")
+for p in data.get("ports", []):
+    print(f"        - {p['role']:10s} -> {p.get('interface') or 'não atribuída'} ({p.get('mode')})")
+PYEOF
+
 # 6. Instalar e iniciar serviço systemd
 echo "[6/6] Instalando serviço systemd (fw.service)..."
 mkdir -p /etc/systemd/system

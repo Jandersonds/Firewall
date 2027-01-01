@@ -6,6 +6,11 @@ Servidor web completo e aberto para gerenciamento de firewall **IPTables** em **
 
 ## Funcionalidades
 
+- **Gerenciamento de 4 Portas & Zonas (`WAN1`, `WAN2`, `LAN`, `LAN_BACKUP`)**:
+  - **Auto-detecção** das 4 placas de rede da VM ou atribuição manual de qual interface será **WAN 1**, **WAN 2**, **LAN** e **LAN Backup** direto no painel web.
+  - Configuração de **DHCP** ou **IP Estático (CIDR)** + Gateway e Métrica persistida em `/etc/network/interfaces.d/99-fw-zones` e `/etc/fw/interfaces.json`.
+  - Geração automática de **NAT (`MASQUERADE`) nas 2 WANs** e regras stateful `FORWARD` para **LAN** e **LAN Backup** (com controle de comunicação entre LAN e Backup LAN).
+  - **Failover Automático Dual-WAN (`WAN1 → WAN2`)**: monitora a conectividade dos links via `ping` e alterna a rota padrão automaticamente em caso de queda (com opção de retorno automático / failback).
 - **Tabelas completas do IPTables**: gerenciamento completo de `filter`, `nat` e `mangle`, políticas padrão (`ACCEPT`/`DROP`), chains customizadas, reordenação de regras e contadores de pacotes/bytes em tempo real.
 - **Assistente de NAT & Port Forwarding**:
   - **DNAT (Port Forwarding)** em `nat/PREROUTING` com criação automática da regra correspondente em `filter/FORWARD`.
@@ -27,7 +32,7 @@ Servidor web completo e aberto para gerenciamento de firewall **IPTables** em **
 
 ## Instalação Rápida na VM Debian (GNS3 QEMU ou Servidor Real)
 
-Dentro da VM **Debian 12/13** (ou Ubuntu), execute:
+Dentro da VM **Debian 12/13** (ou Ubuntu) com **4 placas de rede**, execute:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
@@ -41,7 +46,7 @@ O instalador [`install.sh`](./install.sh) realiza toda a configuração automati
 2. Desativa `ufw` ou `firewalld` (caso instalados) para evitar conflitos.
 3. Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-fw.conf`.
 4. Instala o servidor web em `/opt/fw` com ambiente virtual Python isolado (`.venv`).
-5. Cria `/etc/fw/fw.env` (preservando suas credenciais em atualizações futuras).
+5. Cria `/etc/fw/fw.env` e auto-detecta o mapeamento inicial das 4 portas em `/etc/fw/interfaces.json`.
 6. Configura, habilita e inicia o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
 
 Acesse o console web pelo navegador em:
@@ -51,11 +56,11 @@ http://<IP_DA_VM>:8080
 
 ---
 
-## Guia Completo para GNS3 (VM QEMU + Interfaces WAN/LAN/DMZ)
+## Guia Completo para GNS3 (VM QEMU com 4 Portas: 2 WAN · LAN · Backup LAN)
 
 Consulte [`gns3/GNS3_VM_SETUP.md`](./gns3/GNS3_VM_SETUP.md) para:
-- Criar a VM Debian no GNS3 QEMU com 4 interfaces VirtIO (`ens3` WAN, `ens4` LAN, `ens5` DMZ, `ens6` MGMT).
-- Configurar `/etc/network/interfaces` para múltiplas zonas de rede.
+- Criar a VM Debian no GNS3 QEMU com 4 interfaces VirtIO (`ens3` WAN1, `ens4` WAN2, `ens5` LAN, `ens6` LAN Backup).
+- Configurar as 4 portas (DHCP/Estático) e o **Failover Dual-WAN** diretamente pelo painel web.
 - Usar provisionamento automático via `cloud-init` com [`gns3/user-data.yaml`](./gns3/user-data.yaml).
 
 ---

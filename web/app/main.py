@@ -33,8 +33,10 @@ from .models import (
     RuleMoveRequest,
     SnapshotCreate,
     StaticRouteCreate,
+    ZonesApplyRequest,
 )
 from .network_manager import NetworkError, NetworkManager
+from .zones_manager import ZonesManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -43,10 +45,12 @@ def create_app(
     settings: Optional[Settings] = None,
     iptables_manager: Optional[IptablesManager] = None,
     network_manager: Optional[NetworkManager] = None,
+    zones_manager: Optional[ZonesManager] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
     fw = iptables_manager or IptablesManager(cfg, net)
+    zones = zones_manager or ZonesManager(cfg, net, fw)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -58,6 +62,15 @@ def create_app(
     app.state.settings = cfg
     app.state.network = net
     app.state.firewall = fw
+    app.state.zones = zones
+
+    # Start background Dual-WAN failover watcher if previously enabled in persisted config
+    try:
+        saved_zones = zones.load_config()
+        if saved_zones.get("failover", {}).get("enabled"):
+            zones.start_failover_monitor()
+    except Exception:
+        pass
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -129,9 +142,47 @@ def create_app(
                 "firewall": fw.get_overview(),
                 "system": net.get_system_info(),
                 "interfaces": net.get_interfaces(),
+                "zones": zones.get_zones_status(),
                 "recent_audit": fw.get_audit_log(limit=12),
             }
         except (IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # --- 4-Port Zones (WAN1, WAN2, LAN, LAN_BACKUP) & Dual-WAN Failover ---
+
+    @app.get("/api/zones")
+    def get_zones(user: str = require_user):
+        try:
+            return zones.get_zones_status()
+        except NetworkError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/zones/autodetect")
+    def autodetect_zones(user: str = require_user):
+        try:
+            detected = zones.auto_detect_config()
+            return {
+                **detected,
+                "available_interfaces": zones._detect_candidate_interfaces(),
+            }
+        except NetworkError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/zones")
+    def apply_zones(body: ZonesApplyRequest, user: str = require_user):
+        try:
+            return zones.apply_zones(body, actor=user)
+        except (IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/zones/failover/check")
+    def check_failover(
+        apply_switch: bool = Query(default=False),
+        user: str = require_user,
+    ):
+        try:
+            return zones.check_wans_once(apply_failover_switch=apply_switch)
+        except NetworkError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/tables/{table}")

@@ -10,45 +10,18 @@ Usar uma **VM Debian (12 Bookworm ou 13 Trixie)** no GNS3 QEMU entrega um applia
 2. No GNS3: **Edit → Preferences → QEMU → QEMU VMs → New**.
    - **Name**: `FW-Debian`
    - **RAM**: `512 MB` a `1024 MB`
-   - **Network adapters**: `4` (tipo `VirtIO-net-pci` — `ens3` = WAN, `ens4` = LAN, `ens5` = DMZ, `ens6` = MGMT)
+   - **Network adapters**: `4` (tipo `VirtIO-net-pci`):
+     - `ens3` → **WAN1** (Link Principal)
+     - `ens4` → **WAN2** (Link Secundário / Failover)
+     - `ens5` → **LAN** (Rede Interna Principal — padrão `10.10.20.1/24`)
+     - `ens6` → **LAN_BACKUP** (Rede Interna Backup / Gerência — padrão `10.10.30.1/24`)
    - **Console type**: `vnc` (durante a instalação pela ISO) ou `telnet` (serial)
-3. Conecte a primeira interface (`ens3` / WAN) em um nó **NAT** ou **Cloud** do GNS3 para ter acesso à internet durante a instalação.
+3. Conecte a primeira interface (`ens3` / WAN1) em um nó **NAT** ou **Cloud** do GNS3 para ter acesso à internet durante a instalação.
 4. Na instalação do Debian Netinst, selecione apenas **SSH server** e **Standard system utilities** (sem ambiente gráfico, deixando a VM bem enxuta).
 
 ---
 
-## 2. Configurar as interfaces de rede no Debian (WAN / LAN / DMZ)
-
-Edite `/etc/network/interfaces` na VM Debian conforme a sua topologia no GNS3:
-
-```text
-auto lo
-iface lo inet loopback
-
-# WAN (conectada ao NAT/Cloud do GNS3 ou roteador de borda)
-auto ens3
-iface ens3 inet dhcp
-
-# LAN Interna
-auto ens4
-iface ens4 inet static
-    address 10.10.20.1/24
-
-# DMZ (opcional)
-auto ens5
-iface ens5 inet static
-    address 10.10.30.1/24
-```
-
-Aplique a rede:
-```bash
-sudo systemctl restart networking
-ip -br addr
-```
-
----
-
-## 3. Baixar e instalar tudo automaticamente
+## 2. Baixar e instalar tudo automaticamente
 
 Dentro da VM Debian, execute:
 
@@ -64,26 +37,25 @@ O script [`install.sh`](../install.sh) configura automaticamente:
 - Desativa `ufw` ou `firewalld` se estiverem instalados para evitar conflito.
 - Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-fw.conf`.
 - Instala o servidor web em `/opt/fw` com ambiente virtual Python isolado (`.venv`).
+- Faz a **auto-detecção inicial das 4 portas** (`WAN1`, `WAN2`, `LAN`, `LAN_BACKUP`) em `/etc/fw/interfaces.json`.
 - Cria e habilita o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
 
 ---
 
-## 4. Acessar o painel web e configurar a rede
+## 3. Configurar as 4 Portas (2 WAN · LAN · Backup LAN) direto pelo Painel Web
 
-Abra no navegador (de uma máquina na LAN, ou do seu host se a VM estiver conectada na Cloud/Host-Only do GNS3):
+Não precisa editar arquivos na mão! Abra no navegador:
 
 ```text
 http://<IP_DA_VM_DEBIAN>:8080
 ```
 
-- **Usuário padrão**: `admin`
-- **Senha padrão**: a que você definiu em `FIREWALL_PASSWORD` (ou `firewall123` se omitida).
-
-No painel, você já pode:
-1. Ir em **Templates** → **Roteador / Firewall de Borda (WAN ↔ LAN)**, selecionar `ens3` (WAN) e `ens4` (LAN `10.10.20.0/24`) e aplicar com 1 clique.
-2. Ir em **NAT & Port Forward** para publicar servidores internos da LAN/DMZ.
-3. Ir em **Auditoria** para acompanhar ao vivo os pacotes registrados por regras `-j LOG` direto do kernel da VM Debian.
-4. Clicar em **Salvar Regras** para persistir tudo em `/etc/fw/rules.v4` entre reinicializações.
+1. Faça login (`admin` / sua senha) e vá em **Portas & Zonas**.
+2. Clique em **Auto-Detectar Portas** ou escolha manualmente qual placa (`ens3`, `ens4`, `ens5`, `ens6`) será **WAN1**, **WAN2**, **LAN** e **LAN_BACKUP**.
+3. Escolha para cada porta **DHCP (Automático)** ou **Estático (IP/CIDR)** + Gateway e Métrica (`WAN1 = 100`, `WAN2 = 200`).
+4. Mantenha marcadas as opções de persistir em `/etc/network/interfaces.d/99-fw-zones` e aplicar automaticamente **NAT (`MASQUERADE`) nas 2 WANs + regras `FORWARD` para LAN e Backup LAN**.
+5. Se quiser redundância automática entre os 2 links, ative **Failover Automático Dual-WAN (WAN1 → WAN2)** e clique em **Salvar e Aplicar Portas**.
+6. Por fim, clique em **Salvar Regras** no topo para gravar tudo em `/etc/fw/rules.v4`.
 
 ---
 

@@ -9,6 +9,7 @@
 
   const VIEW_TITLES = {
     overview: "Visão Geral",
+    zones: "Portas & Zonas (2 WAN · LAN · Backup)",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
@@ -210,6 +211,7 @@
   async function loadView(viewName) {
     try {
       if (viewName === "overview") await renderOverview();
+      else if (viewName === "zones") await renderZonesView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -276,20 +278,49 @@
       )
       .join("");
 
-    // Interfaces box
+    // 4-Port Zones box on Overview
     const ifaceEl = $("overview-interfaces");
-    ifaceEl.innerHTML = data.interfaces
-      .map(
-        (i) => `
-      <div class="list-row">
-        <div class="list-row-meta">
-          <strong class="mono">${escapeHtml(i.name)}</strong>
-          <span class="list-row-sub mono">${escapeHtml(i.ipv4.join(", ") || "Sem IPv4")}</span>
-        </div>
-        <span class="badge ${i.state === "UP" ? "badge-accept" : "badge-neutral"}">${escapeHtml(i.state)}</span>
-      </div>`
-      )
-      .join("");
+    const zonePorts = data.zones?.ports || [];
+    if (zonePorts.length) {
+      ifaceEl.innerHTML = zonePorts
+        .map((p) => {
+          const roleClass = p.role.startsWith("WAN") ? "badge-nat" : "badge-accept";
+          const ipText = p.live_ipv4?.length
+            ? p.live_ipv4.join(", ")
+            : p.address || (p.mode === "dhcp" ? "DHCP" : "Não configurada");
+          const stateClass =
+            p.live_state === "UP"
+              ? "badge-accept"
+              : p.live_state === "UNASSIGNED"
+              ? "badge-neutral"
+              : "badge-reject";
+          return `
+        <div class="list-row">
+          <div class="list-row-meta">
+            <div>
+              <span class="badge ${roleClass}">${escapeHtml(p.role)}</span>
+              <strong class="mono">${escapeHtml(p.interface || "Sem placa")}</strong>
+            </div>
+            <span class="list-row-sub mono">${escapeHtml(ipText)}</span>
+          </div>
+          <span class="badge ${stateClass}">${escapeHtml(p.live_state)}</span>
+        </div>`;
+        })
+        .join("");
+    } else {
+      ifaceEl.innerHTML = data.interfaces
+        .map(
+          (i) => `
+        <div class="list-row">
+          <div class="list-row-meta">
+            <strong class="mono">${escapeHtml(i.name)}</strong>
+            <span class="list-row-sub mono">${escapeHtml(i.ipv4.join(", ") || "Sem IPv4")}</span>
+          </div>
+          <span class="badge ${i.state === "UP" ? "badge-accept" : "badge-neutral"}">${escapeHtml(i.state)}</span>
+        </div>`
+        )
+        .join("");
+    }
 
     // Audit preview
     const auditBody = $("overview-audit-body");
@@ -308,6 +339,165 @@
         )
         .join("");
     }
+  }
+
+  // --- View: 4-Port Zones (WAN1, WAN2, LAN, LAN_BACKUP) ---
+
+  function drawZonesCards(ports, availableIfaces) {
+    const grid = $("zones-cards-grid");
+    const ifaceOptions = (selected) => {
+      const opts = [`<option value="">Não atribuída</option>`];
+      (availableIfaces || []).forEach((iface) => {
+        const ips = iface.ipv4?.length ? ` · ${iface.ipv4[0]}` : "";
+        const sel = iface.name === selected ? "selected" : "";
+        opts.push(
+          `<option value="${escapeHtml(iface.name)}" ${sel}>${escapeHtml(iface.name)} (${escapeHtml(iface.state)}${escapeHtml(ips)})</option>`
+        );
+      });
+      if (selected && !(availableIfaces || []).some((i) => i.name === selected)) {
+        opts.push(`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} (offline)</option>`);
+      }
+      return opts.join("");
+    };
+
+    grid.innerHTML = ports
+      .map((p) => {
+        const isWan = p.role === "WAN1" || p.role === "WAN2";
+        const roleBadge = isWan ? "badge-nat" : "badge-accept";
+        const stateBadge =
+          p.live_state === "UP"
+            ? "badge-accept"
+            : p.live_state === "UNASSIGNED"
+            ? "badge-neutral"
+            : "badge-reject";
+        const isStatic = p.mode === "static";
+        return `
+        <article class="zone-card" data-zone-role="${escapeHtml(p.role)}">
+          <div class="zone-card-head">
+            <div>
+              <h3 class="zone-card-title"><span class="badge ${roleBadge}">${escapeHtml(p.role)}</span> ${escapeHtml(p.label || p.role)}</h3>
+              <p class="zone-card-desc">${escapeHtml(p.description || "")}</p>
+            </div>
+            <span class="badge ${stateBadge}">${escapeHtml(p.live_state || "—")}</span>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field">
+              <label>Placa de Rede</label>
+              <select class="zone-iface">${ifaceOptions(p.interface)}</select>
+            </div>
+            <div class="field">
+              <label>Modo de Endereçamento</label>
+              <select class="zone-mode">
+                <option value="dhcp" ${p.mode === "dhcp" ? "selected" : ""}>DHCP (Automático)</option>
+                <option value="static" ${p.mode === "static" ? "selected" : ""}>Estático (IP/CIDR)</option>
+                <option value="manual" ${p.mode === "manual" ? "selected" : ""}>Manual (gerenciar pelo SO)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="field">
+              <label>IP / Máscara (CIDR)</label>
+              <input class="zone-address mono" type="text" value="${escapeHtml(p.address || "")}" placeholder="${isWan ? "Ex: 200.10.10.2/30" : p.role === "LAN" ? "10.10.20.1/24" : "10.10.30.1/24"}" ${isStatic ? "" : "disabled"} />
+            </div>
+            <div class="field">
+              <label>${isWan ? "Gateway (opcional no DHCP)" : "Gateway (opcional)"}</label>
+              <input class="zone-gateway mono" type="text" value="${escapeHtml(p.gateway || "")}" placeholder="${isWan ? "Ex: 200.10.10.1" : "Deixe vazio na LAN"}" />
+            </div>
+          </div>
+
+          ${
+            isWan
+              ? `<div class="field">
+                  <label>Métrica da Rota Padrão (menor = maior prioridade)</label>
+                  <input class="zone-metric mono" type="number" min="1" max="9999" value="${escapeHtml(p.metric ?? (p.role === "WAN1" ? 100 : 200))}" />
+                </div>`
+              : `<input class="zone-metric" type="hidden" value="" />`
+          }
+
+          <div class="zone-live-meta mono">
+            <span>IP atual: ${escapeHtml(p.live_ipv4?.join(", ") || "—")}</span>
+            ${p.live_gateway ? `<span>GW: ${escapeHtml(p.live_gateway)}</span>` : ""}
+            ${p.live_mac ? `<span>MAC: ${escapeHtml(p.live_mac)}</span>` : ""}
+          </div>
+        </article>`;
+      })
+      .join("");
+  }
+
+  function drawFailoverLive(foState) {
+    const container = $("failover-live-grid");
+    const wans = foState?.wans || {};
+    const active = foState?.active_wan;
+    container.innerHTML = ["WAN1", "WAN2"]
+      .map((role) => {
+        const w = wans[role] || { status: "unknown", interface: null, gateway: null, latency_ms: null };
+        const stClass =
+          w.status === "online"
+            ? "badge-accept"
+            : w.status === "offline"
+            ? "badge-drop"
+            : "badge-neutral";
+        const isActive = active === role;
+        return `
+        <div class="wan-health-card">
+          <div class="list-row-meta">
+            <div>
+              <strong class="mono">${role}</strong>
+              <span class="mono list-row-sub">${escapeHtml(w.interface || "não atribuída")}</span>
+              ${isActive ? `<span class="badge badge-nat">LINK ATIVO</span>` : ""}
+            </div>
+            <span class="list-row-sub mono">
+              ${w.gateway ? `GW ${escapeHtml(w.gateway)}` : "Sem gateway"}
+              ${w.latency_ms != null ? ` · ${w.latency_ms} ms` : ""}
+            </span>
+          </div>
+          <span class="badge ${stClass}">${escapeHtml(String(w.status || "unknown").toUpperCase())}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  async function renderZonesView() {
+    const data = await api("/api/zones");
+    drawZonesCards(data.ports, data.available_interfaces);
+    $("zones-allow-lan-backup").checked = Boolean(data.allow_lan_to_backup);
+    const fo = data.failover || {};
+    $("failover-enabled").checked = Boolean(fo.enabled);
+    $("failover-check-host").value = fo.check_host || "1.1.1.1";
+    $("failover-interval").value = fo.interval_seconds || 15;
+    $("failover-failback").checked = fo.failback !== false;
+    drawFailoverLive(data.failover_state);
+  }
+
+  function collectZonesPayload() {
+    const cards = [...document.querySelectorAll(".zone-card")];
+    const ports = cards.map((card) => {
+      const role = card.dataset.zoneRole;
+      const mode = card.querySelector(".zone-mode").value;
+      const metricRaw = card.querySelector(".zone-metric").value.trim();
+      return {
+        role,
+        interface: card.querySelector(".zone-iface").value || null,
+        mode,
+        address: mode === "static" ? card.querySelector(".zone-address").value.trim() || null : null,
+        gateway: card.querySelector(".zone-gateway").value.trim() || null,
+        metric: metricRaw ? Number(metricRaw) : null,
+      };
+    });
+    return {
+      ports,
+      allow_lan_to_backup: $("zones-allow-lan-backup").checked,
+      apply_network: $("zones-apply-network").checked,
+      apply_firewall_rules: $("zones-apply-firewall").checked,
+      failover: {
+        enabled: $("failover-enabled").checked,
+        check_host: $("failover-check-host").value.trim() || "1.1.1.1",
+        interval_seconds: Number($("failover-interval").value || 15),
+        failback: $("failover-failback").checked,
+      },
+    };
   }
 
   // --- View: Rules ---
@@ -1142,6 +1332,73 @@
 
     $("btn-refresh-audit").addEventListener("click", renderAuditView);
     $("btn-refresh-klogs").addEventListener("click", renderAuditView);
+
+    // 4-Port Zones & Dual-WAN Failover events
+    $("zones-cards-grid").addEventListener("change", (e) => {
+      if (e.target.classList.contains("zone-mode")) {
+        const card = e.target.closest(".zone-card");
+        const addrInput = card.querySelector(".zone-address");
+        addrInput.disabled = e.target.value !== "static";
+      }
+    });
+
+    $("btn-zones-autodetect").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/zones/autodetect", { method: "POST" });
+        const enriched = res.ports.map((p) => {
+          const live = (res.available_interfaces || []).find((i) => i.name === p.interface);
+          return {
+            ...p,
+            live_state: live ? live.state : "UNASSIGNED",
+            live_ipv4: live ? live.ipv4 : [],
+            live_mac: live ? live.mac : "",
+          };
+        });
+        drawZonesCards(enriched, res.available_interfaces);
+        toast("4 portas detectadas automaticamente. Revise e clique em 'Salvar e Aplicar Portas'.", "info");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("zones-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const payload = collectZonesPayload();
+        const res = await api("/api/zones", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        const rulesMsg = res.firewall_commands?.length
+          ? ` (${res.firewall_commands.length} regras NAT/FORWARD aplicadas)`
+          : "";
+        toast(`Configuração das 4 portas salva e aplicada${rulesMsg}.`, "success");
+        await renderZonesView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-failover-check").addEventListener("click", async () => {
+      const btn = $("btn-failover-check");
+      btn.disabled = true;
+      btn.textContent = "Testando...";
+      try {
+        const foState = await api("/api/zones/failover/check?apply_switch=true", { method: "POST" });
+        drawFailoverLive(foState);
+        toast(
+          foState.active_wan
+            ? `Teste concluído — Link ativo: ${foState.active_wan}.`
+            : "Teste concluído — Nenhum link WAN respondeu ao ping.",
+          foState.active_wan ? "success" : "info"
+        );
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Testar Links WAN Agora";
+      }
+    });
 
     // Delegated clicks for dynamic elements
     document.body.addEventListener("click", async (e) => {

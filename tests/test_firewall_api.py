@@ -248,3 +248,80 @@ def test_kernel_log_parser_extracts_iptables_log_entries(tmp_path: Path):
     assert entry["proto"] == "TCP"
     assert entry["dpt"] == "22"
 
+
+def test_zones_autodetect_render_and_dual_wan_failover(tmp_path: Path):
+    from app.models import FailoverConfig, ZonePortConfig, ZonesApplyRequest
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_interfaces.return_value = [
+        {"name": "lo", "state": "UNKNOWN", "mtu": 65536, "mac": "", "flags": [], "ipv4": ["127.0.0.1/8"], "ipv6": []},
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:01", "flags": [], "ipv4": ["192.168.122.10/24"], "ipv6": []},
+        {"name": "ens4", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:02", "flags": [], "ipv4": ["192.168.123.10/24"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:03", "flags": [], "ipv4": [], "ipv6": []},
+        {"name": "ens6", "state": "DOWN", "mtu": 1500, "mac": "52:54:00:00:00:04", "flags": [], "ipv4": [], "ipv6": []},
+    ]
+    net.get_routes.return_value = [
+        {"dst": "default", "gateway": "192.168.122.1", "dev": "ens3", "protocol": "dhcp", "scope": "", "prefsrc": "", "metric": 100},
+        {"dst": "default", "gateway": "192.168.123.1", "dev": "ens4", "protocol": "dhcp", "scope": "", "prefsrc": "", "metric": 200},
+    ]
+    fw = IptablesManager(cfg, net)
+    zm = ZonesManager(cfg, net, fw)
+
+    # 1. Auto-detect maps 4 NICs in order: ens3=WAN1, ens4=WAN2, ens5=LAN, ens6=LAN_BACKUP
+    detected = zm.auto_detect_config()
+    mapping = {p["role"]: p["interface"] for p in detected["ports"]}
+    assert mapping == {"WAN1": "ens3", "WAN2": "ens4", "LAN": "ens5", "LAN_BACKUP": "ens6"}
+
+    # 2. Duplicate interface assignment is rejected by Pydantic
+    with pytest.raises(ValueError):
+        ZonesApplyRequest(
+            ports=[
+                ZonePortConfig(role="WAN1", interface="ens3", mode="dhcp"),
+                ZonePortConfig(role="WAN2", interface="ens3", mode="dhcp"),
+            ]
+        )
+
+    # 3. Debian /etc/network/interfaces.d rendering includes metrics & static CIDRs
+    ports = [
+        ZonePortConfig(role="WAN1", interface="ens3", mode="dhcp", metric=100),
+        ZonePortConfig(role="WAN2", interface="ens4", mode="static", address="200.10.10.2/30", gateway="200.10.10.1", metric=200),
+        ZonePortConfig(role="LAN", interface="ens5", mode="static", address="10.10.20.1/24"),
+        ZonePortConfig(role="LAN_BACKUP", interface="ens6", mode="static", address="10.10.30.1/24"),
+    ]
+    rendered = zm.render_debian_interfaces(ports)
+    assert "iface ens3 inet dhcp" in rendered
+    assert "metric 100" in rendered
+    assert "address 200.10.10.2/30" in rendered
+    assert "address 10.10.20.1/24" in rendered
+    assert "address 10.10.30.1/24" in rendered
+
+    # 4. Dual-WAN failover promotes WAN2 when WAN1 ping fails
+    zm.save_config(
+        {
+            "ports": [p.model_dump() for p in ports],
+            "allow_lan_to_backup": True,
+            "failover": FailoverConfig(enabled=True, check_host="1.1.1.1", interval_seconds=10).model_dump(),
+        }
+    )
+    route_cmds: list[list[str]] = []
+
+    def fake_run(args, timeout=8):
+        if args[0] == "ping":
+            iface = args[2]
+            if iface == "ens3":
+                return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="unreachable")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="64 bytes: time=8.4 ms", stderr="")
+        route_cmds.append(args)
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    zm._run = fake_run  # type: ignore[method-assign]
+    fo_state = zm.check_wans_once(apply_failover_switch=True)
+    assert fo_state["active_wan"] == "WAN2"
+    assert fo_state["wans"]["WAN1"]["status"] == "offline"
+    assert fo_state["wans"]["WAN2"]["status"] == "online"
+    assert fo_state["wans"]["WAN2"]["latency_ms"] == 8.4
+    assert any("200.10.10.1" in cmd and "100" in cmd for cmd in route_cmds)
+
+
