@@ -320,6 +320,10 @@ class ProxyManager:
 
     def _write_passwd_file(self, users: list[dict[str, Any]]) -> None:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.settings.data_dir, 0o755)
+        except OSError:
+            pass
         lines: list[str] = []
         for u in users:
             if not u.get("enabled", True):
@@ -342,6 +346,10 @@ class ProxyManager:
         if not domains:
             return None
         self.lists_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.lists_dir, 0o755)
+        except OSError:
+            pass
         target = self.lists_dir / filename
         target.write_text("\n".join(domains) + "\n", encoding="utf-8")
         try:
@@ -355,6 +363,11 @@ class ProxyManager:
     def render_squid_config(self, cfg: dict[str, Any]) -> str:
         """Render a complete, deterministic Squid config and materialize its domain list files."""
         self.lists_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.settings.data_dir, 0o755)
+            os.chmod(self.lists_dir, 0o755)
+        except OSError:
+            pass
         # Clean stale list files before writing fresh ones
         for old in self.lists_dir.glob("*.txt"):
             try:
@@ -382,7 +395,6 @@ class ProxyManager:
             "visible_hostname fw-proxy",
             "forwarded_for delete",
             "via off",
-            "dns_v4_first on",
             f"access_log daemon:{self.access_log_file} squid",
             "",
             "# Portas seguras",
@@ -413,7 +425,7 @@ class ProxyManager:
                     "# Autenticacao basica por login e senha",
                     f"auth_param basic program {ncsa_bin} {self.passwd_file}",
                     "auth_param basic children 5 startup=1 idle=1",
-                    f'auth_param basic realm "{auth_realm}"',
+                    f"auth_param basic realm {auth_realm}",
                     "auth_param basic credentialsttl 2 hours",
                     "acl authenticated proxy_auth REQUIRED",
                 ]
@@ -659,9 +671,9 @@ class ProxyManager:
                 self.firewall._exec_iptables("filter", args)
                 executed.append(f"iptables -t filter {' '.join(args)}")
 
-        # 2. Optional Force Proxy: block direct HTTP/HTTPS (80,443) from LAN/VLAN to WAN so users MUST use proxy auth!
+        # 2. Optional Force Proxy: block direct HTTP/HTTPS (TCP 80,443 + UDP 443 QUIC) from LAN/VLAN to WAN so users MUST use proxy auth!
         if cfg.get("force_proxy_block_direct", False) and local_ifaces and wan_ifaces:
-            # First insert DROP rules for 80,443
+            # First insert DROP rules for TCP 80,443 and UDP 443 (QUIC)
             for lif in local_ifaces:
                 for wif in wan_ifaces:
                     drop_args = [
@@ -688,6 +700,28 @@ class ProxyManager:
                     self.firewall._exec_iptables("filter", drop_args)
                     executed.append(f"iptables -t filter {' '.join(drop_args)}")
 
+                    quic_args = [
+                        "-I",
+                        "FORWARD",
+                        "1",
+                        "-i",
+                        lif,
+                        "-o",
+                        wif,
+                        "-p",
+                        "udp",
+                        "--dport",
+                        "443",
+                        "-m",
+                        "comment",
+                        "--comment",
+                        f"fw-proxy-force-quic-{lif}-{wif}",
+                        "-j",
+                        "DROP",
+                    ]
+                    self.firewall._exec_iptables("filter", quic_args)
+                    executed.append(f"iptables -t filter {' '.join(quic_args)}")
+
             # Insert bypass_ips ABOVE the forced DROP rules so exempt servers still reach 80/443 directly
             for bip in cfg.get("bypass_ips") or []:
                 byp_args = [
@@ -711,6 +745,26 @@ class ProxyManager:
                 ]
                 self.firewall._exec_iptables("filter", byp_args)
                 executed.append(f"iptables -t filter {' '.join(byp_args)}")
+
+                byp_quic_args = [
+                    "-I",
+                    "FORWARD",
+                    "1",
+                    "-s",
+                    bip,
+                    "-p",
+                    "udp",
+                    "--dport",
+                    "443",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    f"fw-proxy-bypass-quic-{bip}",
+                    "-j",
+                    "ACCEPT",
+                ]
+                self.firewall._exec_iptables("filter", byp_quic_args)
+                executed.append(f"iptables -t filter {' '.join(byp_quic_args)}")
 
         return executed
 

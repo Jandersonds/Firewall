@@ -698,6 +698,7 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
 
     conf_text = squid_conf.read_text(encoding="utf-8")
     assert "http_port 3128" in conf_text
+    assert "dns_v4_first" not in conf_text
     assert "acl authenticated proxy_auth REQUIRED" in conf_text
     assert "http_access deny !authenticated" in conf_text
     assert "http_access allow usr_maria usr_maria_allow" in conf_text

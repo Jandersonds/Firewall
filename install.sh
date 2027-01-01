@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 # Instalador completo do FW (Servidor Web IPTables) para Debian / Ubuntu
 # (servidor físico bare-metal ou máquina virtual)
 #
@@ -77,6 +79,7 @@ if [ -d /run/systemd/system ]; then
   fi
 fi
 mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists
+chmod 755 /etc/fw /etc/fw/proxy_lists
 if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf; then
   echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi
@@ -131,6 +134,7 @@ fi
 cat > "${RESTORE_HELPER}" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 RULES_FILE="${FIREWALL_DATA_DIR:-/etc/fw}/rules.v4"
 if [ -s "${RULES_FILE}" ]; then
   echo "[fw] Restaurando regras persistidas de ${RULES_FILE}..."
