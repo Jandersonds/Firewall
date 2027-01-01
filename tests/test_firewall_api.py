@@ -325,3 +325,122 @@ def test_zones_autodetect_render_and_dual_wan_failover(tmp_path: Path):
     assert any("200.10.10.1" in cmd and "100" in cmd for cmd in route_cmds)
 
 
+def test_vlan_validation_render_and_isolation_rules(tmp_path: Path):
+    from app.models import VlanCreate
+    from app.vlan_manager import VlanManager, build_vlan_ifname
+    from app.zones_manager import ZonesManager
+
+    # Validation checks
+    with pytest.raises(ValueError):
+        VlanCreate(parent_interface="ens5.10", vlan_id=20)
+    with pytest.raises(ValueError):
+        VlanCreate(parent_interface="ens5", vlan_id=5000)
+
+    # IFNAMSIZ 15-char fallback
+    assert build_vlan_ifname("ens5", 10) == "ens5.10"
+    assert build_vlan_ifname("enp0s31f6long", 4094) == "vlan4094"
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_interfaces.return_value = [
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens3", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens5", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+
+    vlans = [
+        {
+            "ifname": "ens5.30",
+            "parent_interface": "ens5",
+            "vlan_id": 30,
+            "name": "Visitantes",
+            "address": "10.10.30.1/24",
+            "allow_internet": True,
+            "isolate_internal": True,
+        }
+    ]
+    rendered = vm.render_debian_vlans(vlans)
+    assert "auto ens5.30" in rendered
+    assert "vlan-raw-device ens5" in rendered
+    assert "address 10.10.30.1/24" in rendered
+
+    # Verify sync_firewall_rules emits isolation DROP + ESTABLISHED + WAN1 ACCEPT
+    vm.save_vlans(vlans)
+    executed: list[list[str]] = []
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": []})  # type: ignore[method-assign]
+    fw._get_rule_specs = MagicMock(return_value={"FORWARD": []})  # type: ignore[method-assign]
+    fw._exec_iptables = MagicMock(side_effect=lambda tbl, args: executed.append(args) or "")  # type: ignore[method-assign]
+
+    cmds = vm.sync_firewall_rules(actor="admin")
+    assert len(cmds) == 3
+    assert any("-i" in c and "ens5.30" in c and "-o" in c and "ens5" in c and "DROP" in c for c in executed)
+    assert any("-i" in c and "ens5.30" in c and "-o" in c and "ens3" in c and "ACCEPT" in c for c in executed)
+
+
+def test_vlan_api_endpoints_crud(tmp_path: Path):
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_ip_forward.return_value = True
+    net.set_ip_forward.return_value = True
+    net.get_interfaces.return_value = [
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw._run = MagicMock(  # type: ignore[method-assign]
+        return_value=subprocess.CompletedProcess(args=["iptables"], returncode=0, stdout="", stderr="")
+    )
+    zm = ZonesManager(cfg, net, fw)
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(  # type: ignore[method-assign]
+        return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr="")
+    )
+    vm._write_debian_vlans_file = MagicMock(return_value=["ok"])  # type: ignore[method-assign]
+    vm._ensure_8021q_module = MagicMock()  # type: ignore[method-assign]
+
+    app = create_app(settings=cfg, iptables_manager=fw, network_manager=net, zones_manager=zm, vlan_manager=vm)
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    r_create = client.post(
+        "/api/vlans",
+        json={
+            "parent_interface": "ens5",
+            "vlan_id": 20,
+            "name": "Servidores",
+            "address": "10.10.200.1/24",
+            "allow_internet": True,
+            "isolate_internal": True,
+        },
+    )
+    assert r_create.status_code == 201
+    assert r_create.json()["vlan"]["ifname"] == "ens5.20"
+
+    r_list = client.get("/api/vlans")
+    assert r_list.status_code == 200
+    assert any(v["ifname"] == "ens5.20" for v in r_list.json()["vlans"])
+
+    r_del = client.delete("/api/vlans/ens5.20")
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] == "ens5.20"
+    assert r_del.json()["status"]["vlans"] == []
+
+
+
+

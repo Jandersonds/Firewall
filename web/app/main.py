@@ -33,9 +33,11 @@ from .models import (
     RuleMoveRequest,
     SnapshotCreate,
     StaticRouteCreate,
+    VlanCreate,
     ZonesApplyRequest,
 )
 from .network_manager import NetworkError, NetworkManager
+from .vlan_manager import VlanError, VlanManager
 from .zones_manager import ZonesManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -46,11 +48,13 @@ def create_app(
     iptables_manager: Optional[IptablesManager] = None,
     network_manager: Optional[NetworkManager] = None,
     zones_manager: Optional[ZonesManager] = None,
+    vlan_manager: Optional[VlanManager] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
     fw = iptables_manager or IptablesManager(cfg, net)
     zones = zones_manager or ZonesManager(cfg, net, fw)
+    vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -63,6 +67,7 @@ def create_app(
     app.state.network = net
     app.state.firewall = fw
     app.state.zones = zones
+    app.state.vlans = vlans
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -184,6 +189,37 @@ def create_app(
             return zones.check_wans_once(apply_failover_switch=apply_switch)
         except NetworkError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # --- 802.1Q VLANs ---
+
+    @app.get("/api/vlans")
+    def list_vlans(user: str = require_user):
+        try:
+            return vlans.list_status()
+        except NetworkError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/vlans", status_code=status.HTTP_201_CREATED)
+    def create_vlan(body: VlanCreate, user: str = require_user):
+        try:
+            return vlans.create_vlan(body, actor=user)
+        except (VlanError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/vlans/{ifname}")
+    def delete_vlan(ifname: str, user: str = require_user):
+        try:
+            return vlans.delete_vlan(ifname, actor=user)
+        except (VlanError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vlans/sync-rules")
+    def sync_vlan_rules(user: str = require_user):
+        try:
+            cmds = vlans.sync_firewall_rules(actor=user)
+            return {"commands": cmds, "count": len(cmds)}
+        except (VlanError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/tables/{table}")
     def get_table(table: str, user: str = require_user):

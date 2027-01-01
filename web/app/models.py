@@ -548,3 +548,46 @@ class ZonesApplyRequest(BaseModel):
                 seen_ifaces.add(p.interface)
         return self
 
+
+class VlanCreate(BaseModel):
+    parent_interface: str = Field(..., min_length=1, max_length=15)
+    vlan_id: int = Field(..., ge=1, le=4094)
+    name: Optional[str] = None
+    address: Optional[str] = None
+    allow_internet: bool = True
+    isolate_internal: bool = False
+    apply_firewall_rules: bool = True
+
+    @field_validator("parent_interface")
+    @classmethod
+    def check_parent(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!") or "." in cleaned:
+            raise ValueError(
+                f"Interface pai inválida para VLAN 802.1Q: '{value}' (informe a placa física/trunk, sem ponto)."
+            )
+        return cleaned
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not COMMENT_RE.match(cleaned):
+            raise ValueError("Nome/descrição da VLAN contém caracteres inválidos.")
+        return cleaned[:48]
+
+    @field_validator("address")
+    @classmethod
+    def check_address(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        try:
+            iface_ip = ipaddress.IPv4Interface(cleaned)
+        except ValueError as exc:
+            raise ValueError(f"Endereço IP/máscara inválido (ex: 10.10.50.1/24): '{value}'") from exc
+        return str(iface_ip)
+
+

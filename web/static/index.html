@@ -72,6 +72,10 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/></svg>
           <span>Portas &amp; Zonas</span>
         </button>
+        <button class="nav-item" data-view="vlans" id="nav-vlans">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/></svg>
+          <span>VLANs (802.1Q)</span>
+        </button>
         <button class="nav-item" data-view="rules" id="nav-rules">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span>Regras IPTables</span>
@@ -287,6 +291,90 @@
               <div id="failover-live-grid" class="split-grid mt-md"></div>
             </div>
           </form>
+        </section>
+
+        <!-- VIEW: VLANS (802.1Q) -->
+        <section id="view-vlans" class="view hidden">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Criar Subinterface VLAN (802.1Q)</h2>
+                <p class="panel-subtitle">Adicione múltiplas redes segmentadas sobre uma porta Trunk (ex.: <code>LAN</code>) sem precisar de novas placas físicas.</p>
+              </div>
+              <span class="badge badge-nat">802.1Q Trunk</span>
+            </div>
+
+            <form id="vlan-form" class="form-stack">
+              <div class="form-row-2">
+                <div class="field">
+                  <label for="vlan-parent">Placa Pai (Trunk) *</label>
+                  <select id="vlan-parent" required></select>
+                </div>
+                <div class="field">
+                  <label for="vlan-id">VLAN ID (1–4094) *</label>
+                  <input id="vlan-id" type="number" min="1" max="4094" required placeholder="Ex: 10, 20, 30" value="10" />
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="field">
+                  <label for="vlan-name">Nome / Descrição</label>
+                  <input id="vlan-name" type="text" maxlength="48" placeholder="Ex: Visitantes, Servidores DMZ, IoT" />
+                </div>
+                <div class="field">
+                  <label for="vlan-address">Gateway IP / Máscara (CIDR)</label>
+                  <input id="vlan-address" class="mono" type="text" placeholder="Ex: 10.10.50.1/24 (vazio para L2)" />
+                </div>
+              </div>
+
+              <div class="zones-options">
+                <label class="checkbox-row">
+                  <input id="vlan-allow-internet" type="checkbox" checked />
+                  <span>Liberar acesso à Internet desta VLAN pelas portas <code>WAN1</code> / <code>WAN2</code></span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="vlan-isolate-internal" type="checkbox" />
+                  <span>Isolar de outras redes internas (bloqueia tráfego desta VLAN para <code>LAN</code>, <code>LAN_BACKUP</code> e demais VLANs)</span>
+                </label>
+              </div>
+
+              <div class="cmd-preview">
+                <span class="cmd-preview-label">Prévia da subinterface</span>
+                <code id="vlan-preview" class="mono">Interface: — · Persistência: /etc/network/interfaces.d/99-fw-vlans</code>
+              </div>
+
+              <div class="action-row">
+                <button type="submit" id="btn-vlan-create" class="btn btn-primary">Criar / Aplicar VLAN</button>
+              </div>
+            </form>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>VLANs Ativas (802.1Q)</h2>
+                <p class="panel-subtitle">Persistidas em <code>/etc/network/interfaces.d/99-fw-vlans</code> com módulo <code>8021q</code> ativo no boot.</p>
+              </div>
+              <button type="button" id="btn-vlan-sync" class="btn btn-secondary btn-sm">Sincronizar Regras VLAN</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Interface</th>
+                    <th>ID</th>
+                    <th>Placa Pai</th>
+                    <th>Nome</th>
+                    <th>IP / Sub-rede</th>
+                    <th>Políticas</th>
+                    <th>Estado</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="vlans-tbody"></tbody>
+              </table>
+            </div>
+          </section>
         </section>
 
         <!-- VIEW: RULES -->

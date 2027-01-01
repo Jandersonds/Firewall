@@ -40,6 +40,7 @@ apt-get install -y --no-install-recommends \
   conntrack \
   iproute2 \
   iputils-ping \
+  vlan \
   procps \
   tcpdump \
   net-tools \
@@ -63,9 +64,11 @@ if [ -d /run/systemd/system ]; then
   done
 fi
 
-# 3. Habilitar roteamento IPv4 persistente no kernel
-echo "[3/6] Configurando kernel (net.ipv4.ip_forward = 1)..."
-mkdir -p /etc/sysctl.d
+# 3. Habilitar roteamento IPv4 e suporte a VLAN 802.1Q persistentes no kernel
+echo "[3/6] Configurando kernel (ip_forward = 1 e módulo 8021q)..."
+mkdir -p /etc/sysctl.d /etc/modules-load.d
+echo "8021q" > /etc/modules-load.d/fw-vlan.conf
+modprobe 8021q >/dev/null 2>&1 || true
 cat > "${SYSCTL_FILE}" <<'EOF'
 # FW — Habilita roteamento IPv4 e proteção básica TCP
 net.ipv4.ip_forward = 1

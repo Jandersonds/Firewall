@@ -10,6 +10,7 @@
   const VIEW_TITLES = {
     overview: "Visão Geral",
     zones: "Portas & Zonas (2 WAN · LAN · Backup)",
+    vlans: "VLANs (802.1Q)",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
@@ -212,6 +213,7 @@
     try {
       if (viewName === "overview") await renderOverview();
       else if (viewName === "zones") await renderZonesView();
+      else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -498,6 +500,69 @@
         failback: $("failover-failback").checked,
       },
     };
+  }
+
+  // --- View: VLANs (802.1Q) ---
+
+  function updateVlanPreview() {
+    const parent = $("vlan-parent")?.value || "ens5";
+    const vid = $("vlan-id")?.value.trim() || "10";
+    const addr = $("vlan-address")?.value.trim();
+    const rawName = `${parent}.${vid}`;
+    const ifname = rawName.length <= 15 ? rawName : `vlan${vid}`;
+    const ipPart = addr ? ` · IP: ${addr}` : " · Modo L2 (sem IP)";
+    $("vlan-preview").textContent = `Interface: ${ifname} (802.1Q ID ${vid} em ${parent})${ipPart} · Persistência: /etc/network/interfaces.d/99-fw-vlans`;
+  }
+
+  async function renderVlansView() {
+    const data = await api("/api/vlans");
+    const parentSel = $("vlan-parent");
+    const prev = parentSel.value;
+    parentSel.innerHTML = (data.parent_interfaces || [])
+      .map((p) => {
+        const roleTag = p.role ? ` [${p.role}]` : "";
+        const ipTag = p.ipv4?.length ? ` · ${p.ipv4[0]}` : "";
+        return `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}${escapeHtml(roleTag)} (${escapeHtml(p.state)}${escapeHtml(ipTag)})</option>`;
+      })
+      .join("");
+    if (prev && [...parentSel.options].some((o) => o.value === prev)) {
+      parentSel.value = prev;
+    } else if (data.default_parent) {
+      parentSel.value = data.default_parent;
+    }
+    updateVlanPreview();
+
+    const tbody = $("vlans-tbody");
+    const list = data.vlans || [];
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Nenhuma VLAN 802.1Q configurada ainda. Use o formulário acima para criar.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map((v) => {
+        const ipDisplay = v.live_ipv4?.length ? v.live_ipv4.join(", ") : v.address || "L2 (sem IP)";
+        const policies = [];
+        if (v.allow_internet) policies.push(`<span class="badge badge-accept">Internet</span>`);
+        if (v.isolate_internal) policies.push(`<span class="badge badge-reject">Isolada</span>`);
+        if (!policies.length) policies.push(`<span class="badge badge-neutral">Manual</span>`);
+        const stClass = v.live_state === "UP" ? "badge-accept" : "badge-reject";
+        return `
+        <tr>
+          <td class="mono"><strong>${escapeHtml(v.ifname)}</strong></td>
+          <td class="mono"><span class="badge badge-nat">${escapeHtml(v.vlan_id)}</span></td>
+          <td class="mono">${escapeHtml(v.parent_interface)}</td>
+          <td>${escapeHtml(v.name || "—")}</td>
+          <td class="mono">${escapeHtml(ipDisplay)}</td>
+          <td><div class="action-row">${policies.join("")}</div></td>
+          <td><span class="badge ${stClass}">${escapeHtml(v.live_state || "—")}</span></td>
+          <td>
+            <div class="row-actions">
+              <button class="btn btn-danger-outline btn-xs" data-delete-vlan="${escapeHtml(v.ifname)}">Excluir</button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join("");
   }
 
   // --- View: Rules ---
@@ -1400,8 +1465,58 @@
       }
     });
 
+    // VLANs (802.1Q) events
+    $("vlan-form").addEventListener("input", updateVlanPreview);
+    $("vlan-form").addEventListener("change", updateVlanPreview);
+
+    $("vlan-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/vlans", {
+          method: "POST",
+          body: JSON.stringify({
+            parent_interface: $("vlan-parent").value,
+            vlan_id: Number($("vlan-id").value),
+            name: $("vlan-name").value.trim() || null,
+            address: $("vlan-address").value.trim() || null,
+            allow_internet: $("vlan-allow-internet").checked,
+            isolate_internal: $("vlan-isolate-internal").checked,
+            apply_firewall_rules: true,
+          }),
+        });
+        toast(`VLAN ${res.vlan.ifname} (ID ${res.vlan.vlan_id}) criada e aplicada.`, "success");
+        $("vlan-name").value = "";
+        $("vlan-address").value = "";
+        await renderVlansView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-vlan-sync").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/vlans/sync-rules", { method: "POST" });
+        toast(`Regras sincronizadas (${res.count} operações aplicadas).`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     // Delegated clicks for dynamic elements
     document.body.addEventListener("click", async (e) => {
+      const delVlan = e.target.closest("[data-delete-vlan]");
+      if (delVlan) {
+        const ifname = delVlan.dataset.deleteVlan;
+        if (!confirm(`Remover a interface VLAN '${ifname}' e suas regras associadas?`)) return;
+        try {
+          await api(`/api/vlans/${encodeURIComponent(ifname)}`, { method: "DELETE" });
+          toast(`VLAN '${ifname}' removida.`, "info");
+          await renderVlansView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
       const gotoBtn = e.target.closest("[data-goto]");
       if (gotoBtn) {
         switchView(gotoBtn.dataset.goto);
