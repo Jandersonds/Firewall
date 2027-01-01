@@ -1,4 +1,4 @@
-# Instalando o Janderson Firewall em uma VM Debian no GNS3 (QEMU)
+# Instalando o FW em uma VM Debian no GNS3 (QEMU)
 
 Usar uma **VM Debian (12 Bookworm ou 13 Trixie)** no GNS3 QEMU entrega um appliance leve (~512 MB RAM), com kernel Linux próprio completo (`conntrack`, logs `-j LOG` no `journalctl -k`, VLANs 802.1Q, `dnsmasq`, WireGuard e `systemd`), pronto para ser o **host de firewall real da sua rede**.
 
@@ -8,7 +8,7 @@ Usar uma **VM Debian (12 Bookworm ou 13 Trixie)** no GNS3 QEMU entrega um applia
 
 1. Baixe a ISO **Debian Netinst** (ex.: `debian-12-amd64-netinst.iso`) ou a imagem **Debian GenericCloud `.qcow2`**.
 2. No GNS3: **Edit → Preferences → QEMU → QEMU VMs → New**.
-   - **Name**: `Janderson-Firewall-Debian`
+   - **Name**: `FW-Debian`
    - **RAM**: `512 MB` a `1024 MB`
    - **Network adapters**: `4` (tipo `VirtIO-net-pci` — `ens3` = WAN, `ens4` = LAN, `ens5` = DMZ, `ens6` = MGMT)
    - **Console type**: `vnc` (durante a instalação pela ISO) ou `telnet` (serial)
@@ -48,23 +48,23 @@ ip -br addr
 
 ---
 
-## 3. Baixar do GitHub e instalar tudo automaticamente
+## 3. Baixar e instalar tudo automaticamente
 
 Dentro da VM Debian, execute:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/Jandersonds/Firewall.git
-cd Firewall
+git clone https://github.com/Jandersonds/Firewall.git fw
+cd fw
 sudo FIREWALL_USER=admin FIREWALL_PASSWORD=sua-senha-forte bash install.sh
 ```
 
 O script [`install.sh`](../install.sh) configura automaticamente:
 - Pacotes: `iptables`, `conntrack`, `iproute2`, `procps`, `tcpdump`, `dnsutils`, `python3-venv`, `curl`, `git`.
 - Desativa `ufw` ou `firewalld` se estiverem instalados para evitar conflito.
-- Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-janderson-firewall.conf`.
-- Instala o servidor web em `/opt/janderson-firewall` com ambiente virtual Python isolado (`.venv`).
-- Cria e habilita o serviço `systemd` **`janderson-firewall.service`** com restauração automática de `/etc/janderson-firewall/rules.v4` no boot.
+- Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-fw.conf`.
+- Instala o servidor web em `/opt/fw` com ambiente virtual Python isolado (`.venv`).
+- Cria e habilita o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
 
 ---
 
@@ -83,7 +83,7 @@ No painel, você já pode:
 1. Ir em **Templates** → **Roteador / Firewall de Borda (WAN ↔ LAN)**, selecionar `ens3` (WAN) e `ens4` (LAN `10.10.20.0/24`) e aplicar com 1 clique.
 2. Ir em **NAT & Port Forward** para publicar servidores internos da LAN/DMZ.
 3. Ir em **Auditoria** para acompanhar ao vivo os pacotes registrados por regras `-j LOG` direto do kernel da VM Debian.
-4. Clicar em **Salvar Regras** para persistir tudo em `/etc/janderson-firewall/rules.v4` entre reinicializações.
+4. Clicar em **Salvar Regras** para persistir tudo em `/etc/fw/rules.v4` entre reinicializações.
 
 ---
 
@@ -91,8 +91,8 @@ No painel, você já pode:
 
 ```bash
 # Status e logs do serviço web
-sudo systemctl status janderson-firewall
-sudo journalctl -u janderson-firewall -f
+sudo systemctl status fw
+sudo journalctl -u fw -f
 
 # Ver regras ativas no terminal
 sudo iptables -L -n -v --line-numbers
@@ -102,11 +102,11 @@ sudo iptables -t nat -L -n -v --line-numbers
 sudo conntrack -L
 
 # Alterar porta ou senha do painel
-sudo nano /etc/janderson-firewall/firewall.env
-sudo systemctl restart janderson-firewall
+sudo nano /etc/fw/fw.env
+sudo systemctl restart fw
 
-# Atualizar do GitHub preservando sua senha e suas regras salvas
-cd ~/Firewall && git pull && sudo bash install.sh
+# Atualizar preservando sua senha e suas regras salvas
+cd ~/fw && git pull && sudo bash install.sh
 ```
 
 > **Dica (`cloud-init`):** Se preferir usar a imagem **Debian GenericCloud `.qcow2`** com provisionamento automático no primeiro boot, use [`gns3/user-data.yaml`](./user-data.yaml) com `cloud-localds seed.iso gns3/user-data.yaml meta-data`.

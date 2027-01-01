@@ -1,4 +1,4 @@
-"""FastAPI application for Janderson Firewall Web."""
+"""FastAPI application for FW (IPTables Web Firewall)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def create_app(
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
-        title="Janderson Firewall Web",
+        title="FW",
         version="2.0.0",
         description="Servidor web completo de gerenciamento de firewall iptables para VM Debian (GNS3 QEMU & rede real).",
     )

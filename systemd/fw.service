@@ -1,0 +1,17 @@
+[Unit]
+Description=FW — Servidor Web IPTables
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/fw
+EnvironmentFile=-/etc/fw/fw.env
+ExecStartPre=/usr/local/bin/fw-restore.sh
+ExecStart=/opt/fw/.venv/bin/uvicorn app.main:app --host ${FIREWALL_HOST} --port ${FIREWALL_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,1 +1,1 @@
-"""Janderson Firewall Web application package."""
+"""FW — IPTables Web Firewall application package."""

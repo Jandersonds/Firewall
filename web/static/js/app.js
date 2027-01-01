@@ -1,4 +1,4 @@
-/* Janderson Firewall Web — Interactive Console Controller */
+/* FW — Interactive Console Controller */
 
 (() => {
   const BUILTIN_CHAINS = {
@@ -1132,7 +1132,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "janderson-firewall-rules.v4";
+        a.download = "fw-rules.v4";
         a.click();
         URL.revokeObjectURL(url);
       } catch (err) {

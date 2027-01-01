@@ -1,4 +1,4 @@
-"""Runtime configuration for Janderson Firewall Web."""
+"""Runtime configuration for FW (IPTables Web Firewall)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _load_or_create_secret(data_dir: Path) -> str:
 
 
 def load_settings() -> Settings:
-    data_dir = Path(os.getenv("FIREWALL_DATA_DIR", "/etc/janderson-firewall"))
+    data_dir = Path(os.getenv("FIREWALL_DATA_DIR", "/etc/fw"))
     admin_user = os.getenv("FIREWALL_USER", "admin")
     raw_password = os.getenv("FIREWALL_PASSWORD")
     if raw_password is None or raw_password == "":

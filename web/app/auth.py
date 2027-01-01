@@ -13,7 +13,7 @@ from fastapi import Depends, HTTPException, Request, status
 
 from .config import Settings
 
-SESSION_COOKIE_NAME = "jf_session"
+SESSION_COOKIE_NAME = "fw_session"
 
 
 def _sign(payload_b64: str, secret: str) -> str:

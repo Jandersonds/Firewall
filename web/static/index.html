@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Janderson Firewall — Console Web IPTables</title>
+  <title>FW — Console Web IPTables</title>
   <meta name="description" content="Servidor web completo de gerenciamento de firewall iptables para VM Debian no GNS3 e rede local." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -23,7 +23,7 @@
           </svg>
         </div>
         <div>
-          <h1 class="login-title">Janderson Firewall</h1>
+          <h1 class="login-title">FW</h1>
           <p class="login-subtitle">Console de Administração IPTables</p>
         </div>
       </div>
@@ -58,8 +58,8 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-name">Janderson FW</span>
-          <span id="sidebar-host" class="brand-host mono">firewall</span>
+          <span class="brand-name">FW</span>
+          <span id="sidebar-host" class="brand-host mono">fw</span>
         </div>
       </div>
 
@@ -455,7 +455,7 @@
                 <h2>Persistência no Boot</h2>
               </div>
               <p class="panel-subtitle">
-                As regras salvas em <code>/etc/janderson-firewall/rules.v4</code> são recarregadas automaticamente no boot pelo serviço <code>systemd</code> (<code>janderson-firewall.service</code>).
+                As regras salvas em <code>/etc/fw/rules.v4</code> são recarregadas automaticamente no boot pelo serviço <code>systemd</code> (<code>fw.service</code>).
               </p>
               <div class="action-row mt-md">
                 <button id="btn-backup-save" class="btn btn-primary">Salvar Regras Atuais Agora</button>

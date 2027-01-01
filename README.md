@@ -1,6 +1,6 @@
-# Janderson Firewall Web (Debian · IPTables · GNS3)
+# FW — Servidor Web IPTables (Debian · GNS3)
 
-Servidor web completo para gerenciamento de firewall **IPTables** em **Debian Linux**, projetado para rodar em **VM no GNS3 (QEMU)** e atuar como **host de firewall/gateway real da rede** (Proxmox, VirtualBox, VMware ou bare-metal) com serviço `systemd` e persistência automática no boot.
+Servidor web completo e aberto para gerenciamento de firewall **IPTables** em **Debian Linux**, projetado para rodar em **VM no GNS3 (QEMU)** e atuar como **host de firewall/gateway real da rede** (Proxmox, VirtualBox, VMware ou bare-metal) com serviço `systemd` e persistência automática no boot.
 
 ---
 
@@ -18,10 +18,10 @@ Servidor web completo para gerenciamento de firewall **IPTables** em **Debian Li
 - **Rede, Rotas e Diagnóstico**:
   - Interfaces de rede (`ip addr`), tabela de rotas IPv4 com criação/remoção de rotas estáticas, controle de `net.ipv4.ip_forward`, tabela de conexões ativas (`conntrack`) e logs de pacotes do kernel (`-j LOG` via `journalctl -k` / `dmesg`).
 - **Persistência, Snapshots e Editor Raw**:
-  - Regras salvas em `/etc/janderson-firewall/rules.v4` e restauradas automaticamente no boot via `systemd`.
+  - Regras salvas em `/etc/fw/rules.v4` e restauradas automaticamente no boot via `systemd`.
   - Snapshots nomeados, download `.v4` e validação prévia com `iptables-restore --test`.
 - **Autenticação e Auditoria**:
-  - Login com cookie HMAC-SHA256 / Bearer token e histórico completo de alterações em `/etc/janderson-firewall/audit.jsonl`.
+  - Login com cookie HMAC-SHA256 / Bearer token e histórico completo de alterações em `/etc/fw/audit.jsonl`.
 
 ---
 
@@ -31,18 +31,18 @@ Dentro da VM **Debian 12/13** (ou Ubuntu), execute:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/Jandersonds/Firewall.git
-cd Firewall
+git clone https://github.com/Jandersonds/Firewall.git fw
+cd fw
 sudo FIREWALL_USER=admin FIREWALL_PASSWORD=sua-senha-forte bash install.sh
 ```
 
 O instalador [`install.sh`](./install.sh) realiza toda a configuração automaticamente:
 1. Instala `iptables`, `conntrack`, `iproute2`, `procps`, `tcpdump`, `dnsutils`, `python3-venv`, `curl` e `git`.
 2. Desativa `ufw` ou `firewalld` (caso instalados) para evitar conflitos.
-3. Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-janderson-firewall.conf`.
-4. Instala o servidor web em `/opt/janderson-firewall` com ambiente virtual Python isolado (`.venv`).
-5. Cria `/etc/janderson-firewall/firewall.env` (preservando suas credenciais em atualizações futuras).
-6. Configura, habilita e inicia o serviço `systemd` **`janderson-firewall.service`** com restauração automática de `/etc/janderson-firewall/rules.v4` no boot.
+3. Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-fw.conf`.
+4. Instala o servidor web em `/opt/fw` com ambiente virtual Python isolado (`.venv`).
+5. Cria `/etc/fw/fw.env` (preservando suas credenciais em atualizações futuras).
+6. Configura, habilita e inicia o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
 
 Acesse o console web pelo navegador em:
 ```text
@@ -60,7 +60,7 @@ Consulte [`gns3/GNS3_VM_SETUP.md`](./gns3/GNS3_VM_SETUP.md) para:
 
 ---
 
-## Configuração (`/etc/janderson-firewall/firewall.env`)
+## Configuração (`/etc/fw/fw.env`)
 
 | Variável | Padrão | Descrição |
 | :--- | :--- | :--- |
@@ -68,12 +68,12 @@ Consulte [`gns3/GNS3_VM_SETUP.md`](./gns3/GNS3_VM_SETUP.md) para:
 | `FIREWALL_PORT` | `8080` | Porta HTTP do painel web |
 | `FIREWALL_USER` | `admin` | Usuário administrador |
 | `FIREWALL_PASSWORD` | `firewall123` | Senha do administrador (altere na instalação) |
-| `FIREWALL_DATA_DIR` | `/etc/janderson-firewall` | Diretório de `rules.v4`, snapshots e auditoria |
+| `FIREWALL_DATA_DIR` | `/etc/fw` | Diretório de `rules.v4`, snapshots e auditoria |
 | `FIREWALL_ROLLBACK_TIMEOUT` | `60` | Segundos até rollback automático no Modo Seguro |
 
-Após editar `/etc/janderson-firewall/firewall.env`, reinicie o serviço:
+Após editar `/etc/fw/fw.env`, reinicie o serviço:
 ```bash
-sudo systemctl restart janderson-firewall
+sudo systemctl restart fw
 ```
 
 ---
@@ -81,17 +81,17 @@ sudo systemctl restart janderson-firewall
 ## Estrutura do Projeto
 
 ```text
-Firewall/
-├── install.sh                         # Instalador completo para VM Debian
+fw/
+├── install.sh                 # Instalador completo para VM Debian
 ├── systemd/
-│   └── janderson-firewall.service     # Serviço systemd + restore no boot
+│   └── fw.service             # Serviço systemd + restore no boot
 ├── gns3/
-│   ├── GNS3_VM_SETUP.md               # Guia passo a passo VM Debian no GNS3 QEMU
-│   └── user-data.yaml                 # Provisionamento cloud-init opcional
+│   ├── GNS3_VM_SETUP.md       # Guia passo a passo VM Debian no GNS3 QEMU
+│   └── user-data.yaml         # Provisionamento cloud-init opcional
 ├── web/
 │   ├── requirements.txt
-│   ├── app/                           # Backend FastAPI + motor IPTables
-│   └── static/                        # Interface Web (HTML/CSS/JS)
+│   ├── app/                   # Backend FastAPI + motor IPTables
+│   └── static/                # Interface Web (HTML/CSS/JS)
 └── tests/
-    └── test_firewall_api.py           # Testes automatizados (pytest)
+    └── test_firewall_api.py   # Testes automatizados (pytest)
 ```

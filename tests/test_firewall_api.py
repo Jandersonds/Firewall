@@ -1,4 +1,4 @@
-"""Automated tests for Janderson Firewall Web validation, auth, parser, and API routes."""
+"""Automated tests for FW (IPTables Web Firewall) validation, auth, parser, and API routes."""
 
 from __future__ import annotations
 
@@ -231,9 +231,9 @@ def test_kernel_log_parser_extracts_iptables_log_entries(tmp_path: Path):
     cfg = make_settings(tmp_path)
     net = NetworkManager(cfg)
     sample = (
-        "2027-01-01T12:00:01+0000 janderson-fw kernel: [FW-DROP] IN=eth0 OUT= "
+        "2027-01-01T12:00:01+0000 fw kernel: [FW-DROP] IN=eth0 OUT= "
         "MAC=aa:bb SRC=203.0.113.5 DST=172.28.10.2 LEN=60 PROTO=TCP SPT=54321 DPT=22 WINDOW=64240 SYN\n"
-        "2027-01-01T12:00:02+0000 janderson-fw kernel: unrelated kernel message\n"
+        "2027-01-01T12:00:02+0000 fw kernel: unrelated kernel message\n"
     )
     net._run = MagicMock(  # type: ignore[method-assign]
         return_value=subprocess.CompletedProcess(args=["journalctl"], returncode=0, stdout=sample, stderr="")
