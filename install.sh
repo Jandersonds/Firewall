@@ -1,23 +1,154 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Installation script for the firewall
+# Instalador completo do Janderson Firewall Web para VM Debian / Ubuntu
+# (GNS3 QEMU, Proxmox, VirtualBox, VMware ou servidor bare-metal)
+#
+# Uso:
+#   sudo bash install.sh
+#   sudo FIREWALL_USER=admin FIREWALL_PASSWORD=sua-senha-forte FIREWALL_PORT=8080 bash install.sh
 
-echo "Updating package list... (This may require sudo password)"
-# Check for sudo permissions
-if ! [ "$(id -u)" = 0 ]; then
-  if ! command -v sudo &> /dev/null; then
-    echo "sudo command not found. Please run this script as root."
-    exit 1
-  fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERRO] Execute este instalador como root (ex.: sudo bash install.sh)." >&2
+  exit 1
 fi
 
-# Update and install dependencies
-sudo apt-get update
-sudo apt-get install -y dialog iptables iptables-persistent
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="/opt/janderson-firewall"
+DATA_DIR="/etc/janderson-firewall"
+ENV_FILE="${DATA_DIR}/firewall.env"
+SYSCTL_FILE="/etc/sysctl.d/99-janderson-firewall.conf"
+RESTORE_HELPER="/usr/local/bin/janderson-firewall-restore.sh"
+SERVICE_DEST="/etc/systemd/system/janderson-firewall.service"
 
-# Make the main firewall script executable
-echo "Setting execute permissions for firewall.sh..."
-chmod +x firewall.sh
+FW_HOST="${FIREWALL_HOST:-0.0.0.0}"
+FW_PORT="${FIREWALL_PORT:-8080}"
+FW_USER="${FIREWALL_USER:-admin}"
+FW_PASS="${FIREWALL_PASSWORD:-firewall123}"
 
-echo "Installation complete."
-echo "You can now run the firewall by executing: ./firewall.sh"
+export DEBIAN_FRONTEND=noninteractive
+
+echo "============================================================"
+echo "  Janderson Firewall Web — Instalador VM Debian"
+echo "============================================================"
+
+# 1. Instalar pacotes necessários via apt
+echo "[1/6] Atualizando índices e instalando pacotes via apt-get..."
+apt-get update -qq
+apt-get install -y --no-install-recommends \
+  iptables \
+  conntrack \
+  iproute2 \
+  iputils-ping \
+  procps \
+  tcpdump \
+  net-tools \
+  dnsutils \
+  curl \
+  ca-certificates \
+  git \
+  python3 \
+  python3-venv \
+  python3-pip
+
+# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld)
+echo "[2/6] Verificando conflitos com outros serviços de firewall..."
+if [ -d /run/systemd/system ]; then
+  for svc in ufw firewalld; do
+    if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
+      systemctl stop "${svc}" >/dev/null 2>&1 || true
+      systemctl disable "${svc}" >/dev/null 2>&1 || true
+      echo "      Serviço '${svc}' desativado para evitar conflito com iptables."
+    fi
+  done
+fi
+
+# 3. Habilitar roteamento IPv4 persistente no kernel
+echo "[3/6] Configurando kernel (net.ipv4.ip_forward = 1)..."
+mkdir -p /etc/sysctl.d
+cat > "${SYSCTL_FILE}" <<'EOF'
+# Janderson Firewall — Habilita roteamento IPv4 e proteção básica TCP
+net.ipv4.ip_forward = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+EOF
+sysctl --system >/dev/null 2>&1 || sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 || true
+
+# 4. Instalar aplicação e ambiente virtual Python isolado (compatível com PEP 668 no Debian 12+)
+echo "[4/6] Instalando aplicação em ${INSTALL_DIR}..."
+mkdir -p "${INSTALL_DIR}" "${DATA_DIR}/snapshots"
+rm -rf "${INSTALL_DIR}/app" "${INSTALL_DIR}/static"
+cp -r "${SCRIPT_DIR}/web/app" "${INSTALL_DIR}/app"
+cp -r "${SCRIPT_DIR}/web/static" "${INSTALL_DIR}/static"
+cp "${SCRIPT_DIR}/web/requirements.txt" "${INSTALL_DIR}/requirements.txt"
+
+if [ ! -d "${INSTALL_DIR}/.venv" ]; then
+  python3 -m venv "${INSTALL_DIR}/.venv"
+fi
+"${INSTALL_DIR}/.venv/bin/pip" install --quiet --upgrade pip
+"${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/requirements.txt"
+
+# 5. Criar arquivo de configuração (preserva credenciais existentes em atualizações)
+echo "[5/6] Configurando variáveis em ${ENV_FILE}..."
+if [ ! -f "${ENV_FILE}" ]; then
+  cat > "${ENV_FILE}" <<EOF
+FIREWALL_HOST=${FW_HOST}
+FIREWALL_PORT=${FW_PORT}
+FIREWALL_USER=${FW_USER}
+FIREWALL_PASSWORD=${FW_PASS}
+FIREWALL_DATA_DIR=${DATA_DIR}
+FIREWALL_ROLLBACK_TIMEOUT=60
+EOF
+  chmod 600 "${ENV_FILE}"
+  echo "      Arquivo criado com usuário '${FW_USER}' na porta ${FW_PORT}."
+else
+  echo "      ${ENV_FILE} já existe — credenciais preservadas."
+fi
+
+# Script auxiliar executado no boot antes do servidor web para restaurar rules.v4
+cat > "${RESTORE_HELPER}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+RULES_FILE="${FIREWALL_DATA_DIR:-/etc/janderson-firewall}/rules.v4"
+if [ -s "${RULES_FILE}" ]; then
+  echo "[janderson-firewall] Restaurando regras persistidas de ${RULES_FILE}..."
+  iptables-restore -w 5 < "${RULES_FILE}"
+fi
+EOF
+chmod +x "${RESTORE_HELPER}"
+
+# 6. Instalar e iniciar serviço systemd
+echo "[6/6] Instalando serviço systemd (janderson-firewall.service)..."
+mkdir -p /etc/systemd/system
+cp "${SCRIPT_DIR}/systemd/janderson-firewall.service" "${SERVICE_DEST}"
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload
+  systemctl enable janderson-firewall.service
+  systemctl restart janderson-firewall.service
+  sleep 2
+  systemctl --no-pager --lines=5 status janderson-firewall.service || true
+else
+  echo "      [AVISO] systemd não detectado neste ambiente."
+  echo "      Para iniciar manualmente: ${INSTALL_DIR}/.venv/bin/uvicorn app.main:app --app-dir ${INSTALL_DIR} --host ${FW_HOST} --port ${FW_PORT}"
+fi
+
+echo ""
+echo "============================================================"
+echo "  Instalação Debian concluída com sucesso!"
+echo "============================================================"
+echo "  Serviço : systemctl status janderson-firewall"
+echo "  Logs    : journalctl -u janderson-firewall -f"
+echo "  Config  : ${ENV_FILE}"
+echo "  Regras  : ${DATA_DIR}/rules.v4"
+echo "  Versão  : $(iptables --version 2>&1 || true)"
+echo ""
+echo "  Acesse o painel web em um dos IPs desta VM:"
+ip -4 -o addr show scope global 2>/dev/null | awk -v port="${FW_PORT}" '{split($4,a,"/"); printf "    -> http://%s:%s\n", a[1], port}' || echo "    -> http://<IP_DA_VM>:${FW_PORT}"
+echo ""
+if [ "${FW_PASS}" = "firewall123" ]; then
+  echo "  [AVISO] Altere a senha padrão editando ${ENV_FILE} e rodando:"
+  echo "          sudo systemctl restart janderson-firewall"
+fi

@@ -1,0 +1,380 @@
+"""FastAPI application for Janderson Firewall Web."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from .auth import (
+    SESSION_COOKIE_NAME,
+    create_token,
+    extract_token_from_request,
+    make_auth_dependency,
+    verify_credentials,
+    verify_token,
+)
+from .config import Settings, load_settings
+from .iptables_manager import IptablesError, IptablesManager
+from .models import (
+    ChainCreate,
+    FlushRequest,
+    IpForwardUpdate,
+    LoginRequest,
+    MasqueradeCreate,
+    PolicyUpdate,
+    PortForwardCreate,
+    PresetApplyRequest,
+    RawRestoreRequest,
+    RuleCreate,
+    RuleMoveRequest,
+    SnapshotCreate,
+    StaticRouteCreate,
+)
+from .network_manager import NetworkError, NetworkManager
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def create_app(
+    settings: Optional[Settings] = None,
+    iptables_manager: Optional[IptablesManager] = None,
+    network_manager: Optional[NetworkManager] = None,
+) -> FastAPI:
+    cfg = settings or load_settings()
+    net = network_manager or NetworkManager(cfg)
+    fw = iptables_manager or IptablesManager(cfg, net)
+    require_user = make_auth_dependency(cfg)
+
+    app = FastAPI(
+        title="Janderson Firewall Web",
+        version="2.0.0",
+        description="Servidor web completo de gerenciamento de firewall iptables para VM Debian (GNS3 QEMU & rede real).",
+    )
+
+    app.state.settings = cfg
+    app.state.network = net
+    app.state.firewall = fw
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # --- Frontend & Health ---
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.exists():
+            return PlainTextResponse("Interface web não encontrada.", status_code=404)
+        return FileResponse(index_file)
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "hostname": net.get_hostname()}
+
+    # --- Authentication ---
+
+    @app.get("/api/auth/me")
+    def auth_me(request: Request):
+        token = extract_token_from_request(request)
+        user = verify_token(token or "", cfg)
+        if not user:
+            return {"authenticated": False}
+        return {
+            "authenticated": True,
+            "username": user,
+            "using_default_password": cfg.using_default_password,
+            "rollback_timeout_seconds": cfg.rollback_timeout_seconds,
+            "panel_port": cfg.port,
+        }
+
+    @app.post("/api/auth/login")
+    def login(body: LoginRequest, response: Response):
+        if not verify_credentials(body.username, body.password, cfg):
+            fw.log_audit(body.username, "login_failed", "Credenciais inválidas", status="denied")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Usuário ou senha inválidos.",
+            )
+        token = create_token(body.username, cfg)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            max_age=cfg.session_ttl_seconds,
+        )
+        fw.log_audit(body.username, "login", "Sessão iniciada")
+        return {
+            "authenticated": True,
+            "username": body.username,
+            "token": token,
+            "using_default_password": cfg.using_default_password,
+        }
+
+    @app.post("/api/auth/logout")
+    def logout(response: Response):
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        return {"authenticated": False}
+
+    # --- Overview & Rules ---
+
+    @app.get("/api/overview")
+    def overview(user: str = require_user):
+        try:
+            return {
+                "firewall": fw.get_overview(),
+                "system": net.get_system_info(),
+                "interfaces": net.get_interfaces(),
+                "recent_audit": fw.get_audit_log(limit=12),
+            }
+        except (IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/tables/{table}")
+    def get_table(table: str, user: str = require_user):
+        try:
+            return fw.list_table(table)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rules", status_code=status.HTTP_201_CREATED)
+    def add_rule(body: RuleCreate, user: str = require_user):
+        try:
+            return fw.add_rule(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/rules/{table}/{chain}/{rule_num}")
+    def delete_rule(
+        table: str,
+        chain: str,
+        rule_num: int,
+        safe_mode: bool = Query(default=False),
+        user: str = require_user,
+    ):
+        try:
+            return fw.delete_rule(table, chain, rule_num, actor=user, safe_mode=safe_mode)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/rules/move")
+    def move_rule(body: RuleMoveRequest, user: str = require_user):
+        try:
+            return fw.move_rule(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/counters/zero")
+    def zero_counters(
+        table: str = Query(default="filter"),
+        chain: Optional[str] = Query(default=None),
+        user: str = require_user,
+    ):
+        try:
+            fw.zero_counters(table, chain, actor=user)
+            return {"ok": True}
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/policies")
+    def update_policy(body: PolicyUpdate, user: str = require_user):
+        try:
+            return fw.set_policy(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chains", status_code=status.HTTP_201_CREATED)
+    def create_chain(body: ChainCreate, user: str = require_user):
+        try:
+            fw.create_chain(body.table, body.name, actor=user)
+            return {"created": body.name, "table": body.table}
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/chains/{table}/{name}")
+    def delete_chain(table: str, name: str, user: str = require_user):
+        try:
+            fw.delete_chain(table, name, actor=user)
+            return {"deleted": name, "table": table}
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/flush")
+    def flush_rules(body: FlushRequest, user: str = require_user):
+        try:
+            return fw.flush(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- NAT Wizards ---
+
+    @app.post("/api/nat/port-forward", status_code=status.HTTP_201_CREATED)
+    def create_port_forward(body: PortForwardCreate, user: str = require_user):
+        try:
+            return fw.add_port_forward(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/nat/masquerade", status_code=status.HTTP_201_CREATED)
+    def create_masquerade(body: MasqueradeCreate, user: str = require_user):
+        try:
+            return fw.add_masquerade(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Security Presets ---
+
+    @app.get("/api/presets")
+    def get_presets(user: str = require_user):
+        return {"presets": fw.list_presets()}
+
+    @app.post("/api/presets/apply")
+    def apply_preset(body: PresetApplyRequest, user: str = require_user):
+        try:
+            return fw.apply_preset(body, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Safe Mode Rollback ---
+
+    @app.get("/api/rollback/status")
+    def rollback_status(user: str = require_user):
+        return fw.get_rollback_status()
+
+    @app.post("/api/rollback/confirm")
+    def rollback_confirm(user: str = require_user):
+        return fw.confirm_rollback(actor=user)
+
+    @app.post("/api/rollback/revert")
+    def rollback_revert(user: str = require_user):
+        try:
+            return fw.revert_rollback(actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Persistence, Snapshots & Export/Import ---
+
+    @app.post("/api/save")
+    def save_rules(user: str = require_user):
+        try:
+            return fw.save_persistent(actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/export")
+    def export_rules(user: str = require_user):
+        try:
+            return {"content": fw.export_rules()}
+        except IptablesError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/restore")
+    def restore_rules(body: RawRestoreRequest, user: str = require_user):
+        try:
+            return fw.restore_raw(
+                content=body.content,
+                dry_run=body.dry_run,
+                safe_mode=body.safe_mode,
+                actor=user,
+            )
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/snapshots")
+    def list_snapshots(user: str = require_user):
+        return {"snapshots": fw.list_snapshots()}
+
+    @app.post("/api/snapshots", status_code=status.HTTP_201_CREATED)
+    def create_snapshot(body: SnapshotCreate, user: str = require_user):
+        try:
+            return fw.create_snapshot(body.name, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/snapshots/{name}/restore")
+    def restore_snapshot(
+        name: str,
+        safe_mode: bool = Query(default=True),
+        user: str = require_user,
+    ):
+        try:
+            return fw.restore_snapshot(name, safe_mode=safe_mode, actor=user)
+        except IptablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/snapshots/{name}")
+    def delete_snapshot(name: str, user: str = require_user):
+        try:
+            fw.delete_snapshot(name, actor=user)
+            return {"deleted": name}
+        except IptablesError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- Network, Routes, IP Forwarding, Conntrack ---
+
+    @app.get("/api/network")
+    def get_network(user: str = require_user):
+        try:
+            return {
+                "system": net.get_system_info(),
+                "interfaces": net.get_interfaces(),
+                "routes": net.get_routes(),
+                "connections": net.get_connections(),
+            }
+        except NetworkError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/network/ip-forward")
+    def toggle_ip_forward(body: IpForwardUpdate, user: str = require_user):
+        try:
+            state = net.set_ip_forward(body.enabled)
+            fw.log_audit(user, "ip_forward", f"net.ipv4.ip_forward={int(state)}")
+            return {"ip_forward": state}
+        except NetworkError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/network/routes", status_code=status.HTTP_201_CREATED)
+    def add_route(body: StaticRouteCreate, user: str = require_user):
+        try:
+            net.add_route(body)
+            fw.log_audit(
+                user,
+                "add_route",
+                f"{body.destination} via {body.gateway or '-'} dev {body.device or '-'}",
+            )
+            return {"routes": net.get_routes()}
+        except NetworkError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/network/routes")
+    def delete_route(
+        destination: str = Query(...),
+        gateway: Optional[str] = Query(default=None),
+        device: Optional[str] = Query(default=None),
+        user: str = require_user,
+    ):
+        try:
+            net.delete_route(destination, gateway=gateway, device=device)
+            fw.log_audit(user, "delete_route", f"{destination} via {gateway or '-'} dev {device or '-'}")
+            return {"routes": net.get_routes()}
+        except NetworkError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/network/kernel-logs")
+    def get_kernel_logs(limit: int = Query(default=120, ge=1, le=500), user: str = require_user):
+        return net.get_kernel_logs(limit=limit)
+
+    # --- Audit ---
+
+    @app.get("/api/audit")
+    def get_audit(limit: int = Query(default=100, ge=1, le=500), user: str = require_user):
+        return {"entries": fw.get_audit_log(limit=limit)}
+
+    return app
+
+
+app = create_app()

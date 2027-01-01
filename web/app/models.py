@@ -1,0 +1,451 @@
+"""Pydantic schemas and strict validation for iptables and network operations."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+VALID_TABLES = ("filter", "nat", "mangle")
+BUILTIN_CHAINS: dict[str, tuple[str, ...]] = {
+    "filter": ("INPUT", "FORWARD", "OUTPUT"),
+    "nat": ("PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"),
+    "mangle": ("PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"),
+}
+VALID_PROTOCOLS = ("all", "tcp", "udp", "icmp", "gre", "esp", "ah")
+VALID_STATES = ("NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED")
+VALID_REJECT_WITH = (
+    "icmp-port-unreachable",
+    "icmp-net-unreachable",
+    "icmp-host-unreachable",
+    "icmp-proto-unreachable",
+    "icmp-admin-prohibited",
+    "tcp-reset",
+)
+
+CHAIN_RE = re.compile(r"^[A-Za-z0-9_-]{1,28}$")
+IFACE_RE = re.compile(r"^!?[A-Za-z0-9._+-]{1,15}$")
+LIMIT_RE = re.compile(r"^\d{1,6}/(s|sec|second|m|min|minute|h|hour|d|day)$")
+COMMENT_RE = re.compile(r"^[\w\s.,:/@()\-+#=]{1,128}$", re.UNICODE)
+LOG_PREFIX_RE = re.compile(r"^[\w\s.\-:\[\]()/]{1,28}$")
+SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+
+
+def validate_ip_or_cidr(value: Optional[str], allow_negation: bool = True) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    neg = False
+    if cleaned.startswith("!"):
+        if not allow_negation:
+            raise ValueError("Negação '!' não é permitida neste campo.")
+        neg = True
+        cleaned = cleaned[1:].strip()
+    try:
+        net = ipaddress.IPv4Network(cleaned, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"Endereço IPv4 ou CIDR inválido: '{value}'") from exc
+    normalized = str(net.network_address) if net.prefixlen == 32 else str(net)
+    return f"!{normalized}" if neg else normalized
+
+
+def validate_port_spec(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip().replace(" ", "")
+    if not cleaned:
+        return None
+    parts = cleaned.split(",")
+    if len(parts) > 15:
+        raise ValueError("Máximo de 15 portas/intervalos por regra.")
+    for part in parts:
+        if ":" in part:
+            bounds = part.split(":")
+            if len(bounds) != 2 or not all(b.isdigit() for b in bounds):
+                raise ValueError(f"Intervalo de portas inválido: '{part}'")
+            start, end = int(bounds[0]), int(bounds[1])
+            if not (1 <= start <= 65535 and 1 <= end <= 65535 and start < end):
+                raise ValueError(f"Intervalo de portas fora dos limites (1-65535): '{part}'")
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Porta inválida: '{part}'")
+            port_num = int(part)
+            if not (1 <= port_num <= 65535):
+                raise ValueError(f"Porta fora dos limites (1-65535): '{part}'")
+    return ",".join(parts)
+
+
+def validate_nat_endpoint(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if ":" in cleaned:
+        ip_part, port_part = cleaned.rsplit(":", 1)
+        try:
+            ipaddress.IPv4Address(ip_part)
+        except ValueError as exc:
+            raise ValueError(f"IP inválido no destino/origem NAT: '{ip_part}'") from exc
+        if "-" in port_part:
+            p1, p2 = port_part.split("-", 1)
+            if not (p1.isdigit() and p2.isdigit() and 1 <= int(p1) < int(p2) <= 65535):
+                raise ValueError(f"Intervalo de portas NAT inválido: '{port_part}'")
+        else:
+            if not (port_part.isdigit() and 1 <= int(port_part) <= 65535):
+                raise ValueError(f"Porta NAT inválida: '{port_part}'")
+        return f"{ip_part}:{port_part}"
+
+    try:
+        ipaddress.IPv4Address(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Endereço IPv4 NAT inválido: '{cleaned}'") from exc
+    return cleaned
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class RuleCreate(BaseModel):
+    table: Literal["filter", "nat", "mangle"] = "filter"
+    chain: str = Field(..., min_length=1, max_length=28)
+    position: Optional[int] = Field(default=None, ge=1, le=9999)
+    in_interface: Optional[str] = None
+    out_interface: Optional[str] = None
+    source: Optional[str] = None
+    destination: Optional[str] = None
+    protocol: Literal["all", "tcp", "udp", "icmp", "gre", "esp", "ah"] = "all"
+    sport: Optional[str] = None
+    dport: Optional[str] = None
+    states: list[Literal["NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED"]] = Field(
+        default_factory=list
+    )
+    limit: Optional[str] = None
+    limit_burst: Optional[int] = Field(default=None, ge=1, le=10000)
+    target: str = Field(..., min_length=1, max_length=28)
+    to_destination: Optional[str] = None
+    to_source: Optional[str] = None
+    reject_with: Optional[str] = None
+    log_prefix: Optional[str] = None
+    comment: Optional[str] = None
+    safe_mode: bool = False
+
+    @field_validator("chain", "target")
+    @classmethod
+    def check_identifier(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not CHAIN_RE.match(cleaned):
+            raise ValueError(f"Identificador inválido: '{value}'")
+        return cleaned
+
+    @field_validator("in_interface", "out_interface")
+    @classmethod
+    def check_interface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not IFACE_RE.match(cleaned):
+            raise ValueError(f"Interface de rede inválida: '{value}'")
+        return cleaned
+
+    @field_validator("source", "destination")
+    @classmethod
+    def check_ip(cls, value: Optional[str]) -> Optional[str]:
+        return validate_ip_or_cidr(value, allow_negation=True)
+
+    @field_validator("sport", "dport")
+    @classmethod
+    def check_ports(cls, value: Optional[str]) -> Optional[str]:
+        return validate_port_spec(value)
+
+    @field_validator("limit")
+    @classmethod
+    def check_limit(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not LIMIT_RE.match(cleaned):
+            raise ValueError("Formato de rate-limit inválido (ex: 25/min, 10/sec).")
+        return cleaned
+
+    @field_validator("to_destination", "to_source")
+    @classmethod
+    def check_nat_ep(cls, value: Optional[str]) -> Optional[str]:
+        return validate_nat_endpoint(value)
+
+    @field_validator("reject_with")
+    @classmethod
+    def check_reject_with(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if cleaned not in VALID_REJECT_WITH:
+            raise ValueError(f"Opção --reject-with inválida: '{cleaned}'")
+        return cleaned
+
+    @field_validator("log_prefix")
+    @classmethod
+    def check_log_prefix(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not LOG_PREFIX_RE.match(cleaned):
+            raise ValueError("Prefixo de log inválido (máx. 28 caracteres alfanuméricos).")
+        return cleaned
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not COMMENT_RE.match(cleaned):
+            raise ValueError("Comentário contém caracteres inválidos.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def validate_cross_fields(self) -> "RuleCreate":
+        if (self.sport or self.dport) and self.protocol not in ("tcp", "udp"):
+            raise ValueError("Portas só podem ser usadas com protocolo TCP ou UDP.")
+        if self.target == "DNAT":
+            if self.table != "nat":
+                raise ValueError("Target DNAT exige tabela 'nat'.")
+            if not self.to_destination:
+                raise ValueError("Target DNAT exige 'to_destination' (ex: 10.0.10.20:80).")
+        if self.target == "SNAT":
+            if self.table != "nat":
+                raise ValueError("Target SNAT exige tabela 'nat'.")
+            if not self.to_source:
+                raise ValueError("Target SNAT exige 'to_source' (ex: 203.0.113.10).")
+        if self.target == "MASQUERADE" and self.table != "nat":
+            raise ValueError("Target MASQUERADE exige tabela 'nat'.")
+        if self.reject_with == "tcp-reset" and self.protocol != "tcp":
+            raise ValueError("reject-with 'tcp-reset' exige protocolo TCP.")
+        return self
+
+
+class PolicyUpdate(BaseModel):
+    table: Literal["filter", "nat", "mangle"] = "filter"
+    chain: str = Field(..., min_length=1, max_length=28)
+    policy: Literal["ACCEPT", "DROP"]
+    ensure_anti_lockout: bool = True
+    safe_mode: bool = True
+
+    @field_validator("chain")
+    @classmethod
+    def check_chain(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not CHAIN_RE.match(cleaned):
+            raise ValueError("Chain inválida.")
+        return cleaned
+
+
+class RuleMoveRequest(BaseModel):
+    table: Literal["filter", "nat", "mangle"] = "filter"
+    chain: str = Field(..., min_length=1, max_length=28)
+    from_num: int = Field(..., ge=1)
+    to_num: int = Field(..., ge=1)
+
+
+class ChainCreate(BaseModel):
+    table: Literal["filter", "nat", "mangle"] = "filter"
+    name: str = Field(..., min_length=1, max_length=28)
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not CHAIN_RE.match(cleaned):
+            raise ValueError("Nome da chain deve ter 1-28 caracteres (letras, números, _ ou -).")
+        if cleaned.upper() in ("INPUT", "OUTPUT", "FORWARD", "PREROUTING", "POSTROUTING"):
+            raise ValueError("Não é possível criar uma chain com nome reservado.")
+        return cleaned
+
+
+class PortForwardCreate(BaseModel):
+    in_interface: Optional[str] = None
+    protocol: Literal["tcp", "udp"] = "tcp"
+    external_port: int = Field(..., ge=1, le=65535)
+    internal_ip: str
+    internal_port: int = Field(..., ge=1, le=65535)
+    source: Optional[str] = None
+    add_forward_rule: bool = True
+    comment: Optional[str] = None
+
+    @field_validator("in_interface")
+    @classmethod
+    def check_iface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned):
+            raise ValueError("Interface inválida.")
+        return cleaned
+
+    @field_validator("internal_ip")
+    @classmethod
+    def check_internal_ip(cls, value: str) -> str:
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"IP interno inválido: '{value}'") from exc
+
+    @field_validator("source")
+    @classmethod
+    def check_source(cls, value: Optional[str]) -> Optional[str]:
+        return validate_ip_or_cidr(value, allow_negation=True)
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not COMMENT_RE.match(cleaned):
+            raise ValueError("Comentário inválido.")
+        return cleaned
+
+
+class MasqueradeCreate(BaseModel):
+    wan_interface: str = Field(..., min_length=1, max_length=15)
+    lan_interface: Optional[str] = None
+    lan_cidr: Optional[str] = None
+    enable_ip_forward: bool = True
+    add_forward_rules: bool = True
+    comment: Optional[str] = None
+
+    @field_validator("wan_interface", "lan_interface")
+    @classmethod
+    def check_iface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return cleaned
+
+    @field_validator("lan_cidr")
+    @classmethod
+    def check_cidr(cls, value: Optional[str]) -> Optional[str]:
+        return validate_ip_or_cidr(value, allow_negation=False)
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not COMMENT_RE.match(cleaned):
+            raise ValueError("Comentário inválido.")
+        return cleaned
+
+
+class PresetApplyRequest(BaseModel):
+    preset_id: Literal[
+        "secure_host",
+        "anti_syn_flood",
+        "anti_port_scan",
+        "nat_router",
+        "open_reset",
+    ]
+    wan_interface: Optional[str] = None
+    lan_interface: Optional[str] = None
+    lan_cidr: Optional[str] = None
+    allow_ssh: bool = True
+    safe_mode: bool = True
+
+    @field_validator("wan_interface", "lan_interface")
+    @classmethod
+    def check_iface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return cleaned
+
+    @field_validator("lan_cidr")
+    @classmethod
+    def check_cidr(cls, value: Optional[str]) -> Optional[str]:
+        return validate_ip_or_cidr(value, allow_negation=False)
+
+
+class SnapshotCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=48)
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not SNAPSHOT_NAME_RE.match(cleaned):
+            raise ValueError("Nome do snapshot deve conter apenas letras, números, '.', '_' ou '-'.")
+        return cleaned
+
+
+class RawRestoreRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=500000)
+    dry_run: bool = False
+    safe_mode: bool = True
+
+
+class FlushRequest(BaseModel):
+    table: Literal["filter", "nat", "mangle", "all"] = "filter"
+    reset_policies_to_accept: bool = True
+    safe_mode: bool = False
+
+
+class IpForwardUpdate(BaseModel):
+    enabled: bool
+
+
+class StaticRouteCreate(BaseModel):
+    destination: str
+    gateway: Optional[str] = None
+    device: Optional[str] = None
+
+    @field_validator("destination")
+    @classmethod
+    def check_dest(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned == "default":
+            return "default"
+        validated = validate_ip_or_cidr(cleaned, allow_negation=False)
+        if not validated:
+            raise ValueError("Destino da rota obrigatório.")
+        return validated
+
+    @field_validator("gateway")
+    @classmethod
+    def check_gw(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"Gateway IPv4 inválido: '{value}'") from exc
+
+    @field_validator("device")
+    @classmethod
+    def check_dev(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return cleaned
+
+    @model_validator(mode="after")
+    def require_gw_or_dev(self) -> "StaticRouteCreate":
+        if not self.gateway and not self.device:
+            raise ValueError("Informe ao menos um Gateway ou uma Interface de saída.")
+        return self

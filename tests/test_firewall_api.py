@@ -1,0 +1,250 @@
+"""Automated tests for Janderson Firewall Web validation, auth, parser, and API routes."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "web"))
+
+from app.config import Settings
+from app.iptables_manager import IptablesManager
+from app.main import create_app
+from app.models import RuleCreate
+from app.network_manager import NetworkManager
+
+
+SAMPLE_FILTER_L_WITH_OPT = """Chain INPUT (policy ACCEPT 42 packets, 3100 bytes)
+num      pkts      bytes target     prot opt in     out     source               destination
+1          10        840 ACCEPT     all  --  lo     *       0.0.0.0/0            0.0.0.0/0
+2          20       1600 ACCEPT     tcp  --  eth0   *       10.10.20.0/24        0.0.0.0/0            tcp dpt:8080 /* web-ui */
+
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+num      pkts      bytes target     prot opt in     out     source               destination
+
+Chain OUTPUT (policy ACCEPT 15 packets, 1200 bytes)
+num      pkts      bytes target     prot opt in     out     source               destination
+"""
+
+SAMPLE_FILTER_L_NFT_NO_OPT = """Chain INPUT (policy DROP 5 packets, 300 bytes)
+num      pkts      bytes target     prot in     out     source               destination
+1          12       1024 ACCEPT     tcp  eth0   *       192.168.1.0/24       0.0.0.0/0            tcp dpt:22 /* allow-ssh */
+"""
+
+SAMPLE_FILTER_S = """-P INPUT ACCEPT
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-A INPUT -i lo -j ACCEPT
+-A INPUT -s 10.10.20.0/24 -i eth0 -p tcp -m tcp --dport 8080 -m comment --comment "web-ui" -j ACCEPT
+"""
+
+
+def make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        host="127.0.0.1",
+        port=8080,
+        admin_user="admin",
+        admin_password="secret-test-password",
+        using_default_password=False,
+        data_dir=tmp_path,
+        rules_file=tmp_path / "rules.v4",
+        snapshots_dir=tmp_path / "snapshots",
+        audit_file=tmp_path / "audit.jsonl",
+        secret_key="unit-test-secret-key",
+        session_ttl_seconds=3600,
+        rollback_timeout_seconds=30,
+        iptables_bin="iptables",
+        iptables_save_bin="iptables-save",
+        iptables_restore_bin="iptables-restore",
+        ip_bin="ip",
+        conntrack_bin="conntrack",
+    )
+
+
+def test_rule_validation_rejects_injection_and_invalid_inputs():
+    with pytest.raises(ValueError):
+        RuleCreate(chain="INPUT; rm -rf /", target="ACCEPT")
+    with pytest.raises(ValueError):
+        RuleCreate(chain="INPUT", source="999.999.999.999", target="DROP")
+    with pytest.raises(ValueError):
+        RuleCreate(chain="INPUT", protocol="icmp", dport="80", target="ACCEPT")
+    with pytest.raises(ValueError):
+        RuleCreate(table="filter", chain="INPUT", target="DNAT", to_destination="10.0.0.2:80")
+    with pytest.raises(ValueError):
+        RuleCreate(chain="INPUT", in_interface="eth0;id", target="ACCEPT")
+
+
+def test_build_rule_args_supports_multiport_negation_conntrack_and_dnat(tmp_path: Path):
+    cfg = make_settings(tmp_path)
+    fw = IptablesManager(cfg, NetworkManager(cfg))
+
+    r1 = RuleCreate(
+        table="filter",
+        chain="INPUT",
+        position=1,
+        in_interface="!lo",
+        source="10.10.20.0/24",
+        protocol="tcp",
+        dport="80,443",
+        states=["NEW", "ESTABLISHED"],
+        limit="25/sec",
+        limit_burst=50,
+        comment="Allow web",
+        target="ACCEPT",
+    )
+    args = fw.build_rule_args(r1)
+    assert args == [
+        "-I", "INPUT", "1",
+        "!", "-i", "lo",
+        "-s", "10.10.20.0/24",
+        "-p", "tcp",
+        "-m", "multiport", "--dports", "80,443",
+        "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED",
+        "-m", "limit", "--limit", "25/sec", "--limit-burst", "50",
+        "-m", "comment", "--comment", "Allow web",
+        "-j", "ACCEPT",
+    ]
+
+    r2 = RuleCreate(
+        table="nat",
+        chain="PREROUTING",
+        in_interface="eth0",
+        protocol="tcp",
+        dport="8081",
+        target="DNAT",
+        to_destination="172.28.20.10:80",
+    )
+    assert fw.build_rule_args(r2)[-4:] == ["-j", "DNAT", "--to-destination", "172.28.20.10:80"]
+
+
+def test_list_table_parses_both_legacy_and_nft_headers(tmp_path: Path):
+    cfg = make_settings(tmp_path)
+    fw = IptablesManager(cfg, NetworkManager(cfg))
+
+    # Case 1: with 'opt' column
+    def fake_exec_opt(table, args):
+        if args == ["-S"]:
+            return SAMPLE_FILTER_S
+        return SAMPLE_FILTER_L_WITH_OPT
+
+    fw._exec_iptables = fake_exec_opt  # type: ignore[method-assign]
+    parsed = fw.list_table("filter")
+    assert len(parsed["chains"]) == 3
+    input_chain = parsed["chains"][0]
+    assert input_chain["name"] == "INPUT"
+    assert input_chain["policy"] == "ACCEPT"
+    assert len(input_chain["rules"]) == 2
+    assert input_chain["rules"][1]["source"] == "10.10.20.0/24"
+    assert input_chain["rules"][1]["comment"] == "web-ui"
+
+    # Case 2: iptables-nft without 'opt' column
+    def fake_exec_no_opt(table, args):
+        if args == ["-S"]:
+            return '-A INPUT -s 192.168.1.0/24 -i eth0 -p tcp --dport 22 -m comment --comment "allow-ssh" -j ACCEPT\n'
+        return SAMPLE_FILTER_L_NFT_NO_OPT
+
+    fw._exec_iptables = fake_exec_no_opt  # type: ignore[method-assign]
+    parsed2 = fw.list_table("filter")
+    rule = parsed2["chains"][0]["rules"][0]
+    assert rule["in_interface"] == "eth0"
+    assert rule["source"] == "192.168.1.0/24"
+    assert rule["comment"] == "allow-ssh"
+
+
+def test_api_auth_and_endpoints_with_mocked_backend(tmp_path: Path):
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "test-fw"
+    net.get_ip_forward.return_value = True
+    net.get_interfaces.return_value = [
+        {"name": "eth0", "state": "UP", "mtu": 1500, "mac": "aa:bb:cc:dd:ee:01", "flags": [], "ipv4": ["172.28.10.2/24"], "ipv6": []}
+    ]
+    net.get_routes.return_value = [{"dst": "default", "gateway": "172.28.10.1", "dev": "eth0", "protocol": "boot", "scope": "", "prefsrc": "", "metric": None}]
+    net.get_connections.return_value = {"available": True, "source": "conntrack", "entries": [], "total": 0}
+    net.get_system_info.return_value = {"hostname": "test-fw", "os": "Fedora Linux 41", "kernel": "6.8", "arch": "x86_64", "ip_forward": True, "pid": 1}
+
+    fw = IptablesManager(cfg, net)
+    fw._run = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda args, stdin_text=None, timeout=10: subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout=(
+                "iptables v1.8.10 (nf_tables)\n"
+                if "--version" in args
+                else SAMPLE_FILTER_S
+                if "-S" in args
+                else "*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n"
+                if args[0] == "iptables-save"
+                else SAMPLE_FILTER_L_WITH_OPT
+            ),
+            stderr="",
+        )
+    )
+
+    app = create_app(settings=cfg, iptables_manager=fw, network_manager=net)
+    client = TestClient(app)
+
+    # Unauthenticated access rejected
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/overview").status_code == 401
+
+    # Wrong credentials rejected
+    bad = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
+    assert bad.status_code == 401
+
+    # Login succeeds & sets cookie
+    ok = client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+    assert ok.status_code == 200
+    assert ok.json()["authenticated"] is True
+
+    # Overview & tables work
+    ov = client.get("/api/overview")
+    assert ov.status_code == 200
+    assert ov.json()["system"]["hostname"] == "test-fw"
+
+    # Snapshot creation & listing
+    snap = client.post("/api/snapshots", json={"name": "baseline"})
+    assert snap.status_code == 201
+    snaps = client.get("/api/snapshots")
+    assert any(s["name"] == "baseline" for s in snaps.json()["snapshots"])
+
+    # Safe mode add rule arms rollback, then confirm disarms it
+    add = client.post(
+        "/api/rules",
+        json={"table": "filter", "chain": "INPUT", "protocol": "tcp", "dport": "443", "target": "ACCEPT", "safe_mode": True},
+    )
+    assert add.status_code == 201
+    assert add.json()["rollback"]["pending"] is True
+
+    conf = client.post("/api/rollback/confirm")
+    assert conf.status_code == 200
+    assert conf.json()["confirmed"] is True
+    assert client.get("/api/rollback/status").json()["pending"] is False
+
+
+def test_kernel_log_parser_extracts_iptables_log_entries(tmp_path: Path):
+    cfg = make_settings(tmp_path)
+    net = NetworkManager(cfg)
+    sample = (
+        "2027-01-01T12:00:01+0000 janderson-fw kernel: [FW-DROP] IN=eth0 OUT= "
+        "MAC=aa:bb SRC=203.0.113.5 DST=172.28.10.2 LEN=60 PROTO=TCP SPT=54321 DPT=22 WINDOW=64240 SYN\n"
+        "2027-01-01T12:00:02+0000 janderson-fw kernel: unrelated kernel message\n"
+    )
+    net._run = MagicMock(  # type: ignore[method-assign]
+        return_value=subprocess.CompletedProcess(args=["journalctl"], returncode=0, stdout=sample, stderr="")
+    )
+    result = net.get_kernel_logs(limit=20)
+    assert result["available"] is True
+    assert len(result["entries"]) == 1
+    entry = result["entries"][0]
+    assert entry["in_interface"] == "eth0"
+    assert entry["src"] == "203.0.113.5"
+    assert entry["dst"] == "172.28.10.2"
+    assert entry["proto"] == "TCP"
+    assert entry["dpt"] == "22"
+

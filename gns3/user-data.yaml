@@ -1,0 +1,28 @@
+#cloud-config
+# Provisionamento automático de VM Debian GenericCloud (.qcow2) no GNS3 QEMU / Proxmox / KVM
+# Instala automaticamente o Janderson Firewall Web no primeiro boot.
+
+hostname: janderson-fw
+manage_etc_hosts: true
+
+users:
+  - name: debian
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: sudo
+    shell: /bin/bash
+    lock_passwd: false
+    # Senha padrão para laboratório: firewall123 (altere em produção!)
+    plain_text_passwd: firewall123
+
+ssh_pwauth: true
+
+package_update: true
+packages:
+  - git
+  - curl
+
+runcmd:
+  - git clone https://github.com/Jandersonds/Firewall.git /root/Firewall
+  - FIREWALL_USER=admin FIREWALL_PASSWORD=firewall123 FIREWALL_PORT=8080 bash /root/Firewall/install.sh
+
+final_message: "Janderson Firewall Web (Debian) pronto! Acesse http://<IP_DA_VM>:8080 (admin / firewall123)"

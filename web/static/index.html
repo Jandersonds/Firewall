@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Janderson Firewall — Console Web IPTables</title>
+  <meta name="description" content="Servidor web completo de gerenciamento de firewall iptables para VM Debian no GNS3 e rede local." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <main id="login-view" class="login-screen hidden" aria-label="Autenticação do Firewall">
+    <section class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="login-title">Janderson Firewall</h1>
+          <p class="login-subtitle">Console de Administração IPTables</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="form-stack" autocomplete="on">
+        <div class="field">
+          <label for="login-username">Usuário</label>
+          <input id="login-username" name="username" type="text" required autocomplete="username" placeholder="admin" value="admin" />
+        </div>
+        <div class="field">
+          <label for="login-password">Senha</label>
+          <input id="login-password" name="password" type="password" required autocomplete="current-password" placeholder="••••••••" />
+        </div>
+        <p id="login-error" class="form-error hidden" role="alert"></p>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Entrar no Console</button>
+      </form>
+
+      <footer class="login-footer">
+        <span>Debian Linux · IPTables Engine · GNS3 &amp; Network Firewall</span>
+      </footer>
+    </section>
+  </main>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Navegação principal">
+      <div class="sidebar-header">
+        <div class="brand-mark small" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">Janderson FW</span>
+          <span id="sidebar-host" class="brand-host mono">firewall</span>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview" id="nav-overview">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>Visão Geral</span>
+        </button>
+        <button class="nav-item" data-view="rules" id="nav-rules">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+          <span>Regras IPTables</span>
+        </button>
+        <button class="nav-item" data-view="nat" id="nav-nat">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17 3l4 4-4 4"/><path d="M3 7h18"/><path d="M7 21l-4-4 4-4"/><path d="M21 17H3"/></svg>
+          <span>NAT &amp; Port Forward</span>
+        </button>
+        <button class="nav-item" data-view="presets" id="nav-presets">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span>Templates</span>
+        </button>
+        <button class="nav-item" data-view="network" id="nav-network">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="6" height="6" rx="1"/><rect x="16" y="4" width="6" height="6" rx="1"/><rect x="9" y="14" width="6" height="6" rx="1"/><path d="M5 10v2a2 2 0 002 2h10a2 2 0 002-2v-2"/><path d="M12 12v2"/></svg>
+          <span>Rede &amp; Conexões</span>
+        </button>
+        <button class="nav-item" data-view="backup" id="nav-backup">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          <span>Backup &amp; Snapshots</span>
+        </button>
+        <button class="nav-item" data-view="audit" id="nav-audit">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <span>Auditoria</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sys-meta">
+          <span id="sidebar-os">Debian Linux</span>
+          <span id="sidebar-ipt-ver" class="mono">iptables</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Workspace -->
+    <div class="workspace">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="btn-icon mobile-only" aria-label="Abrir menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <h1 id="page-title" class="page-title">Visão Geral</h1>
+          <span id="ip-forward-badge" class="status-chip">IP Forward: —</span>
+        </div>
+
+        <div class="topbar-actions">
+          <label class="safe-toggle" title="Quando ativo, alterações críticas são revertidas automaticamente se não forem confirmadas dentro do prazo">
+            <input type="checkbox" id="safe-mode-toggle" checked />
+            <span>Modo Seguro</span>
+          </label>
+          <button id="btn-save-persistent" class="btn btn-primary btn-sm">
+            Salvar Regras
+          </button>
+          <button id="btn-refresh" class="btn btn-ghost btn-sm" title="Atualizar dados">
+            Atualizar
+          </button>
+          <button id="btn-logout" class="btn btn-ghost btn-sm">Sair</button>
+        </div>
+      </header>
+
+      <!-- Rollback Countdown Banner -->
+      <div id="rollback-banner" class="alert-banner alert-warning hidden" role="alert">
+        <div class="alert-text">
+          <strong>Modo Seguro ativo:</strong>
+          <span id="rollback-message">Alteração aplicada.</span>
+          <span class="mono">Reversão automática em <strong id="rollback-countdown">60</strong>s.</span>
+        </div>
+        <div class="alert-actions">
+          <button id="btn-rollback-confirm" class="btn btn-success btn-sm">Confirmar Alteração</button>
+          <button id="btn-rollback-revert" class="btn btn-danger btn-sm">Reverter Agora</button>
+        </div>
+      </div>
+
+      <!-- Default Password Warning -->
+      <div id="default-pw-banner" class="alert-banner alert-info hidden">
+        <div class="alert-text">
+          Usando senha padrão (<code>firewall123</code>). Defina a variável de ambiente <code>FIREWALL_PASSWORD</code> em produção.
+        </div>
+        <button id="btn-dismiss-pw" class="btn btn-ghost btn-xs">Ocultar</button>
+      </div>
+
+      <!-- Main Scrollable Content -->
+      <main class="content">
+        <!-- VIEW: OVERVIEW -->
+        <section id="view-overview" class="view">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Regras Ativas</span>
+              <strong id="metric-total-rules" class="metric-value mono">0</strong>
+              <span id="metric-dirty-label" class="metric-sub">Sincronizado</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Política INPUT</span>
+              <strong id="metric-policy-input" class="metric-value mono">—</strong>
+              <span class="metric-sub">Tabela filter</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Política FORWARD</span>
+              <strong id="metric-policy-forward" class="metric-value mono">—</strong>
+              <span class="metric-sub">Tráfego roteado</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Interfaces Ativas</span>
+              <strong id="metric-interfaces" class="metric-value mono">0</strong>
+              <span id="metric-kernel" class="metric-sub mono">kernel</span>
+            </article>
+          </div>
+
+          <div class="split-grid">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Políticas Padrão (filter)</h2>
+                <button class="btn btn-ghost btn-xs" data-goto="rules">Gerenciar Regras</button>
+              </div>
+              <div id="overview-policies" class="policy-list"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Interfaces de Rede</h2>
+                <button class="btn btn-ghost btn-xs" data-goto="network">Ver Rotas e Conntrack</button>
+              </div>
+              <div id="overview-interfaces" class="compact-list"></div>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Atividade Recente</h2>
+              <button class="btn btn-ghost btn-xs" data-goto="audit">Ver Log Completo</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Horário (UTC)</th>
+                    <th>Usuário</th>
+                    <th>Ação</th>
+                    <th>Detalhes</th>
+                  </tr>
+                </thead>
+                <tbody id="overview-audit-body"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <!-- VIEW: RULES -->
+        <section id="view-rules" class="view hidden">
+          <div class="toolbar">
+            <div class="segmented-tabs" role="tablist" aria-label="Tabelas do IPTables">
+              <button class="seg-tab active" data-table="filter" id="tab-table-filter">filter</button>
+              <button class="seg-tab" data-table="nat" id="tab-table-nat">nat</button>
+              <button class="seg-tab" data-table="mangle" id="tab-table-mangle">mangle</button>
+            </div>
+
+            <div class="toolbar-right">
+              <input id="rules-search" type="search" class="search-input" placeholder="Filtrar IP, porta, target..." />
+              <button id="btn-open-rule-modal" class="btn btn-primary btn-sm">+ Nova Regra</button>
+              <button id="btn-open-chain-modal" class="btn btn-secondary btn-sm">+ Nova Chain</button>
+              <button id="btn-zero-counters" class="btn btn-ghost btn-sm">Zerar Contadores</button>
+              <button id="btn-flush-table" class="btn btn-danger-outline btn-sm">Limpar Tabela</button>
+            </div>
+          </div>
+
+          <div id="chains-container" class="chains-stack"></div>
+        </section>
+
+        <!-- VIEW: NAT & PORT FORWARDING -->
+        <section id="view-nat" class="view hidden">
+          <div class="split-grid">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Port Forwarding (DNAT)</h2>
+                <span class="badge badge-nat">PREROUTING + FORWARD</span>
+              </div>
+              <form id="port-forward-form" class="form-stack">
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="pf-iface">Interface de Entrada (WAN)</label>
+                    <select id="pf-iface" class="iface-select" data-include-any="true"></select>
+                  </div>
+                  <div class="field">
+                    <label for="pf-proto">Protocolo</label>
+                    <select id="pf-proto">
+                      <option value="tcp">TCP</option>
+                      <option value="udp">UDP</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row-3">
+                  <div class="field">
+                    <label for="pf-ext-port">Porta Externa</label>
+                    <input id="pf-ext-port" type="number" min="1" max="65535" required placeholder="8081" />
+                  </div>
+                  <div class="field">
+                    <label for="pf-int-ip">IP Interno (LAN/DMZ)</label>
+                    <input id="pf-int-ip" type="text" required placeholder="10.10.20.10" />
+                  </div>
+                  <div class="field">
+                    <label for="pf-int-port">Porta Interna</label>
+                    <input id="pf-int-port" type="number" min="1" max="65535" required placeholder="80" />
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="pf-source">Origem Restrita (opcional)</label>
+                    <input id="pf-source" type="text" placeholder="Ex: 203.0.113.0/24" />
+                  </div>
+                  <div class="field">
+                    <label for="pf-comment">Comentário</label>
+                    <input id="pf-comment" type="text" placeholder="Ex: web-dmz" />
+                  </div>
+                </div>
+                <label class="checkbox-row">
+                  <input id="pf-add-fwd" type="checkbox" checked />
+                  <span>Criar automaticamente regra correspondente em <code>filter/FORWARD</code></span>
+                </label>
+                <button type="submit" class="btn btn-primary">Criar Redirecionamento DNAT</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Compartilhamento / MASQUERADE</h2>
+                <span class="badge badge-nat">POSTROUTING</span>
+              </div>
+              <form id="masquerade-form" class="form-stack">
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="masq-wan">Interface de Saída (WAN) *</label>
+                    <select id="masq-wan" class="iface-select" required></select>
+                  </div>
+                  <div class="field">
+                    <label for="masq-lan">Interface Interna (LAN)</label>
+                    <select id="masq-lan" class="iface-select" data-include-any="true"></select>
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <div class="field">
+                    <label for="masq-cidr">Sub-rede LAN (CIDR)</label>
+                    <input id="masq-cidr" type="text" placeholder="Ex: 10.10.20.0/24" />
+                  </div>
+                  <div class="field">
+                    <label for="masq-comment">Comentário</label>
+                    <input id="masq-comment" type="text" placeholder="Ex: nat-saida-lan" />
+                  </div>
+                </div>
+                <label class="checkbox-row">
+                  <input id="masq-ipfwd" type="checkbox" checked />
+                  <span>Ativar <code>net.ipv4.ip_forward = 1</code> automaticamente</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="masq-fwd-rules" type="checkbox" checked />
+                  <span>Adicionar regras stateful LAN → WAN e retorno em <code>filter/FORWARD</code></span>
+                </label>
+                <button type="submit" class="btn btn-primary">Aplicar MASQUERADE</button>
+              </form>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Regras Ativas na Tabela NAT</h2>
+              <button class="btn btn-ghost btn-xs" id="btn-refresh-nat">Atualizar NAT</button>
+            </div>
+            <div id="nat-rules-summary"></div>
+          </section>
+        </section>
+
+        <!-- VIEW: PRESETS -->
+        <section id="view-presets" class="view hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Perfis de Hardening e Topologia</h2>
+                <p class="panel-subtitle">Aplique conjuntos testados de regras com proteção anti-lockout e suporte ao Modo Seguro.</p>
+              </div>
+            </div>
+            <div id="presets-grid" class="presets-grid"></div>
+          </div>
+        </section>
+
+        <!-- VIEW: NETWORK & CONNECTIONS -->
+        <section id="view-network" class="view hidden">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Roteamento do Kernel</h2>
+                <p class="panel-subtitle">Necessário para atuar como gateway/roteador entre interfaces no GNS3 e na rede real.</p>
+              </div>
+              <label class="switch-control">
+                <input type="checkbox" id="network-ip-forward-toggle" />
+                <span class="switch-label"><code>net.ipv4.ip_forward</code></span>
+              </label>
+            </div>
+            <div id="network-interfaces-table" class="table-wrap"></div>
+          </div>
+
+          <div class="split-grid-wide">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Tabela de Rotas IPv4</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Destino</th>
+                      <th>Gateway</th>
+                      <th>Interface</th>
+                      <th>Escopo</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="routes-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Adicionar Rota Estática</h2>
+              </div>
+              <form id="route-form" class="form-stack">
+                <div class="field">
+                  <label for="route-dst">Destino (CIDR ou <code>default</code>)</label>
+                  <input id="route-dst" type="text" required placeholder="Ex: 192.168.50.0/24 ou default" />
+                </div>
+                <div class="field">
+                  <label for="route-gw">Gateway (opcional se informar interface)</label>
+                  <input id="route-gw" type="text" placeholder="Ex: 10.10.10.1" />
+                </div>
+                <div class="field">
+                  <label for="route-dev">Interface (opcional)</label>
+                  <select id="route-dev" class="iface-select" data-include-any="true"></select>
+                </div>
+                <button type="submit" class="btn btn-primary">Aplicar Rota</button>
+              </form>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Conexões Ativas (conntrack)</h2>
+                <p id="conntrack-meta" class="panel-subtitle">Rastreamento stateful de sessões e traduções NAT.</p>
+              </div>
+              <input id="conntrack-search" type="search" class="search-input" placeholder="Filtrar IP, porta ou estado..." />
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Proto</th>
+                    <th>Estado</th>
+                    <th>Origem</th>
+                    <th>Destino</th>
+                    <th>Retorno NAT</th>
+                  </tr>
+                </thead>
+                <tbody id="conntrack-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <!-- VIEW: BACKUP & SNAPSHOTS -->
+        <section id="view-backup" class="view hidden">
+          <div class="split-grid">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Snapshots Nomeados</h2>
+              </div>
+              <form id="snapshot-form" class="inline-form">
+                <input id="snapshot-name" type="text" required placeholder="Ex: antes-nat-dmz" pattern="[A-Za-z0-9._\-]{1,48}" />
+                <button type="submit" class="btn btn-primary btn-sm">Criar Snapshot</button>
+              </form>
+              <div id="snapshots-list" class="compact-list mt-md"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Persistência no Boot</h2>
+              </div>
+              <p class="panel-subtitle">
+                As regras salvas em <code>/etc/janderson-firewall/rules.v4</code> são recarregadas automaticamente no boot pelo serviço <code>systemd</code> (<code>janderson-firewall.service</code>).
+              </p>
+              <div class="action-row mt-md">
+                <button id="btn-backup-save" class="btn btn-primary">Salvar Regras Atuais Agora</button>
+                <button id="btn-backup-download" class="btn btn-secondary">Baixar arquivo .v4</button>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Editor Raw (<code>iptables-save</code> / <code>iptables-restore</code>)</h2>
+                <p class="panel-subtitle">Valide a sintaxe antes de aplicar para evitar interrupções.</p>
+              </div>
+              <div class="action-row">
+                <button id="btn-raw-load" class="btn btn-ghost btn-sm">Carregar Regras Ativas</button>
+                <button id="btn-raw-validate" class="btn btn-secondary btn-sm">Validar (--test)</button>
+                <button id="btn-raw-apply" class="btn btn-primary btn-sm">Aplicar Configuração</button>
+              </div>
+            </div>
+            <textarea id="raw-editor" class="code-editor mono" rows="16" spellcheck="false" placeholder="# Clique em 'Carregar Regras Ativas' ou cole um arquivo iptables-save..."></textarea>
+          </section>
+        </section>
+
+        <!-- VIEW: AUDIT -->
+        <section id="view-audit" class="view hidden">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Logs de Pacotes do Kernel (<code>-j LOG</code>)</h2>
+                <p id="kernel-logs-meta" class="panel-subtitle">Eventos registrados por regras <code>-j LOG</code> (via <code>journalctl -k</code> / <code>dmesg</code> na VM Debian).</p>
+              </div>
+              <button id="btn-refresh-klogs" class="btn btn-ghost btn-sm">Atualizar Logs</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Proto</th>
+                    <th>In → Out</th>
+                    <th>Origem</th>
+                    <th>Destino</th>
+                    <th>Linha do Kernel</th>
+                  </tr>
+                </thead>
+                <tbody id="kernel-logs-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h2>Histórico de Auditoria</h2>
+              <button id="btn-refresh-audit" class="btn btn-ghost btn-sm">Atualizar</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Data/Hora (UTC)</th>
+                    <th>Usuário</th>
+                    <th>Ação</th>
+                    <th>Tabela</th>
+                    <th>Status</th>
+                    <th>Detalhes</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD RULE -->
+  <div id="modal-rule" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-rule-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="modal-rule-title">Nova Regra IPTables</h2>
+        <button class="btn-icon" data-close-modal="modal-rule" aria-label="Fechar">&times;</button>
+      </div>
+      <form id="rule-form" class="modal-body form-stack">
+        <div class="form-row-3">
+          <div class="field">
+            <label for="rule-table">Tabela</label>
+            <select id="rule-table">
+              <option value="filter">filter</option>
+              <option value="nat">nat</option>
+              <option value="mangle">mangle</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="rule-chain">Chain</label>
+            <select id="rule-chain"></select>
+          </div>
+          <div class="field">
+            <label for="rule-position">Posição (opcional)</label>
+            <input id="rule-position" type="number" min="1" placeholder="Final (-A)" />
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="rule-in-if">Interface Entrada (-i)</label>
+            <select id="rule-in-if" class="iface-select" data-include-any="true"></select>
+          </div>
+          <div class="field">
+            <label for="rule-out-if">Interface Saída (-o)</label>
+            <select id="rule-out-if" class="iface-select" data-include-any="true"></select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="rule-src">IP/CIDR Origem (-s)</label>
+            <input id="rule-src" type="text" placeholder="Ex: 10.10.20.0/24 ou !192.168.1.5" />
+          </div>
+          <div class="field">
+            <label for="rule-dst">IP/CIDR Destino (-d)</label>
+            <input id="rule-dst" type="text" placeholder="Ex: 0.0.0.0/0 ou 10.10.30.10" />
+          </div>
+        </div>
+
+        <div class="form-row-3">
+          <div class="field">
+            <label for="rule-proto">Protocolo</label>
+            <select id="rule-proto">
+              <option value="all">all (todos)</option>
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+              <option value="icmp">icmp</option>
+              <option value="gre">gre</option>
+              <option value="esp">esp</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="rule-sport">Porta Origem</label>
+            <input id="rule-sport" type="text" placeholder="Ex: 1024:65535" disabled />
+          </div>
+          <div class="field">
+            <label for="rule-dport">Porta(s) Destino</label>
+            <input id="rule-dport" type="text" placeholder="Ex: 80,443 ou 8000:8080" disabled />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Estados da Conexão (conntrack)</label>
+          <div class="chip-checkboxes">
+            <label><input type="checkbox" name="rule-state" value="NEW" /> NEW</label>
+            <label><input type="checkbox" name="rule-state" value="ESTABLISHED" /> ESTABLISHED</label>
+            <label><input type="checkbox" name="rule-state" value="RELATED" /> RELATED</label>
+            <label><input type="checkbox" name="rule-state" value="INVALID" /> INVALID</label>
+          </div>
+        </div>
+
+        <div class="form-row-3">
+          <div class="field">
+            <label for="rule-target">Ação / Target (-j)</label>
+            <select id="rule-target">
+              <option value="ACCEPT">ACCEPT</option>
+              <option value="DROP">DROP</option>
+              <option value="REJECT">REJECT</option>
+              <option value="LOG">LOG</option>
+              <option value="MASQUERADE">MASQUERADE</option>
+              <option value="DNAT">DNAT</option>
+              <option value="SNAT">SNAT</option>
+              <option value="RETURN">RETURN</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="rule-limit">Rate Limit (opcional)</label>
+            <input id="rule-limit" type="text" placeholder="Ex: 25/sec ou 10/min" />
+          </div>
+          <div class="field">
+            <label for="rule-burst">Burst (opcional)</label>
+            <input id="rule-burst" type="number" min="1" placeholder="Ex: 50" />
+          </div>
+        </div>
+
+        <div id="rule-extra-dnat" class="field hidden">
+          <label for="rule-to-dest">--to-destination (DNAT)</label>
+          <input id="rule-to-dest" type="text" placeholder="Ex: 10.10.20.10:80" />
+        </div>
+        <div id="rule-extra-snat" class="field hidden">
+          <label for="rule-to-src">--to-source (SNAT)</label>
+          <input id="rule-to-src" type="text" placeholder="Ex: 203.0.113.10" />
+        </div>
+        <div id="rule-extra-reject" class="field hidden">
+          <label for="rule-reject-with">--reject-with</label>
+          <select id="rule-reject-with">
+            <option value="">Padrão (icmp-port-unreachable)</option>
+            <option value="icmp-port-unreachable">icmp-port-unreachable</option>
+            <option value="icmp-host-unreachable">icmp-host-unreachable</option>
+            <option value="icmp-admin-prohibited">icmp-admin-prohibited</option>
+            <option value="tcp-reset">tcp-reset (somente TCP)</option>
+          </select>
+        </div>
+        <div id="rule-extra-log" class="field hidden">
+          <label for="rule-log-prefix">--log-prefix</label>
+          <input id="rule-log-prefix" type="text" maxlength="28" placeholder="Ex: [FW-DROP]" />
+        </div>
+
+        <div class="field">
+          <label for="rule-comment">Comentário</label>
+          <input id="rule-comment" type="text" maxlength="128" placeholder="Ex: Permitir HTTPS da rede corporativa" />
+        </div>
+
+        <div class="cmd-preview">
+          <span class="cmd-preview-label">Prévia do comando</span>
+          <code id="rule-cmd-preview" class="mono">iptables -t filter -A INPUT -j ACCEPT</code>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-rule">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Adicionar Regra</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE CUSTOM CHAIN -->
+  <div id="modal-chain" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-chain-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-chain-title">Criar Chain Personalizada</h2>
+        <button class="btn-icon" data-close-modal="modal-chain" aria-label="Fechar">&times;</button>
+      </div>
+      <form id="chain-form" class="modal-body form-stack">
+        <div class="field">
+          <label for="chain-table">Tabela</label>
+          <select id="chain-table">
+            <option value="filter">filter</option>
+            <option value="nat">nat</option>
+            <option value="mangle">mangle</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="chain-name">Nome da Chain</label>
+          <input id="chain-name" type="text" required pattern="[A-Za-z0-9_\-]{1,28}" placeholder="Ex: DMZ_RULES ou BLOCKLIST" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="modal-chain">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Criar Chain</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
