@@ -531,11 +531,36 @@ class DhcpHostManager:
 
         return nets
 
+    def _is_proxy_wpad_active(self) -> bool:
+        proxy_file = self.settings.data_dir / "proxy.json"
+        if not proxy_file.exists():
+            return False
+        try:
+            pdata = json.loads(proxy_file.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict):
+                return bool(pdata.get("enabled", False)) and bool(pdata.get("wpad_dhcp_enabled", True))
+        except (OSError, json.JSONDecodeError):
+            pass
+        return False
+
     def render_dnsmasq_config(self, cfg: dict[str, Any]) -> str:
         pools = [p for p in cfg.get("pools", []) if p.get("enabled")]
         reservations = cfg.get("reservations", [])
         dns_enabled = bool(cfg.get("dns_enabled", False))
         wan_ifaces = self._get_wan_interfaces()
+        wpad_active = self._is_proxy_wpad_active()
+        panel_port = int(self.settings.port)
+
+        # Fallback gateway lookup by interface name if pool gateway is omitted
+        iface_gw_map: dict[str, str] = {}
+        if wpad_active:
+            for item in self.network.get_interfaces():
+                cidrs = item.get("ipv4") or []
+                if cidrs:
+                    try:
+                        iface_gw_map[item["name"]] = str(ipaddress.IPv4Interface(cidrs[0]).ip)
+                    except ValueError:
+                        pass
 
         lines = [
             "# Gerado automaticamente pelo FW (Servidor DHCP Local)",
@@ -552,6 +577,11 @@ class DhcpHostManager:
         for wan_if in wan_ifaces:
             lines.append(f"no-dhcp-interface={wan_if}")
         if wan_ifaces:
+            lines.append("")
+
+        if not wpad_active:
+            lines.append('# WPAD desativado (evita cache antigo no Windows)')
+            lines.append('dhcp-option=252,"\\n"')
             lines.append("")
 
         for p in pools:
@@ -574,6 +604,10 @@ class DhcpHostManager:
                 lines.append(f"dhcp-option=tag:{tag},option:dns-server,{','.join(dns_list)}")
             if p.get("domain"):
                 lines.append(f"dhcp-option=tag:{tag},option:domain-name,{p['domain']}")
+            if wpad_active:
+                wpad_host = p.get("gateway") or iface_gw_map.get(iface)
+                if wpad_host:
+                    lines.append(f'dhcp-option=tag:{tag},252,"http://{wpad_host}:{panel_port}/wpad.dat"')
             lines.append("")
 
         if reservations:
@@ -586,6 +620,17 @@ class DhcpHostManager:
             lines.append("")
 
         return "\n".join(lines)
+
+    def sync_wpad_from_proxy(self) -> Optional[str]:
+        """Re-render and reload dnsmasq when Proxy WPAD status changes (if DHCP pools exist)."""
+        with self._lock:
+            cfg = self.load_config()
+            enabled_pools = [p for p in cfg.get("pools", []) if p.get("enabled")]
+            if not enabled_pools:
+                return None
+            self._apply_dnsmasq(cfg, ensure_firewall_rules=False)
+            state_txt = "ativado" if self._is_proxy_wpad_active() else "desativado"
+            return f"WPAD via DHCP (opção 252) {state_txt} para {len(enabled_pools)} pool(s)."
 
     def _get_dnsmasq_status(self) -> dict[str, Any]:
         ver_res = self._run(["dnsmasq", "--version"])

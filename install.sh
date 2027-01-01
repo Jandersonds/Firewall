@@ -84,18 +84,27 @@ if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dn
   echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi
 
-# 3. Habilitar roteamento IPv4 e suporte a VLAN 802.1Q persistentes no kernel
-echo "[3/6] Configurando kernel (ip_forward = 1 e módulo 8021q)..."
+# 3. Habilitar roteamento IPv4, suporte a VLAN 802.1Q e otimizações de alta vazão no kernel
+echo "[3/6] Configurando kernel (ip_forward = 1, módulo 8021q e tuning TCP/BBR)..."
 mkdir -p /etc/sysctl.d /etc/modules-load.d
 echo "8021q" > /etc/modules-load.d/fw-vlan.conf
 modprobe 8021q >/dev/null 2>&1 || true
+modprobe tcp_bbr >/dev/null 2>&1 || true
 cat > "${SYSCTL_FILE}" <<'EOF'
-# FW — Habilita roteamento IPv4 e proteção básica TCP
+# FW — Roteamento IPv4, proteção TCP e alta vazão (Gigabit+)
 net.ipv4.ip_forward = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.netdev_max_backlog = 16384
+net.netfilter.nf_conntrack_max = 262144
 EOF
 sysctl --system >/dev/null 2>&1 || sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 || true
 

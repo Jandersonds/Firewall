@@ -722,7 +722,21 @@
                     <h2>Configuração do Proxy Autenticado (Squid)</h2>
                     <p class="panel-subtitle">Exige login e senha dos usuários da rede local para navegar na Internet conforme o grupo e domínio/categoria.</p>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Proxy</button>
+                  <div class="action-row">
+                    <button type="button" id="btn-proxy-test" class="btn btn-secondary btn-sm">Testar Popup 407</button>
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Proxy</button>
+                  </div>
+                </div>
+
+                <div id="proxy-no-users-warn" class="alert-banner alert-warning hidden" style="margin-bottom:12px;border-radius:8px;">
+                  <div class="alert-text">
+                    <strong>Atenção:</strong> Nenhum usuário ativo cadastrado. Crie pelo menos 1 usuário na aba <strong>Usuários</strong> para que os clientes consigam fazer login no popup.
+                  </div>
+                </div>
+
+                <div id="proxy-test-result" class="cmd-preview hidden" style="margin-bottom:14px;">
+                  <span class="cmd-preview-label">Diagnóstico do Proxy (HTTP 407)</span>
+                  <code id="proxy-test-output" class="mono">—</code>
                 </div>
 
                 <div class="form-row-3">
@@ -748,12 +762,16 @@
                     <span>Exigir <strong>usuário e senha</strong> (<code>basic_ncsa_auth</code>) para todos os clientes da rede local</span>
                   </label>
                   <label class="checkbox-row">
+                    <input id="proxy-wpad-dhcp" type="checkbox" checked />
+                    <span><strong>Detecção Automática WPAD via DHCP (opção 252):</strong> envia <code>/wpad.dat</code> automaticamente para clientes Windows/Linux/macOS abrirem o popup sem configurar proxy manual</span>
+                  </label>
+                  <label class="checkbox-row">
                     <input id="proxy-ensure-input" type="checkbox" checked />
-                    <span>Liberar automaticamente a porta do proxy em <code>filter/INPUT</code> nas interfaces locais</span>
+                    <span>Liberar automaticamente as portas do proxy e WPAD em <code>filter/INPUT</code> nas interfaces locais</span>
                   </label>
                   <label class="checkbox-row">
                     <input id="proxy-force-block" type="checkbox" />
-                    <span><strong>Forçar uso do Proxy:</strong> bloquear navegação direta <code>TCP 80,443</code> em <code>filter/FORWARD</code> (impede burlar o proxy)</span>
+                    <span><strong>Forçar uso do Proxy:</strong> rejeitar navegação direta <code>TCP 80,443</code> e <code>UDP 443 (QUIC)</code> em <code>filter/FORWARD</code> (impede burlar o proxy)</span>
                   </label>
                 </div>
 

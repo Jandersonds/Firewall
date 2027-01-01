@@ -679,7 +679,7 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
     )
     assert u2.status_code == 201
 
-    # Enable proxy with auth + force direct block
+    # Enable proxy with auth + force direct block + WPAD DHCP Option 252
     s_res = client.put(
         "/api/proxy/settings",
         json={
@@ -689,6 +689,7 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
             "allowed_subnets": ["10.10.20.0/24"],
             "bypass_ips": ["10.10.20.10"],
             "force_proxy_block_direct": True,
+            "wpad_dhcp_enabled": True,
             "ensure_firewall_input": True,
             "global_blocked_categories": ["adulto", "apostas"],
             "global_allowed_domains": ["gov.br"],
@@ -697,7 +698,8 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
     assert s_res.status_code == 200
 
     conf_text = squid_conf.read_text(encoding="utf-8")
-    assert "http_port 3128" in conf_text
+    assert "http_port 0.0.0.0:3128" in conf_text
+    assert "cache deny all" in conf_text
     assert "dns_v4_first" not in conf_text
     assert "acl authenticated proxy_auth REQUIRED" in conf_text
     assert "http_access deny !authenticated" in conf_text
@@ -706,6 +708,38 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
     assert "acl grp_caixa_time time SMTWHFA 08:00-18:00" in conf_text
     assert "http_access deny grp_caixa" in conf_text
     assert "maria:$6$saltsalt$hashedpw" in pm.passwd_file.read_text(encoding="utf-8")
+
+    # /wpad.dat returns strict PROXY when enabled + force_proxy
+    wpad = client.get("/wpad.dat", headers={"host": "10.10.20.1:8080"})
+    assert wpad.status_code == 200
+    assert 'return "PROXY 10.10.20.1:3128";' in wpad.text
+
+    # DHCP config automatically includes Option 252 pointing to /wpad.dat
+    dhcp_conf_preview = dm.render_dnsmasq_config(
+        {
+            "dns_enabled": False,
+            "pools": [
+                {
+                    "interface": "ens5",
+                    "enabled": True,
+                    "range_start": "10.10.20.100",
+                    "range_end": "10.10.20.200",
+                    "netmask": "255.255.255.0",
+                    "gateway": "10.10.20.1",
+                    "dns_servers": ["1.1.1.1"],
+                    "lease_time": "12h",
+                }
+            ],
+            "reservations": [],
+        }
+    )
+    assert 'dhcp-option=tag:ens5,252,"http://10.10.20.1:8080/wpad.dat"' in dhcp_conf_preview
+
+    # /api/proxy/test returns structured diagnostic report
+    t_res = client.post("/api/proxy/test")
+    assert t_res.status_code == 200
+    assert t_res.json()["enabled_users"] == 2
+    assert t_res.json()["wpad_url"] == "http://10.10.20.1:8080/wpad.dat"
 
     # Access log parser extracts DENIED and ALLOWED with username
     logs = client.get("/api/proxy/logs")

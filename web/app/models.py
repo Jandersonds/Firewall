@@ -772,6 +772,7 @@ class ProxySettingsUpdate(BaseModel):
     allowed_subnets: list[str] = Field(default_factory=list)
     bypass_ips: list[str] = Field(default_factory=list)
     force_proxy_block_direct: bool = False
+    wpad_dhcp_enabled: bool = True
     ensure_firewall_input: bool = True
     global_blocked_categories: list[str] = Field(default_factory=list)
     global_blocked_domains: list[str] = Field(default_factory=list)

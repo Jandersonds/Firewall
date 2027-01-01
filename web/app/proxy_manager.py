@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 from datetime import datetime, timezone
@@ -197,6 +198,7 @@ class ProxyManager:
         firewall: IptablesManager,
         zones: ZonesManager,
         vlans: VlanManager,
+        dhcp_manager: Optional[Any] = None,
         squid_conf_file: Path = SQUID_CONF_FILE,
         access_log_file: Path = SQUID_ACCESS_LOG,
     ):
@@ -205,6 +207,7 @@ class ProxyManager:
         self.firewall = firewall
         self.zones = zones
         self.vlans = vlans
+        self.dhcp = dhcp_manager
         self.squid_conf_file = squid_conf_file
         self.access_log_file = access_log_file
 
@@ -267,6 +270,7 @@ class ProxyManager:
             "allowed_subnets": self._detect_local_subnets(),
             "bypass_ips": [],
             "force_proxy_block_direct": False,
+            "wpad_dhcp_enabled": True,
             "ensure_firewall_input": True,
             "global_blocked_categories": ["adulto", "apostas"],
             "global_blocked_domains": [],
@@ -378,7 +382,10 @@ class ProxyManager:
         port = int(cfg.get("port", 3128))
         require_auth = bool(cfg.get("require_auth", True))
         auth_realm = cfg.get("auth_realm", "FW Proxy - Autenticacao Obrigatoria")
-        allowed_subnets = cfg.get("allowed_subnets") or self._detect_local_subnets()
+        detected_nets = self._detect_local_subnets()
+        configured_nets = cfg.get("allowed_subnets") or []
+        # Always include currently active LAN/LAN_BACKUP/VLAN subnets so local clients never hit 403 before 407
+        allowed_subnets = list(dict.fromkeys([*configured_nets, *detected_nets]))
         bypass_ips = cfg.get("bypass_ips") or []
         categories: dict[str, dict[str, Any]] = cfg.get("categories") or {}
         groups: list[dict[str, Any]] = cfg.get("groups") or []
@@ -391,10 +398,11 @@ class ProxyManager:
             "# Gerado automaticamente pelo FW (Proxy Autenticado & Filtro Web)",
             "# Nao edite manualmente se gerenciar o proxy pelo painel web.",
             "",
-            f"http_port {port}",
+            f"http_port 0.0.0.0:{port}",
             "visible_hostname fw-proxy",
             "forwarded_for delete",
             "via off",
+            "cache deny all",
             f"access_log daemon:{self.access_log_file} squid",
             "",
             "# Portas seguras",
@@ -629,54 +637,60 @@ class ProxyManager:
         port = str(cfg.get("port", 3128))
         local_ifaces, wan_ifaces = self._get_local_and_wan_ifaces()
 
-        # 1. Allow proxy port in INPUT on local interfaces (or allowed_subnets)
+        # 1. Allow proxy port AND WPAD/PAC web port in INPUT on local interfaces
         if cfg.get("ensure_firewall_input", True):
+            panel_port = str(self.settings.port)
+            ports_to_allow = [(port, "in")]
+            if panel_port != port:
+                ports_to_allow.append((panel_port, "wpad"))
             if local_ifaces:
                 for iface in local_ifaces:
+                    for pnum, kind in ports_to_allow:
+                        args = [
+                            "-I",
+                            "INPUT",
+                            "1",
+                            "-i",
+                            iface,
+                            "-p",
+                            "tcp",
+                            "--dport",
+                            pnum,
+                            "-m",
+                            "comment",
+                            "--comment",
+                            f"fw-proxy-{kind}-{iface}",
+                            "-j",
+                            "ACCEPT",
+                        ]
+                        self.firewall._exec_iptables("filter", args)
+                        executed.append(f"iptables -t filter {' '.join(args)}")
+            else:
+                for pnum, kind in ports_to_allow:
                     args = [
                         "-I",
                         "INPUT",
                         "1",
-                        "-i",
-                        iface,
                         "-p",
                         "tcp",
                         "--dport",
-                        port,
+                        pnum,
                         "-m",
                         "comment",
                         "--comment",
-                        f"fw-proxy-in-{iface}",
+                        f"fw-proxy-{kind}-all",
                         "-j",
                         "ACCEPT",
                     ]
                     self.firewall._exec_iptables("filter", args)
                     executed.append(f"iptables -t filter {' '.join(args)}")
-            else:
-                args = [
-                    "-I",
-                    "INPUT",
-                    "1",
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    port,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    "fw-proxy-in-all",
-                    "-j",
-                    "ACCEPT",
-                ]
-                self.firewall._exec_iptables("filter", args)
-                executed.append(f"iptables -t filter {' '.join(args)}")
 
-        # 2. Optional Force Proxy: block direct HTTP/HTTPS (TCP 80,443 + UDP 443 QUIC) from LAN/VLAN to WAN so users MUST use proxy auth!
+        # 2. Optional Force Proxy: block direct HTTP/HTTPS (TCP 80,443 + UDP 443 QUIC) with instant REJECT
+        # so browsers do not hang 30s on TCP timeout and immediately use Proxy/WPAD!
         if cfg.get("force_proxy_block_direct", False) and local_ifaces and wan_ifaces:
-            # First insert DROP rules for TCP 80,443 and UDP 443 (QUIC)
             for lif in local_ifaces:
                 for wif in wan_ifaces:
-                    drop_args = [
+                    tcp_rej_args = [
                         "-I",
                         "FORWARD",
                         "1",
@@ -695,10 +709,12 @@ class ProxyManager:
                         "--comment",
                         f"fw-proxy-force-{lif}-{wif}",
                         "-j",
-                        "DROP",
+                        "REJECT",
+                        "--reject-with",
+                        "tcp-reset",
                     ]
-                    self.firewall._exec_iptables("filter", drop_args)
-                    executed.append(f"iptables -t filter {' '.join(drop_args)}")
+                    self.firewall._exec_iptables("filter", tcp_rej_args)
+                    executed.append(f"iptables -t filter {' '.join(tcp_rej_args)}")
 
                     quic_args = [
                         "-I",
@@ -717,12 +733,14 @@ class ProxyManager:
                         "--comment",
                         f"fw-proxy-force-quic-{lif}-{wif}",
                         "-j",
-                        "DROP",
+                        "REJECT",
+                        "--reject-with",
+                        "icmp-port-unreachable",
                     ]
                     self.firewall._exec_iptables("filter", quic_args)
                     executed.append(f"iptables -t filter {' '.join(quic_args)}")
 
-            # Insert bypass_ips ABOVE the forced DROP rules so exempt servers still reach 80/443 directly
+            # Insert bypass_ips ABOVE the forced REJECT rules so exempt servers still reach 80/443 directly
             for bip in cfg.get("bypass_ips") or []:
                 byp_args = [
                     "-I",
@@ -864,6 +882,7 @@ class ProxyManager:
             "allowed_subnets": cfg.get("allowed_subnets") or self._detect_local_subnets(),
             "bypass_ips": cfg.get("bypass_ips") or [],
             "force_proxy_block_direct": bool(cfg.get("force_proxy_block_direct", False)),
+            "wpad_dhcp_enabled": bool(cfg.get("wpad_dhcp_enabled", True)),
             "ensure_firewall_input": bool(cfg.get("ensure_firewall_input", True)),
             "global_blocked_categories": cfg.get("global_blocked_categories") or [],
             "global_blocked_domains": cfg.get("global_blocked_domains") or [],
@@ -883,6 +902,7 @@ class ProxyManager:
             cfg["allowed_subnets"] = req.allowed_subnets or self._detect_local_subnets()
             cfg["bypass_ips"] = req.bypass_ips
             cfg["force_proxy_block_direct"] = req.force_proxy_block_direct
+            cfg["wpad_dhcp_enabled"] = req.wpad_dhcp_enabled
             cfg["ensure_firewall_input"] = req.ensure_firewall_input
             cfg["global_blocked_categories"] = req.global_blocked_categories
             cfg["global_blocked_domains"] = req.global_blocked_domains
@@ -890,10 +910,29 @@ class ProxyManager:
             self.save_config(cfg)
 
             apply_res = self._apply_squid(cfg)
+            notes = list(apply_res.get("notes") or [])
+
+            # Sync DHCP Option 252 (WPAD) automatically if DHCP pools are active
+            if self.dhcp is not None:
+                try:
+                    wpad_note = self.dhcp.sync_wpad_from_proxy()
+                    if wpad_note:
+                        notes.append(wpad_note)
+                except Exception as exc:
+                    notes.append(f"Aviso WPAD/DHCP: {exc}")
+
+            if req.enabled and req.require_auth:
+                active_users = [u for u in (cfg.get("users") or []) if u.get("enabled", True)]
+                if not active_users:
+                    notes.append(
+                        "AVISO: Nenhum usuário ativo cadastrado — crie pelo menos 1 usuário na aba 'Usuários' para liberar o login."
+                    )
+
+            apply_res["notes"] = notes
             self.firewall.log_audit(
                 actor,
                 "proxy_update_settings",
-                f"enabled={req.enabled} port={req.port} auth={req.require_auth} force_block={req.force_proxy_block_direct}",
+                f"enabled={req.enabled} port={req.port} auth={req.require_auth} force_block={req.force_proxy_block_direct} wpad={req.wpad_dhcp_enabled}",
             )
             return {"saved": True, **apply_res, "status": self.get_status()}
 
@@ -1026,23 +1065,124 @@ class ProxyManager:
             self.firewall.log_audit(actor, "proxy_delete_user", f"Usuário removido: {cleaned}")
             return {"deleted": cleaned, "status": self.get_status()}
 
-    # --- PAC Auto-Config & Access Logs ---
+    # --- PAC / WPAD Auto-Config, 407 Self-Test & Access Logs ---
 
-    def render_pac_file(self, host_header: str) -> str:
+    def render_pac_file(self, host_header: str, *, respect_enabled: bool = False) -> str:
         cfg = self.load_config()
+        if respect_enabled and not cfg.get("enabled", False):
+            return 'function FindProxyForURL(url, host) {\n  return "DIRECT";\n}\n'
         port = int(cfg.get("port", 3128))
         proxy_host = host_header.split(":", 1)[0] or "10.10.20.1"
+        strict = bool(cfg.get("force_proxy_block_direct", False))
+        proxy_directive = f"PROXY {proxy_host}:{port}" if strict else f"PROXY {proxy_host}:{port}; DIRECT"
         return (
             "function FindProxyForURL(url, host) {\n"
             '  if (isPlainHostName(host) || shExpMatch(host, "*.local") || '
+            'shExpMatch(host, "127.*") || shExpMatch(host, "10.*") || '
+            'shExpMatch(host, "192.168.*") || '
             'isInNet(dnsResolve(host), "127.0.0.0", "255.0.0.0") || '
             'isInNet(dnsResolve(host), "10.0.0.0", "255.0.0.0") || '
+            'isInNet(dnsResolve(host), "172.16.0.0", "255.240.0.0") || '
             'isInNet(dnsResolve(host), "192.168.0.0", "255.255.0.0")) {\n'
             '    return "DIRECT";\n'
             "  }\n"
-            f'  return "PROXY {proxy_host}:{port}; DIRECT";\n'
+            f'  return "{proxy_directive}";\n'
             "}\n"
         )
+
+    def _pick_local_probe_ip(self) -> str:
+        try:
+            for p in self.zones.get_zones_status().get("ports", []):
+                if p.get("role") in ("LAN", "LAN_BACKUP"):
+                    cidr = (p.get("live_ipv4") or [None])[0] or p.get("address")
+                    if cidr:
+                        return str(ipaddress.IPv4Interface(cidr).ip)
+            for v in self.vlans.list_status().get("vlans", []):
+                cidr = (v.get("live_ipv4") or [None])[0] or v.get("address")
+                if cidr:
+                    return str(ipaddress.IPv4Interface(cidr).ip)
+        except Exception:
+            pass
+        return "127.0.0.1"
+
+    def test_proxy(self) -> dict[str, Any]:
+        """Probe the running Squid proxy on a LAN IP to verify HTTP 407 auth popup readiness."""
+        cfg = self.load_config()
+        svc = self._get_squid_status()
+        port = int(cfg.get("port", 3128))
+        enabled = bool(cfg.get("enabled", False))
+        require_auth = bool(cfg.get("require_auth", True))
+        active_users = [u for u in (cfg.get("users") or []) if u.get("enabled", True)]
+        passwd_ok = self.passwd_file.exists() and os.access(self.passwd_file, os.R_OK)
+        probe_ip = self._pick_local_probe_ip()
+
+        http_status: Optional[int] = None
+        status_line = ""
+        auth_challenge = ""
+        probe_error = ""
+
+        if enabled:
+            try:
+                with socket.create_connection((probe_ip, port), timeout=3.0) as sock:
+                    req = (
+                        "GET http://example.com/ HTTP/1.1\r\n"
+                        "Host: example.com\r\n"
+                        "Connection: close\r\n\r\n"
+                    )
+                    sock.sendall(req.encode("ascii"))
+                    raw = sock.recv(2048).decode("iso-8859-1", errors="ignore")
+                lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                if lines:
+                    status_line = lines[0]
+                    m = re.search(r"HTTP/\d\.\d\s+(\d{3})", status_line)
+                    if m:
+                        http_status = int(m.group(1))
+                    for ln in lines[1:]:
+                        if ln.lower().startswith("proxy-authenticate:"):
+                            auth_challenge = ln.split(":", 1)[1].strip()
+                            break
+            except OSError as exc:
+                probe_error = str(exc)
+
+        popup_ready = bool(
+            enabled
+            and (
+                (require_auth and http_status == 407 and "basic" in auth_challenge.lower())
+                or (not require_auth and http_status is not None and http_status < 500)
+            )
+        )
+
+        issues: list[str] = []
+        if not enabled:
+            issues.append("O Proxy está desativado nas configurações.")
+        if enabled and not svc.get("active"):
+            issues.append("O serviço 'squid' não está ativo no systemd.")
+        if require_auth and not active_users:
+            issues.append("Nenhum usuário ativo cadastrado na aba 'Usuários'.")
+        if require_auth and not passwd_ok:
+            issues.append(f"Arquivo de senhas {self.passwd_file} ausente ou ilegível.")
+        if probe_error:
+            issues.append(f"Não foi possível conectar em {probe_ip}:{port} ({probe_error}).")
+        elif enabled and require_auth and http_status == 403:
+            issues.append(
+                f"Squid respondeu HTTP 403 em {probe_ip}:{port} em vez de 407 — verifique 'Redes Locais Autorizadas'."
+            )
+        elif enabled and require_auth and http_status != 407 and probe_ip != "127.0.0.1":
+            issues.append(f"Resposta inesperada do Squid: {status_line or 'sem resposta'}.")
+
+        return {
+            "ok": popup_ready and (not require_auth or len(active_users) > 0),
+            "popup_ready": popup_ready,
+            "probe_target": f"{probe_ip}:{port}",
+            "http_status": http_status,
+            "status_line": status_line,
+            "auth_challenge": auth_challenge,
+            "squid_active": bool(svc.get("active")),
+            "enabled_users": len(active_users),
+            "wpad_dhcp_enabled": bool(cfg.get("wpad_dhcp_enabled", True)),
+            "wpad_url": f"http://{probe_ip}:{self.settings.port}/wpad.dat",
+            "issues": issues,
+        }
 
     def get_access_logs(self, limit: int = 120) -> dict[str, Any]:
         if not self.access_log_file.exists():

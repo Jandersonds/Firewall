@@ -69,7 +69,7 @@ def create_app(
     zones = zones_manager or ZonesManager(cfg, net, fw)
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
-    proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans)
+    proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans, dhcp_manager=dhcp)
     traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
     require_user = make_auth_dependency(cfg)
 
@@ -111,7 +111,7 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    # --- Frontend, PAC & Health ---
+    # --- Frontend, PAC/WPAD & Health ---
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -124,8 +124,18 @@ def create_app(
     def proxy_pac(request: Request):
         host = request.headers.get("host", "10.10.20.1")
         return PlainTextResponse(
-            proxy.render_pac_file(host),
+            proxy.render_pac_file(host, respect_enabled=False),
             media_type="application/x-ns-proxy-autoconfig",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @app.get("/wpad.dat", include_in_schema=False)
+    def wpad_dat(request: Request):
+        host = request.headers.get("host", "10.10.20.1")
+        return PlainTextResponse(
+            proxy.render_pac_file(host, respect_enabled=True),
+            media_type="application/x-ns-proxy-autoconfig",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
         )
 
     @app.get("/api/health")
@@ -412,6 +422,10 @@ def create_app(
     @app.get("/api/proxy/logs")
     def get_proxy_logs(limit: int = Query(default=120, ge=1, le=500), user: str = require_user):
         return proxy.get_access_logs(limit=limit)
+
+    @app.post("/api/proxy/test")
+    def test_proxy(user: str = require_user):
+        return proxy.test_proxy()
 
     @app.get("/api/tables/{table}")
     def get_table(table: str, user: str = require_user):

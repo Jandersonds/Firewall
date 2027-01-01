@@ -1542,18 +1542,28 @@
     $("proxy-metric-port").textContent = `Porta ${data.port} · ${svc.ncsa_auth_available ? "NCSA Auth OK" : "basic_ncsa_auth"}`;
     $("proxy-metric-auth").textContent = data.require_auth ? "OBRIGATÓRIA" : "ABERTA";
     $("proxy-metric-force").textContent = data.force_proxy_block_direct
-      ? "Forçado (80/443 bloqueadas)"
+      ? data.wpad_dhcp_enabled
+        ? "Forçado + WPAD DHCP"
+        : "Forçado (80/443 bloqueadas)"
+      : data.wpad_dhcp_enabled
+      ? "WPAD automático (DHCP 252)"
       : "Modo explícito";
     const activeUsers = (data.users || []).filter((u) => u.enabled).length;
     $("proxy-metric-users").textContent = `${activeUsers}/${(data.users || []).length}`;
     $("proxy-metric-groups").textContent = `${(data.groups || []).length} / ${Object.keys(data.categories || {}).length}`;
-    $("proxy-pac-hint").textContent = `PAC: ${window.location.origin}/proxy.pac`;
+    $("proxy-pac-hint").textContent = `WPAD/PAC: ${window.location.origin}/wpad.dat`;
+
+    const warnBanner = $("proxy-no-users-warn");
+    if (warnBanner) {
+      warnBanner.classList.toggle("hidden", !(data.enabled && data.require_auth && activeUsers === 0));
+    }
 
     // General form
     $("proxy-enabled").checked = Boolean(data.enabled);
     $("proxy-port").value = data.port || 3128;
     $("proxy-realm").value = data.auth_realm || "FW Proxy - Autenticacao Obrigatoria";
     $("proxy-require-auth").checked = Boolean(data.require_auth);
+    $("proxy-wpad-dhcp").checked = data.wpad_dhcp_enabled !== false;
     $("proxy-ensure-input").checked = Boolean(data.ensure_firewall_input);
     $("proxy-force-block").checked = Boolean(data.force_proxy_block_direct);
     $("proxy-subnets").value = (data.allowed_subnets || []).join("\n");
@@ -2733,6 +2743,7 @@
             allowed_subnets: splitLines($("proxy-subnets").value),
             bypass_ips: splitLines($("proxy-bypass").value),
             force_proxy_block_direct: $("proxy-force-block").checked,
+            wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
             ensure_firewall_input: $("proxy-ensure-input").checked,
             global_blocked_categories: globalCats,
             global_blocked_domains: splitLines($("proxy-global-blocked").value),
@@ -2743,6 +2754,33 @@
         await renderProxyView();
       } catch (err) {
         toast(err.message, "error");
+      }
+    });
+
+    $("btn-proxy-test").addEventListener("click", async () => {
+      const btn = $("btn-proxy-test");
+      const box = $("proxy-test-result");
+      const out = $("proxy-test-output");
+      btn.disabled = true;
+      btn.textContent = "Testando...";
+      try {
+        const res = await api("/api/proxy/test", { method: "POST" });
+        box.classList.remove("hidden");
+        if (res.ok) {
+          out.textContent = `OK! ${res.probe_target} → ${res.status_line} (${res.auth_challenge || "sem auth"}) · ${res.enabled_users} usuário(s) ativo(s) · WPAD: ${res.wpad_url}`;
+          toast("Proxy pronto! Resposta HTTP 407 confirmada.", "success");
+        } else {
+          const detail = (res.issues || []).join(" | ") || res.status_line || "Proxy indisponível";
+          out.textContent = `ATENÇÃO (${res.probe_target}): ${detail}`;
+          toast("Proxy com pendência — veja o diagnóstico na tela.", "error");
+        }
+      } catch (err) {
+        box.classList.remove("hidden");
+        out.textContent = `Erro: ${err.message}`;
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Testar Popup 407";
       }
     });
 
