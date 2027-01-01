@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from .access_control_manager import AccessControlError, AccessControlManager
 from .auth import (
     SESSION_COOKIE_NAME,
     create_token,
@@ -21,6 +22,8 @@ from .config import Settings, load_settings
 from .dhcp_manager import DhcpError, DhcpHostManager
 from .iptables_manager import IptablesError, IptablesManager
 from .models import (
+    AccessControlSettingsUpdate,
+    AllowedMacCreate,
     ChainCreate,
     DhcpPoolsUpdateRequest,
     DhcpReservation,
@@ -31,6 +34,7 @@ from .models import (
     MasqueradeCreate,
     PolicyUpdate,
     PortForwardCreate,
+    PortalLoginRequest,
     PresetApplyRequest,
     ProxyCategoryUpdate,
     ProxyGroupCreate,
@@ -62,6 +66,7 @@ def create_app(
     dhcp_manager: Optional[DhcpHostManager] = None,
     proxy_manager: Optional[ProxyManager] = None,
     traffic_monitor: Optional[InterfaceTrafficMonitor] = None,
+    access_control_manager: Optional[AccessControlManager] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
@@ -71,6 +76,7 @@ def create_app(
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
     proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans, dhcp_manager=dhcp)
     traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
+    access_control = access_control_manager or AccessControlManager(cfg, net, fw, zones, vlans, dhcp, proxy)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -87,6 +93,7 @@ def create_app(
     app.state.dhcp = dhcp
     app.state.proxy = proxy
     app.state.traffic = traffic
+    app.state.access_control = access_control
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -96,7 +103,7 @@ def create_app(
     except Exception:
         pass
 
-    # Start lightweight background telemetry samplers (production instances)
+    # Start lightweight background telemetry & portal expiry watchers (production instances)
     if dhcp_manager is None and iptables_manager is None:
         try:
             dhcp.start_traffic_monitor(interval=5)
@@ -107,11 +114,36 @@ def create_app(
             traffic.start()
         except Exception:
             pass
+    if access_control_manager is None and iptables_manager is None:
+        try:
+            ac_cfg = access_control.load_config()
+            if ac_cfg.get("enabled") or ac_cfg.get("dns_filter_enabled"):
+                access_control.sync_firewall(ac_cfg)
+            access_control.start_expiry_monitor(interval=30)
+        except Exception:
+            pass
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    # --- Frontend, PAC/WPAD & Health ---
+    # Captive Portal redirect middleware for HTTP port 80 requests redirected by iptables
+    @app.middleware("http")
+    async def captive_portal_redirect_middleware(request: Request, call_next):
+        path = request.url.path or "/"
+        if not path.startswith(("/api/", "/static/", "/portal", "/wpad.dat", "/proxy.pac")):
+            req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+            if req_host and req_host != "testserver":
+                ac_cfg = access_control.load_config()
+                if ac_cfg.get("enabled") and req_host not in access_control.get_firewall_local_ips():
+                    client_ip = request.client.host if request.client else ""
+                    portal_ip = access_control.get_preferred_portal_ip(client_ip)
+                    return RedirectResponse(
+                        url=f"http://{portal_ip}:{cfg.port}/portal",
+                        status_code=status.HTTP_302_FOUND,
+                    )
+        return await call_next(request)
+
+    # --- Frontend, Captive Portal, PAC/WPAD & Health ---
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -119,6 +151,32 @@ def create_app(
         if not index_file.exists():
             return PlainTextResponse("Interface web não encontrada.", status_code=404)
         return FileResponse(index_file)
+
+    @app.get("/portal", include_in_schema=False)
+    def captive_portal_page(request: Request):
+        client_ip = request.client.host if request.client else ""
+        return HTMLResponse(
+            access_control.render_portal_html(client_ip),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
+
+    @app.get("/portal/status")
+    def captive_portal_status(request: Request):
+        client_ip = request.client.host if request.client else ""
+        return access_control.get_client_portal_state(client_ip)
+
+    @app.post("/portal/login")
+    def captive_portal_login(body: PortalLoginRequest, request: Request):
+        client_ip = request.client.host if request.client else ""
+        try:
+            return access_control.portal_login(client_ip, body.username, body.password)
+        except (AccessControlError, IptablesError) as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    @app.post("/portal/logout")
+    def captive_portal_logout(request: Request):
+        client_ip = request.client.host if request.client else ""
+        return access_control.portal_logout(client_ip)
 
     @app.get("/proxy.pac", include_in_schema=False)
     def proxy_pac(request: Request):
@@ -426,6 +484,43 @@ def create_app(
     @app.post("/api/proxy/test")
     def test_proxy(user: str = require_user):
         return proxy.test_proxy()
+
+    # --- Zero-Config Access Control (MAC Whitelist + Captive Portal + DNS Filter) ---
+
+    @app.get("/api/access-control")
+    def get_access_control(user: str = require_user):
+        try:
+            return access_control.get_status()
+        except (AccessControlError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/access-control/settings")
+    def update_access_control_settings(body: AccessControlSettingsUpdate, user: str = require_user):
+        try:
+            return access_control.update_settings(body, actor=user)
+        except (AccessControlError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/access-control/macs", status_code=status.HTTP_201_CREATED)
+    def upsert_allowed_mac(body: AllowedMacCreate, user: str = require_user):
+        try:
+            return access_control.upsert_allowed_mac(body, actor=user)
+        except (AccessControlError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/access-control/macs/{mac}")
+    def delete_allowed_mac(mac: str, user: str = require_user):
+        try:
+            return access_control.delete_allowed_mac(mac, actor=user)
+        except (AccessControlError, IptablesError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/access-control/sessions/{ip}")
+    def disconnect_portal_session(ip: str, user: str = require_user):
+        try:
+            return access_control.disconnect_session(ip, actor=user)
+        except (AccessControlError, IptablesError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/tables/{table}")
     def get_table(table: str, user: str = require_user):

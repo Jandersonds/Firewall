@@ -1065,6 +1065,38 @@ class ProxyManager:
             self.firewall.log_audit(actor, "proxy_delete_user", f"Usuário removido: {cleaned}")
             return {"deleted": cleaned, "status": self.get_status()}
 
+    def verify_user_credentials(self, username: str, password: str) -> Optional[dict[str, Any]]:
+        """Verify a username/password against the managed proxy_passwd database (Python 3.13 safe)."""
+        cleaned = username.strip().lower()
+        if not cleaned or not password:
+            return None
+        with self._lock:
+            cfg = self.load_config()
+            user = next(
+                (u for u in (cfg.get("users") or []) if u.get("username") == cleaned and u.get("enabled", True)),
+                None,
+            )
+            if not user:
+                return None
+            if not self.passwd_file.exists():
+                self._write_passwd_file(cfg.get("users") or [])
+
+        # Primary verification via Squid's basic_ncsa_auth (supports SHA-512, MD5 apr1, bcrypt, crypt)
+        ncsa_bin = _find_ncsa_auth_binary()
+        if Path(ncsa_bin).exists() and self.passwd_file.exists():
+            res = self._run([ncsa_bin, str(self.passwd_file)], stdin_text=f"{cleaned} {password}\n", timeout=5)
+            if res.returncode == 0 and res.stdout.strip().startswith("OK"):
+                return self._sanitize_users([user])[0]
+            if res.returncode == 0 and res.stdout.strip().startswith("ERR"):
+                return None
+
+        # Secondary verification via Apache htpasswd -vb
+        if self.passwd_file.exists():
+            res2 = self._run(["htpasswd", "-v", "-b", str(self.passwd_file), cleaned, password], timeout=5)
+            if res2.returncode == 0:
+                return self._sanitize_users([user])[0]
+        return None
+
     # --- PAC / WPAD Auto-Config, 407 Self-Test & Access Logs ---
 
     def render_pac_file(self, host_header: str, *, respect_enabled: bool = False) -> str:

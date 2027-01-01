@@ -88,6 +88,10 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           <span>Monitor de Hosts</span>
         </button>
+        <button class="nav-item" data-view="access" id="nav-access">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
+          <span>Acesso (MAC &amp; Portal)</span>
+        </button>
         <button class="nav-item" data-view="proxy" id="nav-proxy">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
           <span>Proxy &amp; Filtro Web</span>
@@ -673,6 +677,238 @@
               </table>
             </div>
           </section>
+        </section>
+
+        <!-- VIEW: ACCESS CONTROL (MAC WHITELIST + CAPTIVE PORTAL + DNS FILTER — ZERO WINDOWS CONFIG) -->
+        <section id="view-access" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Controle de Acesso</span>
+              <strong id="ac-metric-status" class="metric-value mono">DESATIVADO</strong>
+              <span id="ac-metric-mode" class="metric-sub">Sem configurar proxy no Windows</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">MACs Autorizados</span>
+              <strong id="ac-metric-macs" class="metric-value mono">0</strong>
+              <span class="metric-sub">Acesso direto sem login</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Sessões Portal Cativo</span>
+              <strong id="ac-metric-sessions" class="metric-value mono">0</strong>
+              <span id="ac-metric-users-count" class="metric-sub">0 usuários cadastrados</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Filtro DNS (Sem Proxy)</span>
+              <strong id="ac-metric-dns" class="metric-value mono">DESATIVADO</strong>
+              <span id="ac-metric-dns-count" class="metric-sub">0 domínios bloqueados</span>
+            </article>
+          </div>
+
+          <div class="toolbar">
+            <div class="segmented-tabs" role="tablist" aria-label="Seções do Controle de Acesso">
+              <button type="button" class="seg-tab ac-subtab active" data-ac-tab="general">Geral &amp; Portal Cativo</button>
+              <button type="button" class="seg-tab ac-subtab" data-ac-tab="macs">MACs Liberados</button>
+              <button type="button" class="seg-tab ac-subtab" data-ac-tab="sessions">Sessões Ativas</button>
+              <button type="button" class="seg-tab ac-subtab" data-ac-tab="dns">Filtro DNS (Sem Proxy)</button>
+            </div>
+            <div class="toolbar-right">
+              <a id="ac-portal-preview-link" href="/portal" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">Abrir Página /portal ↗</a>
+            </div>
+          </div>
+
+          <form id="ac-settings-form" class="form-stack">
+            <!-- Access Control Subtab: General & Captive Portal -->
+            <div id="ac-pane-general" class="ac-pane">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Controle por MAC &amp; Portal Cativo (Zero Configuração no Windows)</h2>
+                    <p class="panel-subtitle">Libera apenas MACs autorizados ou exige login web automático no navegador — sem precisar abrir <code>inetcpl.cpl</code> ou configurar proxy nas máquinas.</p>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar</button>
+                </div>
+
+                <div class="form-row-3">
+                  <div class="field">
+                    <label class="switch-control">
+                      <input type="checkbox" id="ac-enabled" />
+                      <span>Ativar Controle de Acesso</span>
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label for="ac-mode">Modo de Operação</label>
+                    <select id="ac-mode">
+                      <option value="mac_and_portal">MACs Liberados + Portal Cativo (Login Web)</option>
+                      <option value="mac_only">Somente MACs Liberados (Bloqueio por MAC)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="ac-timeout">Expiração da Sessão (minutos)</label>
+                    <input id="ac-timeout" class="mono" type="number" min="0" max="10080" value="480" />
+                  </div>
+                </div>
+
+                <div class="form-row-2 mt-md">
+                  <div class="field">
+                    <label for="ac-portal-title">Título da Tela do Portal</label>
+                    <input id="ac-portal-title" type="text" value="FW — Acesso à Internet" />
+                  </div>
+                  <div class="field">
+                    <label for="ac-portal-msg">Mensagem de Boas-vindas</label>
+                    <input id="ac-portal-msg" type="text" value="Informe seu usuário e senha para liberar o acesso à rede." />
+                  </div>
+                </div>
+
+                <div class="cmd-preview mt-md">
+                  <span class="cmd-preview-label">Como funciona para os clientes</span>
+                  <code id="ac-how-hint" class="mono">MACs liberados navegam direto. Demais dispositivos abrem o navegador → redirecionamento automático para /portal usando os usuários cadastrados em Proxy &amp; Filtro Web → Usuários.</code>
+                </div>
+
+                <div class="action-row mt-md">
+                  <button type="button" class="btn btn-secondary btn-sm" data-goto="proxy">Gerenciar Usuários de Login →</button>
+                </div>
+              </section>
+            </div>
+
+            <!-- Access Control Subtab: Transparent DNS Filter -->
+            <div id="ac-pane-dns" class="ac-pane hidden">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Filtro de Sites &amp; Categorias via DNS (Sem Proxy no Windows)</h2>
+                    <p class="panel-subtitle">Bloqueia categorias e domínios direto no <code>dnsmasq</code> — funciona em HTTP e HTTPS no Windows, Linux, Android e iPhone sem configurar proxy.</p>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Filtro DNS</button>
+                </div>
+
+                <div class="zones-options" style="margin-top:0;padding-top:0;border-top:0;">
+                  <label class="checkbox-row">
+                    <input id="ac-dns-enabled" type="checkbox" />
+                    <span><strong>Ativar Filtro DNS Transparente</strong> (<code>/etc/dnsmasq.d/98-fw-dns-filter.conf</code>)</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input id="ac-dns-force" type="checkbox" checked />
+                    <span><strong>Forçar DNS do Firewall (porta 53):</strong> redireciona consultas <code>UDP/TCP 53</code> da rede local no <code>iptables</code> para impedir burla trocando DNS para <code>8.8.8.8</code></span>
+                  </label>
+                </div>
+
+                <div class="field mt-md">
+                  <label for="ac-dns-upstreams">Servidores DNS Upstream (separados por vírgula)</label>
+                  <input id="ac-dns-upstreams" class="mono" type="text" value="1.1.1.1, 8.8.8.8" placeholder="1.1.1.1, 8.8.8.8" />
+                </div>
+
+                <div class="field mt-md">
+                  <label>Categorias Bloqueadas por DNS</label>
+                  <div id="ac-dns-cats" class="chip-checkboxes"></div>
+                </div>
+
+                <div class="form-row-2 mt-md">
+                  <div class="field">
+                    <label for="ac-dns-blocked">Domínios Extras Bloqueados (1 por linha)</label>
+                    <textarea id="ac-dns-blocked" class="mono" rows="4" placeholder="facebook.com&#10;tiktok.com&#10;bet365.com"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="ac-dns-allowed">Exceções Sempre Liberadas (1 por linha)</label>
+                    <textarea id="ac-dns-allowed" class="mono" rows="4" placeholder="youtube.com&#10;gov.br"></textarea>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </form>
+
+          <!-- Access Control Subtab: Authorized MACs -->
+          <div id="ac-pane-macs" class="ac-pane hidden">
+            <div class="split-grid-wide">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Lista de MACs Autorizados (Whitelist)</h2>
+                    <p class="panel-subtitle">Dispositivos nesta lista têm acesso direto à Internet mesmo sem digitar login no Portal Cativo.</p>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Endereço MAC</th>
+                        <th>Descrição / Equipamento</th>
+                        <th>IP Ref.</th>
+                        <th>Estado</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="ac-macs-tbody"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <div class="form-stack">
+                <section class="panel">
+                  <div class="panel-header">
+                    <h2>Liberar Endereço MAC</h2>
+                  </div>
+                  <form id="ac-mac-form" class="form-stack">
+                    <div class="field">
+                      <label for="ac-mac-addr">Endereço MAC *</label>
+                      <input id="ac-mac-addr" class="mono" type="text" required placeholder="aa:bb:cc:dd:ee:ff" />
+                    </div>
+                    <div class="field">
+                      <label for="ac-mac-label">Nome / Equipamento</label>
+                      <input id="ac-mac-label" type="text" placeholder="Ex: PC Diretoria, Servidor ERP" />
+                    </div>
+                    <div class="field">
+                      <label for="ac-mac-ip">IP de Referência (opcional)</label>
+                      <input id="ac-mac-ip" class="mono" type="text" placeholder="10.10.20.105" />
+                    </div>
+                    <label class="checkbox-row">
+                      <input id="ac-mac-enabled" type="checkbox" checked />
+                      <span>MAC ativo (liberado imediatamente)</span>
+                    </label>
+                    <button type="submit" class="btn btn-primary">Salvar e Liberar MAC</button>
+                  </form>
+                </section>
+
+                <section class="panel">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Hosts Detectados na Rede</h2>
+                      <p class="panel-subtitle">Clique em <strong>Liberar MAC</strong> para autorizar em 1 clique.</p>
+                    </div>
+                  </div>
+                  <div id="ac-quick-hosts" class="compact-list"></div>
+                </section>
+              </div>
+            </div>
+          </div>
+
+          <!-- Access Control Subtab: Active Portal Sessions -->
+          <div id="ac-pane-sessions" class="ac-pane hidden">
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Sessões Ativas no Portal Cativo</h2>
+                  <p class="panel-subtitle">Usuários que fizeram login na tela web <code>/portal</code> e estão com a Internet liberada no <code>iptables</code>.</p>
+                </div>
+                <button type="button" id="btn-ac-sessions-refresh" class="btn btn-secondary btn-sm">Atualizar Sessões</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Usuário</th>
+                      <th>Grupo</th>
+                      <th>IP</th>
+                      <th>MAC</th>
+                      <th>Login (UTC)</th>
+                      <th>Expira em</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="ac-sessions-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         </section>
 
         <!-- VIEW: PROXY & WEB FILTER (SQUID) -->

@@ -920,5 +920,107 @@ class ProxyUserCreate(BaseModel):
         return normalize_domain_list(values)
 
 
+class AllowedMacCreate(BaseModel):
+    mac: str = Field(..., min_length=11, max_length=24)
+    label: Optional[str] = None
+    ip_hint: Optional[str] = None
+    enabled: bool = True
+
+    @field_validator("mac")
+    @classmethod
+    def check_mac(cls, value: str) -> str:
+        cleaned = value.strip().lower().replace("-", ":")
+        if not MAC_RE.match(cleaned):
+            raise ValueError(f"Endereço MAC inválido (ex: aa:bb:cc:dd:ee:ff): '{value}'")
+        return cleaned
+
+    @field_validator("label")
+    @classmethod
+    def check_label(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip()[:64]
+
+    @field_validator("ip_hint")
+    @classmethod
+    def check_ip_hint(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"IP inválido: '{value}'") from exc
+
+
+class AccessControlSettingsUpdate(BaseModel):
+    enabled: bool = False
+    mode: Literal["mac_and_portal", "mac_only"] = "mac_and_portal"
+    session_timeout_minutes: int = Field(default=480, ge=0, le=10080)
+    portal_title: str = Field(default="FW — Acesso à Internet", min_length=2, max_length=80)
+    portal_message: str = Field(
+        default="Informe seu usuário e senha para liberar o acesso à rede.",
+        min_length=2,
+        max_length=200,
+    )
+    protected_interfaces: list[str] = Field(default_factory=list)
+    dns_filter_enabled: bool = False
+    force_dns_redirect: bool = True
+    dns_upstream_servers: list[str] = Field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])
+    dns_blocked_categories: list[str] = Field(default_factory=list)
+    dns_blocked_domains: list[str] = Field(default_factory=list)
+    dns_allowed_domains: list[str] = Field(default_factory=list)
+
+    @field_validator("protected_interfaces")
+    @classmethod
+    def check_ifaces(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for v in values:
+            s = v.strip()
+            if not s:
+                continue
+            if not IFACE_RE.match(s) or s.startswith("!"):
+                raise ValueError(f"Interface inválida: '{v}'")
+            cleaned.append(s)
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("dns_upstream_servers")
+    @classmethod
+    def check_dns_servers(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for v in values:
+            s = v.strip()
+            if not s:
+                continue
+            try:
+                cleaned.append(str(ipaddress.IPv4Address(s)))
+            except ValueError as exc:
+                raise ValueError(f"Servidor DNS inválido: '{v}'") from exc
+        return list(dict.fromkeys(cleaned)) or ["1.1.1.1", "8.8.8.8"]
+
+    @field_validator("dns_blocked_categories")
+    @classmethod
+    def check_dns_cats(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for c in values:
+            s = c.strip().lower()
+            if not s:
+                continue
+            if not PROXY_CAT_RE.match(s):
+                raise ValueError(f"Categoria inválida: '{c}'")
+            out.append(s)
+        return list(dict.fromkeys(out))
+
+    @field_validator("dns_blocked_domains", "dns_allowed_domains")
+    @classmethod
+    def check_dns_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+
+class PortalLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+
 
 

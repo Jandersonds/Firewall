@@ -979,6 +979,152 @@ def test_prtg_interface_traffic_dashboard(tmp_path: Path):
     assert rst.json()["summary"]["wan_rx_bytes_session"] == 0
 
 
+def test_access_control_mac_portal_and_dns_filter(tmp_path: Path):
+    from app.access_control_manager import AccessControlManager
+    from app.dhcp_manager import DhcpHostManager
+    from app.proxy_manager import ProxyManager
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens4", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw.list_table = MagicMock(
+        return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}, {"name": "PREROUTING", "rules": []}]}
+    )  # type: ignore[method-assign]
+    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens4", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens6", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+    dm = DhcpHostManager(cfg, net, fw, zm, vm, leases_file=tmp_path / "leases", conf_file=tmp_path / "99-fw-dhcp.conf")
+    dm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    pm = ProxyManager(cfg, net, fw, zm, vm, dhcp_manager=dm, squid_conf_file=tmp_path / "squid.conf", access_log_file=tmp_path / "access.log")
+    pm.verify_user_credentials = MagicMock(
+        side_effect=lambda u, p: {"username": "joao", "full_name": "João", "group": "padrao"} if (u == "joao" and p == "Senha123") else None
+    )  # type: ignore[method-assign]
+
+    dns_conf = tmp_path / "98-fw-dns-filter.conf"
+    ac = AccessControlManager(cfg, net, fw, zm, vm, dm, pm, dns_filter_conf=dns_conf)
+    ac._run = MagicMock(return_value=subprocess.CompletedProcess(args=["dnsmasq"], returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        dhcp_manager=dm,
+        proxy_manager=pm,
+        access_control_manager=ac,
+    )
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    # 1. Add authorized MAC (VIP whitelist)
+    m_res = client.post(
+        "/api/access-control/macs",
+        json={"mac": "aa:bb:cc:dd:ee:01", "label": "PC Diretoria", "ip_hint": "10.10.20.10", "enabled": True},
+    )
+    assert m_res.status_code == 201
+    assert len(m_res.json()["status"]["allowed_macs"]) == 1
+
+    # 2. Enable MAC + Captive Portal + Transparent DNS Filter (zero Windows proxy config!)
+    s_res = client.put(
+        "/api/access-control/settings",
+        json={
+            "enabled": True,
+            "mode": "mac_and_portal",
+            "session_timeout_minutes": 480,
+            "portal_title": "FW — Acesso à Internet",
+            "portal_message": "Digite seu login e senha.",
+            "dns_filter_enabled": True,
+            "force_dns_redirect": True,
+            "dns_upstream_servers": ["1.1.1.1", "8.8.8.8"],
+            "dns_blocked_categories": ["redes_sociais", "apostas"],
+            "dns_blocked_domains": ["exemplo-bloqueado.com"],
+            "dns_allowed_domains": ["reddit.com"],
+        },
+    )
+    assert s_res.status_code == 200
+    assert s_res.json()["status"]["enabled"] is True
+    assert s_res.json()["status"]["dns_filter_enabled"] is True
+
+    # Verify dnsmasq DNS sinkhole file was rendered cleanly
+    dns_text = dns_conf.read_text(encoding="utf-8")
+    assert "address=/facebook.com/0.0.0.0" in dns_text
+    assert "address=/exemplo-bloqueado.com/0.0.0.0" in dns_text
+    assert "address=/reddit.com/0.0.0.0" not in dns_text  # Allowed exception preserved
+
+    # Verify DHCP config omits port=0 and advertises FW gateway as DNS when DNS filter is active
+    dhcp_txt = dm.render_dnsmasq_config(
+        {
+            "dns_enabled": False,
+            "pools": [
+                {
+                    "interface": "ens6",
+                    "enabled": True,
+                    "range_start": "10.10.20.100",
+                    "range_end": "10.10.20.200",
+                    "netmask": "255.255.255.0",
+                    "gateway": "10.10.20.1",
+                    "dns_servers": ["8.8.8.8"],
+                    "lease_time": "12h",
+                }
+            ],
+            "reservations": [],
+        }
+    )
+    assert "port=0" not in dhcp_txt
+    assert "dhcp-option=tag:ens6,option:dns-server,10.10.20.1" in dhcp_txt
+
+    # 3. Verify Windows 10 NCSI probe gets 302 redirect to /portal!
+    redir = client.get(
+        "/connecttest.txt",
+        headers={"host": "www.msftconnecttest.com"},
+        follow_redirects=False,
+    )
+    assert redir.status_code == 302
+    assert "/portal" in redir.headers["location"]
+
+    # 4. Captive Portal HTML renders login form and /portal/login creates active session
+    page = client.get("/portal")
+    assert page.status_code == 200
+    assert "Liberar Acesso" in page.text
+
+    bad = client.post("/portal/login", json={"username": "joao", "password": "wrong"})
+    assert bad.status_code == 401
+
+    good = client.post("/portal/login", json={"username": "joao", "password": "Senha123"})
+    assert good.status_code == 200
+    assert good.json()["authorized"] is True
+    assert good.json()["session"]["username"] == "joao"
+
+    # Admin sees active session and can disconnect it
+    st = client.get("/api/access-control").json()
+    assert len(st["sessions"]) == 1
+    sess_ip = st["sessions"][0]["ip"]
+    disc = client.delete(f"/api/access-control/sessions/{sess_ip}")
+    assert disc.status_code == 200
+    assert len(disc.json()["status"]["sessions"]) == 0
+
+
+
 
 
 

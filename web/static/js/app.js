@@ -14,6 +14,7 @@
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
     hosts: "Monitor de Hosts",
+    access: "Controle de Acesso (MAC, Portal & DNS)",
     proxy: "Proxy & Filtro Web",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
@@ -40,6 +41,8 @@
     trafficHoverIdx: null,
     trafficPollTimer: null,
     overviewWanTimer: null,
+    accessData: null,
+    accessTab: "general",
     proxyData: null,
     proxyLogs: [],
     proxyTab: "general",
@@ -295,6 +298,7 @@
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
       else if (viewName === "hosts") await renderHostsView();
+      else if (viewName === "access") await renderAccessView();
       else if (viewName === "proxy") await renderProxyView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
@@ -1477,6 +1481,11 @@
           <td>
             <div class="row-actions">
               ${
+                h.mac
+                  ? `<button class="btn btn-secondary btn-xs" data-allow-host-mac="${escapeHtml(h.mac)}|${escapeHtml(h.hostname || "")}|${escapeHtml(h.ip)}">Liberar MAC</button>`
+                  : ""
+              }
+              ${
                 h.mac && !h.reserved
                   ? `<button class="btn btn-secondary btn-xs" data-pin-host="${escapeHtml(h.mac)}|${escapeHtml(h.ip)}|${escapeHtml(h.hostname || "")}">Fixar IP</button>`
                   : ""
@@ -1491,6 +1500,128 @@
         </tr>`;
       })
       .join("");
+  }
+
+  // --- View: Access Control (MAC Whitelist + Captive Portal + DNS Filter) ---
+
+  function switchAccessTab(tabName) {
+    state.accessTab = tabName;
+    document.querySelectorAll(".ac-subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.acTab === tabName);
+    });
+    document.querySelectorAll(".ac-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `ac-pane-${tabName}`);
+    });
+  }
+
+  async function renderAccessView() {
+    const [data, hostsRes] = await Promise.all([
+      api("/api/access-control"),
+      api("/api/hosts").catch(() => ({ hosts: [] })),
+    ]);
+    state.accessData = data;
+    const macs = data.allowed_macs || [];
+    const activeMacs = macs.filter((m) => m.enabled !== false).length;
+    const sessions = data.sessions || [];
+
+    $("ac-metric-status").textContent = data.enabled ? "ATIVO" : "DESATIVADO";
+    $("ac-metric-mode").textContent =
+      data.mode === "mac_only" ? "Somente MACs Autorizados" : "MACs + Portal Cativo";
+    $("ac-metric-macs").textContent = `${activeMacs}/${macs.length}`;
+    $("ac-metric-sessions").textContent = String(sessions.length);
+    $("ac-metric-users-count").textContent = `${data.portal_users_count || 0} usuário(s) de login`;
+    $("ac-metric-dns").textContent = data.dns_filter_enabled ? "ATIVO" : "DESATIVADO";
+    $("ac-metric-dns-count").textContent = `${data.dns_blocked_count || 0} domínios bloqueados`;
+
+    const previewLink = $("ac-portal-preview-link");
+    if (previewLink) {
+      previewLink.href = "/portal";
+    }
+
+    // General & DNS form fields
+    $("ac-enabled").checked = Boolean(data.enabled);
+    $("ac-mode").value = data.mode || "mac_and_portal";
+    $("ac-timeout").value = data.session_timeout_minutes ?? 480;
+    $("ac-portal-title").value = data.portal_title || "FW — Acesso à Internet";
+    $("ac-portal-msg").value =
+      data.portal_message || "Informe seu usuário e senha para liberar o acesso à rede.";
+
+    $("ac-dns-enabled").checked = Boolean(data.dns_filter_enabled);
+    $("ac-dns-force").checked = data.force_dns_redirect !== false;
+    $("ac-dns-upstreams").value = (data.dns_upstream_servers || ["1.1.1.1", "8.8.8.8"]).join(", ");
+    $("ac-dns-blocked").value = (data.dns_blocked_domains || []).join("\n");
+    $("ac-dns-allowed").value = (data.dns_allowed_domains || []).join("\n");
+    renderCategoryCheckboxes("ac-dns-cats", data.categories, data.dns_blocked_categories, "ac-dns-cat");
+
+    // Authorized MACs table
+    const macTbody = $("ac-macs-tbody");
+    if (!macs.length) {
+      macTbody.innerHTML = `<tr><td colspan="5" class="empty-state">Nenhum MAC liberado ainda. Adicione ao lado ou clique em "Liberar MAC" nos hosts detectados.</td></tr>`;
+    } else {
+      macTbody.innerHTML = macs
+        .map(
+          (m) => `
+        <tr>
+          <td class="mono"><strong>${escapeHtml(m.mac)}</strong></td>
+          <td>${escapeHtml(m.label || "—")}</td>
+          <td class="mono">${escapeHtml(m.ip_hint || "—")}</td>
+          <td><span class="badge ${m.enabled !== false ? "badge-accept" : "badge-neutral"}">${m.enabled !== false ? "LIBERADO" : "INATIVO"}</span></td>
+          <td>
+            <div class="row-actions">
+              <button class="btn btn-danger-outline btn-xs" data-del-ac-mac="${escapeHtml(m.mac)}">Remover</button>
+            </div>
+          </td>
+        </tr>`
+        )
+        .join("");
+    }
+
+    // Quick-authorize discovered LAN hosts that are not yet in MAC whitelist
+    const knownMacSet = new Set(macs.map((m) => m.mac.toLowerCase()));
+    const quickHosts = (hostsRes.hosts || []).filter((h) => h.mac && !knownMacSet.has(h.mac.toLowerCase()));
+    const quickEl = $("ac-quick-hosts");
+    if (!quickHosts.length) {
+      quickEl.innerHTML = `<div class="empty-state">Todos os hosts com MAC detectados já estão liberados (ou nenhum host descoberto ainda).</div>`;
+    } else {
+      quickEl.innerHTML = quickHosts
+        .slice(0, 12)
+        .map(
+          (h) => `
+        <div class="list-row">
+          <div class="list-row-meta">
+            <div><strong>${escapeHtml(h.hostname || h.ip)}</strong> <span class="badge badge-neutral">${escapeHtml(h.zone_role || "LAN")}</span></div>
+            <span class="list-row-sub mono">${escapeHtml(h.mac)} · ${escapeHtml(h.ip)}</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs" data-allow-host-mac="${escapeHtml(h.mac)}|${escapeHtml(h.hostname || "")}|${escapeHtml(h.ip)}">Liberar MAC</button>
+        </div>`
+        )
+        .join("");
+    }
+
+    // Active Captive Portal sessions table
+    const sessBody = $("ac-sessions-tbody");
+    if (!sessions.length) {
+      sessBody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhuma sessão ativa no Portal Cativo no momento.</td></tr>`;
+    } else {
+      sessBody.innerHTML = sessions
+        .map(
+          (s) => `
+        <tr>
+          <td class="mono"><strong>${escapeHtml(s.username)}</strong>${s.full_name ? `<div class="list-row-sub">${escapeHtml(s.full_name)}</div>` : ""}</td>
+          <td><span class="badge badge-nat">${escapeHtml(s.group || "padrao")}</span></td>
+          <td class="mono">${escapeHtml(s.ip)}</td>
+          <td class="mono">${escapeHtml(s.mac || "—")}</td>
+          <td class="mono">${escapeHtml((s.login_at || "").replace("T", " ").slice(0, 19))}</td>
+          <td class="mono">${escapeHtml(s.expires_at ? s.expires_at.replace("T", " ").slice(0, 19) : "Sem limite")}</td>
+          <td>
+            <div class="row-actions">
+              <button class="btn btn-danger-outline btn-xs" data-disconnect-portal="${escapeHtml(s.ip)}">Desconectar</button>
+            </div>
+          </td>
+        </tr>`
+        )
+        .join("");
+    }
   }
 
   // --- View: Proxy & Web Filter (Squid) ---
@@ -2724,6 +2855,62 @@
       }
     });
 
+    // Access Control (MAC Whitelist + Captive Portal + DNS Filter) events
+    document.querySelectorAll(".ac-subtab").forEach((btn) => {
+      btn.addEventListener("click", () => switchAccessTab(btn.dataset.acTab));
+    });
+
+    $("ac-settings-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
+        const res = await api("/api/access-control/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("ac-enabled").checked,
+            mode: $("ac-mode").value,
+            session_timeout_minutes: Number($("ac-timeout").value || 480),
+            portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
+            portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
+            protected_interfaces: [],
+            dns_filter_enabled: $("ac-dns-enabled").checked,
+            force_dns_redirect: $("ac-dns-force").checked,
+            dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
+            dns_blocked_categories: dnsCats,
+            dns_blocked_domains: splitLines($("ac-dns-blocked").value),
+            dns_allowed_domains: splitLines($("ac-dns-allowed").value),
+          }),
+        });
+        toast((res.notes && res.notes.join(" ")) || "Controle de Acesso aplicado.", "success");
+        await renderAccessView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("ac-mac-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/access-control/macs", {
+          method: "POST",
+          body: JSON.stringify({
+            mac: $("ac-mac-addr").value.trim(),
+            label: $("ac-mac-label").value.trim() || null,
+            ip_hint: $("ac-mac-ip").value.trim() || null,
+            enabled: $("ac-mac-enabled").checked,
+          }),
+        });
+        $("ac-mac-form").reset();
+        $("ac-mac-enabled").checked = true;
+        toast("MAC autorizado com sucesso.", "success");
+        await renderAccessView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-ac-sessions-refresh").addEventListener("click", renderAccessView);
+
     // Proxy & Web Filter events
     document.querySelectorAll(".proxy-subtab").forEach((btn) => {
       btn.addEventListener("click", () => switchProxyTab(btn.dataset.proxyTab));
@@ -2989,6 +3176,55 @@
         renderSelectedTrafficDetails();
         if (selectTrafficNic.classList.contains("prtg-sensor-card")) {
           $("traffic-chart-box")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
+
+      const allowMacBtn = e.target.closest("[data-allow-host-mac]");
+      if (allowMacBtn) {
+        const [mac, label, ipHint] = allowMacBtn.dataset.allowHostMac.split("|");
+        try {
+          await api("/api/access-control/macs", {
+            method: "POST",
+            body: JSON.stringify({
+              mac,
+              label: label || `Host ${ipHint || mac}`,
+              ip_hint: ipHint || null,
+              enabled: true,
+            }),
+          });
+          toast(`MAC ${mac} liberado para acesso direto à Internet!`, "success");
+          if (state.currentView === "access") await renderAccessView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const delMacBtn = e.target.closest("[data-del-ac-mac]");
+      if (delMacBtn) {
+        const mac = delMacBtn.dataset.delAcMac;
+        if (!confirm(`Remover o MAC '${mac}' da lista de autorizados?`)) return;
+        try {
+          await api(`/api/access-control/macs/${encodeURIComponent(mac)}`, { method: "DELETE" });
+          toast(`MAC ${mac} removido.`, "info");
+          await renderAccessView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const discPortalBtn = e.target.closest("[data-disconnect-portal]");
+      if (discPortalBtn) {
+        const ip = discPortalBtn.dataset.disconnectPortal;
+        if (!confirm(`Desconectar sessão ativa do Portal Cativo para ${ip}?`)) return;
+        try {
+          await api(`/api/access-control/sessions/${encodeURIComponent(ip)}`, { method: "DELETE" });
+          toast(`Sessão de ${ip} encerrada.`, "info");
+          await renderAccessView();
+        } catch (err) {
+          toast(err.message, "error");
         }
         return;
       }

@@ -543,17 +543,30 @@ class DhcpHostManager:
             pass
         return False
 
+    def _is_dns_filter_active(self) -> bool:
+        ac_file = self.settings.data_dir / "access_control.json"
+        if not ac_file.exists():
+            return False
+        try:
+            ac_data = json.loads(ac_file.read_text(encoding="utf-8"))
+            if isinstance(ac_data, dict):
+                return bool(ac_data.get("dns_filter_enabled", False))
+        except (OSError, json.JSONDecodeError):
+            pass
+        return False
+
     def render_dnsmasq_config(self, cfg: dict[str, Any]) -> str:
         pools = [p for p in cfg.get("pools", []) if p.get("enabled")]
         reservations = cfg.get("reservations", [])
-        dns_enabled = bool(cfg.get("dns_enabled", False))
+        dns_filter_active = self._is_dns_filter_active()
+        dns_enabled = bool(cfg.get("dns_enabled", False)) or dns_filter_active
         wan_ifaces = self._get_wan_interfaces()
         wpad_active = self._is_proxy_wpad_active()
         panel_port = int(self.settings.port)
 
         # Fallback gateway lookup by interface name if pool gateway is omitted
         iface_gw_map: dict[str, str] = {}
-        if wpad_active:
+        if wpad_active or dns_filter_active:
             for item in self.network.get_interfaces():
                 cidrs = item.get("ipv4") or []
                 if cidrs:
@@ -587,6 +600,7 @@ class DhcpHostManager:
         for p in pools:
             iface = p["interface"]
             tag = re.sub(r"[^a-zA-Z0-9]", "_", iface)
+            pool_gw = p.get("gateway") or iface_gw_map.get(iface)
             lines.append(f"# Pool DHCP para {iface}")
             lines.append(f"interface={iface}")
             if p.get("netmask"):
@@ -599,15 +613,17 @@ class DhcpHostManager:
                 )
             if p.get("gateway"):
                 lines.append(f"dhcp-option=tag:{tag},option:router,{p['gateway']}")
-            dns_list = p.get("dns_servers") or []
-            if dns_list:
-                lines.append(f"dhcp-option=tag:{tag},option:dns-server,{','.join(dns_list)}")
+            if dns_filter_active and pool_gw:
+                # Point DHCP clients directly to FW's filtered dnsmasq resolver
+                lines.append(f"dhcp-option=tag:{tag},option:dns-server,{pool_gw}")
+            else:
+                dns_list = p.get("dns_servers") or []
+                if dns_list:
+                    lines.append(f"dhcp-option=tag:{tag},option:dns-server,{','.join(dns_list)}")
             if p.get("domain"):
                 lines.append(f"dhcp-option=tag:{tag},option:domain-name,{p['domain']}")
-            if wpad_active:
-                wpad_host = p.get("gateway") or iface_gw_map.get(iface)
-                if wpad_host:
-                    lines.append(f'dhcp-option=tag:{tag},252,"http://{wpad_host}:{panel_port}/wpad.dat"')
+            if wpad_active and pool_gw:
+                lines.append(f'dhcp-option=tag:{tag},252,"http://{pool_gw}:{panel_port}/wpad.dat"')
             lines.append("")
 
         if reservations:
