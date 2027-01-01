@@ -70,6 +70,8 @@ http://<IP_DO_SERVIDOR>:8080
 
 - **Portas & Zonas (4 Interfaces)**: auto-detecção ou seleção manual de placas, DHCP/Estático, `interfaces.d`, NAT Dual-WAN automático e Failover `WAN1 → WAN2` com failback.
 - **VLANs (802.1Q)**: crie múltiplas subinterfaces VLAN sobre a mesma porta Trunk (ex.: `ens5.10`, `ens5.20`, `ens5.30`) direto pelo painel web — sem precisar de novas placas físicas — com persistência em `/etc/network/interfaces.d/99-fw-vlans`, módulo `8021q` no boot, liberação automática de Internet e opção de isolamento entre redes internas (Visitantes/IoT/DMZ).
+- **Servidor DHCP (`dnsmasq`)**: pools DHCP independentes para `LAN`, `LAN_BACKUP` e cada **VLAN** (com faixa sugerida automaticamente, DNS, gateway, lease time e reservas estáticas MAC → IP fixo), validado com `dnsmasq --test` e bloqueado automaticamente nas portas WAN.
+- **Monitoramento de Hosts**: inventário unificado em tempo real combinando leases DHCP, tabela ARP do kernel e reservas estáticas — com verificação de disponibilidade e latência via Ping, fixação de IP em 1 clique e **bloqueio/desbloqueio instantâneo de hosts** em `filter/FORWARD`.
 - **Regras IPTables (`filter`, `nat`, `mangle`)**: criação com prévia ao vivo do comando, reordenação, chains customizadas, políticas padrão (`ACCEPT`/`DROP`) e contadores de pacotes/bytes.
 - **NAT & Port Forwarding**: assistentes dedicados para DNAT (`PREROUTING` + `FORWARD`) e `MASQUERADE`.
 - **Proteção Anti-Lockout e Modo Seguro (Auto-Rollback)**: protege `lo`, `ESTABLISHED,RELATED` e a porta do painel web, e reverte alterações críticas automaticamente em 60s se não forem confirmadas.

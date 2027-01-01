@@ -11,6 +11,8 @@
     overview: "Visão Geral",
     zones: "Portas & Zonas (2 WAN · LAN · Backup)",
     vlans: "VLANs (802.1Q)",
+    dhcp: "Servidor DHCP",
+    hosts: "Monitor de Hosts",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
@@ -27,6 +29,7 @@
     interfaces: [],
     tableCache: {},
     connections: [],
+    hosts: [],
     rollbackInterval: null,
     rollbackExpiresAt: null,
   };
@@ -214,6 +217,8 @@
       if (viewName === "overview") await renderOverview();
       else if (viewName === "zones") await renderZonesView();
       else if (viewName === "vlans") await renderVlansView();
+      else if (viewName === "dhcp") await renderDhcpView();
+      else if (viewName === "hosts") await renderHostsView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -558,6 +563,246 @@
           <td>
             <div class="row-actions">
               <button class="btn btn-danger-outline btn-xs" data-delete-vlan="${escapeHtml(v.ifname)}">Excluir</button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  // --- View: DHCP Server (dnsmasq) ---
+
+  async function renderDhcpView() {
+    const data = await api("/api/dhcp");
+    const svc = data.service || {};
+    $("dhcp-metric-service").textContent = !svc.installed
+      ? "AUSENTE"
+      : svc.active
+      ? "ATIVO"
+      : "PARADO";
+    $("dhcp-metric-version").textContent = svc.version || "dnsmasq";
+    const enabledPools = (data.pools || []).filter((p) => p.enabled).length;
+    $("dhcp-metric-pools").textContent = String(enabledPools);
+    $("dhcp-metric-leases").textContent = String(data.active_leases_count || 0);
+    $("dhcp-metric-reservations").textContent = String((data.reservations || []).length);
+    $("dhcp-dns-enabled").checked = Boolean(data.dns_enabled);
+
+    const existingByIface = {};
+    (data.pools || []).forEach((p) => {
+      existingByIface[p.interface] = p;
+    });
+
+    const localNets = data.local_networks || [];
+    const grid = $("dhcp-pools-grid");
+    if (!localNets.length) {
+      grid.innerHTML = `<div class="empty-state">Nenhuma rede local (LAN, LAN Backup ou VLAN) configurada ainda. Configure primeiro em <strong>Portas &amp; Zonas</strong> ou <strong>VLANs</strong>.</div>`;
+    } else {
+      grid.innerHTML = localNets
+        .map((net) => {
+          const saved = existingByIface[net.interface];
+          const sug = net.suggestion || {};
+          const enabled = saved ? Boolean(saved.enabled) : false;
+          const start = saved?.range_start || sug.range_start || "";
+          const end = saved?.range_end || sug.range_end || "";
+          const mask = saved?.netmask || sug.netmask || "255.255.255.0";
+          const gw = saved?.gateway || sug.gateway || "";
+          const dns = (saved?.dns_servers || ["1.1.1.1", "8.8.8.8"]).join(", ");
+          const lease = saved?.lease_time || "12h";
+          const domain = saved?.domain || "";
+          return `
+          <article class="zone-card dhcp-pool-card" data-dhcp-iface="${escapeHtml(net.interface)}">
+            <div class="zone-card-head">
+              <div>
+                <h3 class="zone-card-title"><span class="badge badge-accept">${escapeHtml(net.role)}</span> <span class="mono">${escapeHtml(net.interface)}</span></h3>
+                <p class="zone-card-desc mono">${escapeHtml(net.cidr || "Sem IP configurado na interface")}</p>
+              </div>
+              <label class="switch-control">
+                <input type="checkbox" class="dhcp-enabled" ${enabled ? "checked" : ""} />
+                <span>Ativo</span>
+              </label>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label>IP Inicial *</label>
+                <input class="dhcp-start mono" type="text" value="${escapeHtml(start)}" placeholder="Ex: 10.10.20.100" />
+              </div>
+              <div class="field">
+                <label>IP Final *</label>
+                <input class="dhcp-end mono" type="text" value="${escapeHtml(end)}" placeholder="Ex: 10.10.20.200" />
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <div class="field">
+                <label>Máscara</label>
+                <input class="dhcp-mask mono" type="text" value="${escapeHtml(mask)}" placeholder="255.255.255.0" />
+              </div>
+              <div class="field">
+                <label>Gateway (Router)</label>
+                <input class="dhcp-gw mono" type="text" value="${escapeHtml(gw)}" placeholder="Ex: 10.10.20.1" />
+              </div>
+            </div>
+
+            <div class="form-row-3">
+              <div class="field">
+                <label>Servidores DNS</label>
+                <input class="dhcp-dns mono" type="text" value="${escapeHtml(dns)}" placeholder="1.1.1.1, 8.8.8.8" />
+              </div>
+              <div class="field">
+                <label>Tempo de Lease</label>
+                <input class="dhcp-lease mono" type="text" value="${escapeHtml(lease)}" placeholder="12h" />
+              </div>
+              <div class="field">
+                <label>Domínio (opcional)</label>
+                <input class="dhcp-domain mono" type="text" value="${escapeHtml(domain)}" placeholder="lan.local" />
+              </div>
+            </div>
+          </article>`;
+        })
+        .join("");
+    }
+
+    const resvTbody = $("dhcp-reservations-tbody");
+    const resvs = data.reservations || [];
+    if (!resvs.length) {
+      resvTbody.innerHTML = `<tr><td colspan="5" class="empty-state">Nenhuma reserva estática cadastrada.</td></tr>`;
+    } else {
+      resvTbody.innerHTML = resvs
+        .map(
+          (r) => `
+        <tr>
+          <td class="mono">${escapeHtml(r.mac)}</td>
+          <td class="mono"><strong>${escapeHtml(r.ip)}</strong></td>
+          <td class="mono">${escapeHtml(r.hostname || "—")}</td>
+          <td>${escapeHtml(r.comment || "—")}</td>
+          <td>
+            <div class="row-actions">
+              <button class="btn btn-danger-outline btn-xs" data-delete-resv="${escapeHtml(r.mac)}">Excluir</button>
+            </div>
+          </td>
+        </tr>`
+        )
+        .join("");
+    }
+  }
+
+  function collectDhcpPoolsPayload() {
+    const cards = [...document.querySelectorAll(".dhcp-pool-card")];
+    const pools = [];
+    for (const card of cards) {
+      const enabled = card.querySelector(".dhcp-enabled").checked;
+      const range_start = card.querySelector(".dhcp-start").value.trim();
+      const range_end = card.querySelector(".dhcp-end").value.trim();
+      // Only include pools that are enabled or have a range filled in
+      if (!enabled && (!range_start || !range_end)) continue;
+      const dnsRaw = card.querySelector(".dhcp-dns").value.trim();
+      const dns_servers = dnsRaw
+        ? dnsRaw
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+      pools.push({
+        interface: card.dataset.dhcpIface,
+        enabled,
+        range_start,
+        range_end,
+        netmask: card.querySelector(".dhcp-mask").value.trim() || "255.255.255.0",
+        gateway: card.querySelector(".dhcp-gw").value.trim() || null,
+        dns_servers,
+        lease_time: card.querySelector(".dhcp-lease").value.trim() || "12h",
+        domain: card.querySelector(".dhcp-domain").value.trim() || null,
+      });
+    }
+    return {
+      dns_enabled: $("dhcp-dns-enabled").checked,
+      ensure_firewall_rules: $("dhcp-ensure-fw").checked,
+      pools,
+    };
+  }
+
+  // --- View: Host Monitor ---
+
+  async function renderHostsView() {
+    const data = await api("/api/hosts");
+    state.hosts = data.hosts || [];
+    const s = data.summary || {};
+    $("hosts-metric-total").textContent = String(s.total || 0);
+    $("hosts-metric-online").textContent = String(s.online || 0);
+    $("hosts-metric-dhcp").textContent = String(s.dhcp_leases || 0);
+    $("hosts-metric-blocked").textContent = String(s.blocked || 0);
+    $("hosts-metric-scan").textContent = s.last_scan_at
+      ? `Último ping: ${s.last_scan_at.replace("T", " ").slice(11, 19)} UTC`
+      : "ARP + DHCP + Reservas";
+    drawHostsTable();
+  }
+
+  function drawHostsTable() {
+    const q = ($("hosts-search")?.value || "").trim().toLowerCase();
+    const filter = $("hosts-filter")?.value || "all";
+    const tbody = $("hosts-tbody");
+
+    const filtered = state.hosts.filter((h) => {
+      if (filter === "online" && h.status !== "online") return false;
+      if (filter === "dhcp" && h.origin !== "dhcp") return false;
+      if (filter === "reserved" && !h.reserved) return false;
+      if (filter === "blocked" && !h.blocked) return false;
+      if (!q) return true;
+      const hay = `${h.ip} ${h.mac} ${h.hostname} ${h.interface} ${h.zone_role} ${h.comment}`.toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (!filtered.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhum host encontrado para os filtros selecionados.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered
+      .map((h) => {
+        const stClass =
+          h.status === "online"
+            ? "badge-accept"
+            : h.status === "stale"
+            ? "badge-reject"
+            : "badge-neutral";
+        const lat = h.latency_ms != null ? ` · ${h.latency_ms} ms` : "";
+        const originLabel =
+          h.origin === "dhcp"
+            ? `DHCP${h.lease_expires ? ` (${h.lease_expires === "Permanente" ? "Perm." : h.lease_expires.slice(11, 19) + " UTC"})` : ""}`
+            : h.origin === "reservation"
+            ? "Reserva Estática"
+            : `Estático (ARP ${h.arp_state})`;
+        const hostBadges = [
+          h.reserved ? `<span class="badge badge-nat">FIXO</span>` : "",
+          h.blocked ? `<span class="badge badge-drop">BLOQUEADO (${h.blocked_packets} pkts)</span>` : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        return `
+        <tr>
+          <td><span class="badge ${stClass}">${escapeHtml(h.status.toUpperCase())}${escapeHtml(lat)}</span></td>
+          <td>
+            <div><strong>${escapeHtml(h.hostname || "—")}</strong> ${hostBadges}</div>
+            ${h.comment ? `<span class="rule-comment">${escapeHtml(h.comment)}</span>` : ""}
+          </td>
+          <td class="mono"><strong>${escapeHtml(h.ip)}</strong></td>
+          <td class="mono">${escapeHtml(h.mac || "—")}</td>
+          <td class="mono"><span class="badge badge-neutral">${escapeHtml(h.zone_role)}</span> ${escapeHtml(h.interface || "")}</td>
+          <td class="mono list-row-sub">${escapeHtml(originLabel)}</td>
+          <td>
+            <div class="row-actions">
+              ${
+                h.mac && !h.reserved
+                  ? `<button class="btn btn-secondary btn-xs" data-pin-host="${escapeHtml(h.mac)}|${escapeHtml(h.ip)}|${escapeHtml(h.hostname || "")}">Fixar IP</button>`
+                  : ""
+              }
+              ${
+                h.blocked
+                  ? `<button class="btn btn-success btn-xs" data-unblock-host="${escapeHtml(h.ip)}">Desbloquear</button>`
+                  : `<button class="btn btn-danger-outline btn-xs" data-block-host="${escapeHtml(h.ip)}">Bloquear</button>`
+              }
             </div>
           </td>
         </tr>`;
@@ -1502,8 +1747,124 @@
       }
     });
 
+    // DHCP Server events
+    $("dhcp-pools-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const payload = collectDhcpPoolsPayload();
+        const res = await api("/api/dhcp/pools", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        toast((res.notes && res.notes.join(" ")) || "Configuração DHCP aplicada.", "success");
+        await renderDhcpView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("dhcp-reservation-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/dhcp/reservations", {
+          method: "POST",
+          body: JSON.stringify({
+            mac: $("resv-mac").value.trim(),
+            ip: $("resv-ip").value.trim(),
+            hostname: $("resv-hostname").value.trim() || null,
+            comment: $("resv-comment").value.trim() || null,
+          }),
+        });
+        $("dhcp-reservation-form").reset();
+        toast("Reserva estática DHCP salva.", "success");
+        await renderDhcpView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Host Monitor events
+    $("hosts-search").addEventListener("input", drawHostsTable);
+    $("hosts-filter").addEventListener("change", drawHostsTable);
+    $("btn-hosts-scan").addEventListener("click", async () => {
+      const btn = $("btn-hosts-scan");
+      btn.disabled = true;
+      btn.textContent = "Verificando...";
+      try {
+        const data = await api("/api/hosts/scan", { method: "POST" });
+        state.hosts = data.hosts || [];
+        await renderHostsView();
+        toast(`Verificação concluída: ${data.summary.online}/${data.summary.total} hosts online.`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Verificar Hosts (Ping)";
+      }
+    });
+
     // Delegated clicks for dynamic elements
     document.body.addEventListener("click", async (e) => {
+      const delResv = e.target.closest("[data-delete-resv]");
+      if (delResv) {
+        const mac = delResv.dataset.deleteResv;
+        if (!confirm(`Remover reserva DHCP para MAC '${mac}'?`)) return;
+        try {
+          await api(`/api/dhcp/reservations/${encodeURIComponent(mac)}`, { method: "DELETE" });
+          toast(`Reserva ${mac} removida.`, "info");
+          await renderDhcpView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const pinHost = e.target.closest("[data-pin-host]");
+      if (pinHost) {
+        const [mac, ip, hostname] = pinHost.dataset.pinHost.split("|");
+        try {
+          await api("/api/dhcp/reservations", {
+            method: "POST",
+            body: JSON.stringify({ mac, ip, hostname: hostname || null, comment: "Fixado pelo Monitor de Hosts" }),
+          });
+          toast(`IP ${ip} fixado para o MAC ${mac}.`, "success");
+          await renderHostsView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const blockHost = e.target.closest("[data-block-host]");
+      if (blockHost) {
+        const ip = blockHost.dataset.blockHost;
+        if (!confirm(`Bloquear todo tráfego de saída (FORWARD) do host ${ip}?`)) return;
+        try {
+          await api(`/api/hosts/${encodeURIComponent(ip)}/block`, {
+            method: "POST",
+            body: JSON.stringify({ reason: "painel-hosts" }),
+          });
+          toast(`Host ${ip} bloqueado no firewall.`, "info");
+          await renderHostsView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const unblockHost = e.target.closest("[data-unblock-host]");
+      if (unblockHost) {
+        const ip = unblockHost.dataset.unblockHost;
+        try {
+          await api(`/api/hosts/${encodeURIComponent(ip)}/block`, { method: "DELETE" });
+          toast(`Host ${ip} desbloqueado.`, "success");
+          await renderHostsView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
       const delVlan = e.target.closest("[data-delete-vlan]");
       if (delVlan) {
         const ifname = delVlan.dataset.deleteVlan;

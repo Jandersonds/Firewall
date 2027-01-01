@@ -18,10 +18,14 @@ from .auth import (
     verify_token,
 )
 from .config import Settings, load_settings
+from .dhcp_manager import DhcpError, DhcpHostManager
 from .iptables_manager import IptablesError, IptablesManager
 from .models import (
     ChainCreate,
+    DhcpPoolsUpdateRequest,
+    DhcpReservation,
     FlushRequest,
+    HostBlockRequest,
     IpForwardUpdate,
     LoginRequest,
     MasqueradeCreate,
@@ -49,12 +53,14 @@ def create_app(
     network_manager: Optional[NetworkManager] = None,
     zones_manager: Optional[ZonesManager] = None,
     vlan_manager: Optional[VlanManager] = None,
+    dhcp_manager: Optional[DhcpHostManager] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
     fw = iptables_manager or IptablesManager(cfg, net)
     zones = zones_manager or ZonesManager(cfg, net, fw)
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
+    dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -68,6 +74,7 @@ def create_app(
     app.state.firewall = fw
     app.state.zones = zones
     app.state.vlans = vlans
+    app.state.dhcp = dhcp
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -219,6 +226,69 @@ def create_app(
             cmds = vlans.sync_firewall_rules(actor=user)
             return {"commands": cmds, "count": len(cmds)}
         except (VlanError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- DHCP Server (dnsmasq) & Local Host Monitoring ---
+
+    @app.get("/api/dhcp")
+    def get_dhcp(user: str = require_user):
+        try:
+            return dhcp.get_dhcp_status()
+        except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/dhcp/pools")
+    def update_dhcp_pools(body: DhcpPoolsUpdateRequest, user: str = require_user):
+        try:
+            return dhcp.update_pools(body, actor=user)
+        except (DhcpError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/dhcp/reservations", status_code=status.HTTP_201_CREATED)
+    def add_dhcp_reservation(body: DhcpReservation, user: str = require_user):
+        try:
+            return dhcp.upsert_reservation(body, actor=user)
+        except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/dhcp/reservations/{mac}")
+    def remove_dhcp_reservation(mac: str, user: str = require_user):
+        try:
+            return dhcp.delete_reservation(mac, actor=user)
+        except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/hosts")
+    def list_hosts(user: str = require_user):
+        try:
+            return dhcp.list_hosts()
+        except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/hosts/scan")
+    def scan_hosts(user: str = require_user):
+        try:
+            return dhcp.scan_hosts(actor=user)
+        except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/hosts/{ip}/block")
+    def block_host(
+        ip: str,
+        body: Optional[HostBlockRequest] = None,
+        user: str = require_user,
+    ):
+        try:
+            reason = body.reason if body else None
+            return dhcp.block_host(ip, reason=reason, actor=user)
+        except (DhcpError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/hosts/{ip}/block")
+    def unblock_host(ip: str, user: str = require_user):
+        try:
+            return dhcp.unblock_host(ip, actor=user)
+        except (DhcpError, IptablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/tables/{table}")

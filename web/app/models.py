@@ -591,3 +591,149 @@ class VlanCreate(BaseModel):
         return str(iface_ip)
 
 
+MAC_RE = re.compile(r"^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+LEASE_RE = re.compile(r"^(\d+[smhd]|infinite)$")
+HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9\-]{0,62}$")
+DOMAIN_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.\-]{0,62}$")
+
+
+class DhcpPoolConfig(BaseModel):
+    interface: str = Field(..., min_length=1, max_length=15)
+    enabled: bool = True
+    range_start: str
+    range_end: str
+    netmask: Optional[str] = "255.255.255.0"
+    gateway: Optional[str] = None
+    dns_servers: list[str] = Field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])
+    lease_time: str = "12h"
+    domain: Optional[str] = None
+
+    @field_validator("interface")
+    @classmethod
+    def check_iface(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not IFACE_RE.match(cleaned) or cleaned.startswith("!"):
+            raise ValueError(f"Interface inválida para DHCP: '{value}'")
+        return cleaned
+
+    @field_validator("range_start", "range_end", "netmask", "gateway")
+    @classmethod
+    def check_ipv4_field(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"Endereço IPv4 inválido: '{value}'") from exc
+
+    @field_validator("dns_servers")
+    @classmethod
+    def check_dns_list(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            s = item.strip()
+            if not s:
+                continue
+            try:
+                cleaned.append(str(ipaddress.IPv4Address(s)))
+            except ValueError as exc:
+                raise ValueError(f"Servidor DNS IPv4 inválido: '{s}'") from exc
+        return cleaned[:4]
+
+    @field_validator("lease_time")
+    @classmethod
+    def check_lease(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not LEASE_RE.match(cleaned):
+            raise ValueError("Tempo de lease inválido (ex: 30m, 12h, 24h, 7d ou infinite).")
+        return cleaned
+
+    @field_validator("domain")
+    @classmethod
+    def check_domain(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().lower()
+        if not DOMAIN_RE.match(cleaned):
+            raise ValueError(f"Domínio local inválido: '{value}'")
+        return cleaned
+
+    @model_validator(mode="after")
+    def check_range_order(self) -> "DhcpPoolConfig":
+        start_ip = ipaddress.IPv4Address(self.range_start)
+        end_ip = ipaddress.IPv4Address(self.range_end)
+        if int(start_ip) > int(end_ip):
+            raise ValueError("IP inicial do DHCP deve ser menor ou igual ao IP final.")
+        return self
+
+
+class DhcpReservation(BaseModel):
+    mac: str
+    ip: str
+    hostname: Optional[str] = None
+    comment: Optional[str] = None
+
+    @field_validator("mac")
+    @classmethod
+    def check_mac(cls, value: str) -> str:
+        cleaned = value.strip().lower().replace("-", ":")
+        if not MAC_RE.match(cleaned):
+            raise ValueError(f"Endereço MAC inválido (ex: aa:bb:cc:dd:ee:ff): '{value}'")
+        return cleaned
+
+    @field_validator("ip")
+    @classmethod
+    def check_ip(cls, value: str) -> str:
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"Endereço IPv4 inválido na reserva: '{value}'") from exc
+
+    @field_validator("hostname")
+    @classmethod
+    def check_hostname(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not HOSTNAME_RE.match(cleaned):
+            raise ValueError("Hostname inválido (use apenas letras, números e hífen).")
+        return cleaned
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip()[:80]
+
+
+class DhcpPoolsUpdateRequest(BaseModel):
+    dns_enabled: bool = False
+    pools: list[DhcpPoolConfig] = Field(default_factory=list)
+    ensure_firewall_rules: bool = True
+
+    @model_validator(mode="after")
+    def check_unique_interfaces(self) -> "DhcpPoolsUpdateRequest":
+        seen: set[str] = set()
+        for pool in self.pools:
+            if pool.interface in seen:
+                raise ValueError(f"Pool DHCP duplicado para a interface '{pool.interface}'.")
+            seen.add(pool.interface)
+        return self
+
+
+class HostBlockRequest(BaseModel):
+    reason: Optional[str] = None
+
+    @field_validator("reason")
+    @classmethod
+    def check_reason(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not COMMENT_RE.match(cleaned):
+            raise ValueError("Motivo contém caracteres inválidos.")
+        return cleaned[:64]
+
+
+

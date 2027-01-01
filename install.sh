@@ -41,6 +41,7 @@ apt-get install -y --no-install-recommends \
   iproute2 \
   iputils-ping \
   vlan \
+  dnsmasq \
   procps \
   tcpdump \
   net-tools \
@@ -52,8 +53,8 @@ apt-get install -y --no-install-recommends \
   python3-venv \
   python3-pip
 
-# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld)
-echo "[2/6] Verificando conflitos com outros serviços de firewall..."
+# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq
+echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq..."
 if [ -d /run/systemd/system ]; then
   for svc in ufw firewalld; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
@@ -62,6 +63,15 @@ if [ -d /run/systemd/system ]; then
       echo "      Serviço '${svc}' desativado para evitar conflito com iptables."
     fi
   done
+  if [ ! -f /etc/dnsmasq.d/99-fw-dhcp.conf ]; then
+    systemctl stop dnsmasq >/dev/null 2>&1 || true
+    systemctl disable dnsmasq >/dev/null 2>&1 || true
+    echo "      dnsmasq instalado (será ativado ao configurar pools DHCP no painel)."
+  fi
+fi
+mkdir -p /etc/dnsmasq.d /var/lib/misc
+if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf; then
+  echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi
 
 # 3. Habilitar roteamento IPv4 e suporte a VLAN 802.1Q persistentes no kernel

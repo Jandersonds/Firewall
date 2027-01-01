@@ -76,6 +76,14 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 12l10 5 10-5"/><path d="M2 17l10 5 10-5"/></svg>
           <span>VLANs (802.1Q)</span>
         </button>
+        <button class="nav-item" data-view="dhcp" id="nav-dhcp">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+          <span>Servidor DHCP</span>
+        </button>
+        <button class="nav-item" data-view="hosts" id="nav-hosts">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span>Monitor de Hosts</span>
+        </button>
         <button class="nav-item" data-view="rules" id="nav-rules">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span>Regras IPTables</span>
@@ -372,6 +380,166 @@
                   </tr>
                 </thead>
                 <tbody id="vlans-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <!-- VIEW: DHCP SERVER -->
+        <section id="view-dhcp" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Serviço DHCP (dnsmasq)</span>
+              <strong id="dhcp-metric-service" class="metric-value mono">—</strong>
+              <span id="dhcp-metric-version" class="metric-sub mono">dnsmasq</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Pools Ativos</span>
+              <strong id="dhcp-metric-pools" class="metric-value mono">0</strong>
+              <span class="metric-sub">Redes locais e VLANs</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Leases Ativos</span>
+              <strong id="dhcp-metric-leases" class="metric-value mono">0</strong>
+              <span class="metric-sub">IPs distribuídos</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Reservas Estáticas</span>
+              <strong id="dhcp-metric-reservations" class="metric-value mono">0</strong>
+              <span class="metric-sub">MAC → IP fixo</span>
+            </article>
+          </div>
+
+          <form id="dhcp-pools-form" class="form-stack">
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Pools DHCP por Rede Local (LAN, Backup LAN e VLANs)</h2>
+                  <p class="panel-subtitle">O DHCP nunca escuta nas portas <code>WAN1</code> / <code>WAN2</code>. Persistido em <code>/etc/dnsmasq.d/99-fw-dhcp.conf</code>.</p>
+                </div>
+                <button type="submit" id="btn-dhcp-apply" class="btn btn-primary btn-sm">Salvar e Aplicar DHCP</button>
+              </div>
+
+              <div id="dhcp-pools-grid" class="zones-grid"></div>
+
+              <div class="zones-options">
+                <label class="checkbox-row">
+                  <input id="dhcp-ensure-fw" type="checkbox" checked />
+                  <span>Liberar automaticamente portas <code>UDP 67:68</code> em <code>filter/INPUT</code> nas redes locais com DHCP ativo</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="dhcp-dns-enabled" type="checkbox" />
+                  <span>Ativar também encaminhamento DNS local no <code>dnsmasq</code> (porta 53; deixe desmarcado se usar apenas DHCP)</span>
+                </label>
+              </div>
+            </section>
+          </form>
+
+          <div class="split-grid-wide">
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Reservas Estáticas (MAC → IP Fixo)</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>MAC</th>
+                      <th>IP Fixo</th>
+                      <th>Hostname</th>
+                      <th>Comentário</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="dhcp-reservations-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2>Nova Reserva Estática</h2>
+              </div>
+              <form id="dhcp-reservation-form" class="form-stack">
+                <div class="field">
+                  <label for="resv-mac">Endereço MAC *</label>
+                  <input id="resv-mac" class="mono" type="text" required placeholder="aa:bb:cc:dd:ee:ff" />
+                </div>
+                <div class="field">
+                  <label for="resv-ip">IP Fixo *</label>
+                  <input id="resv-ip" class="mono" type="text" required placeholder="10.10.20.50" />
+                </div>
+                <div class="field">
+                  <label for="resv-hostname">Hostname (opcional)</label>
+                  <input id="resv-hostname" type="text" placeholder="Ex: servidor-arquivos" />
+                </div>
+                <div class="field">
+                  <label for="resv-comment">Comentário (opcional)</label>
+                  <input id="resv-comment" type="text" placeholder="Ex: Impressora recepção" />
+                </div>
+                <button type="submit" class="btn btn-primary">Salvar Reserva</button>
+              </form>
+            </section>
+          </div>
+        </section>
+
+        <!-- VIEW: HOST MONITOR -->
+        <section id="view-hosts" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Total de Hosts</span>
+              <strong id="hosts-metric-total" class="metric-value mono">0</strong>
+              <span id="hosts-metric-scan" class="metric-sub">ARP + DHCP + Reservas</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Hosts Online</span>
+              <strong id="hosts-metric-online" class="metric-value mono">0</strong>
+              <span class="metric-sub">Respondendo na rede</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Leases DHCP</span>
+              <strong id="hosts-metric-dhcp" class="metric-value mono">0</strong>
+              <span class="metric-sub">Concessões ativas</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Hosts Bloqueados</span>
+              <strong id="hosts-metric-blocked" class="metric-value mono">0</strong>
+              <span class="metric-sub">DROP em filter/FORWARD</span>
+            </article>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Monitoramento de Hosts da Rede Local</h2>
+                <p class="panel-subtitle">Combina tabela ARP do kernel, leases do DHCP e reservas estáticas com bloqueio instantâneo no <code>iptables</code>.</p>
+              </div>
+              <div class="toolbar-right">
+                <input id="hosts-search" type="search" class="search-input" placeholder="Filtrar IP, MAC, hostname..." />
+                <select id="hosts-filter" style="width:auto;">
+                  <option value="all">Todos</option>
+                  <option value="online">Online</option>
+                  <option value="dhcp">DHCP</option>
+                  <option value="reserved">Reservados</option>
+                  <option value="blocked">Bloqueados</option>
+                </select>
+                <button type="button" id="btn-hosts-scan" class="btn btn-primary btn-sm">Verificar Hosts (Ping)</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Status</th>
+                    <th>Hostname</th>
+                    <th>Endereço IP</th>
+                    <th>MAC</th>
+                    <th>Rede / Interface</th>
+                    <th>Origem / Lease</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="hosts-tbody"></tbody>
               </table>
             </div>
           </section>

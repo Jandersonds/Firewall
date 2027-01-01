@@ -442,5 +442,139 @@ def test_vlan_api_endpoints_crud(tmp_path: Path):
     assert r_del.json()["status"]["vlans"] == []
 
 
+def test_dhcp_config_rendering_and_host_monitoring(tmp_path: Path):
+    from app.dhcp_manager import DhcpHostManager, suggest_pool_from_cidr
+    from app.models import DhcpPoolConfig, DhcpReservation
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    # Range suggestion & validation
+    sug = suggest_pool_from_cidr("10.10.20.1/24")
+    assert sug == {
+        "range_start": "10.10.20.100",
+        "range_end": "10.10.20.200",
+        "netmask": "255.255.255.0",
+        "gateway": "10.10.20.1",
+    }
+    with pytest.raises(ValueError):
+        DhcpPoolConfig(interface="ens5", range_start="10.10.20.200", range_end="10.10.20.100")
+    with pytest.raises(ValueError):
+        DhcpReservation(mac="invalid-mac", ip="10.10.20.50")
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]})  # type: ignore[method-assign]
+    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens3", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens5", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    leases_file = tmp_path / "dnsmasq.leases"
+    leases_file.write_text("1900000000 aa:bb:cc:dd:ee:01 10.10.20.105 notebook-ana *\n", encoding="utf-8")
+    conf_file = tmp_path / "99-fw-dhcp.conf"
+
+    dm = DhcpHostManager(cfg, net, fw, zm, vm, leases_file=leases_file, conf_file=conf_file)
+    arp_json = '[{"dst":"10.10.20.105","dev":"ens5","lladdr":"aa:bb:cc:dd:ee:01","state":["REACHABLE"]},{"dst":"10.10.20.50","dev":"ens5","lladdr":"aa:bb:cc:dd:ee:02","state":["STALE"]}]'
+
+    def fake_run(args, timeout=8):
+        if args[0] == "ip" and "neigh" in args:
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=arp_json, stderr="")
+        if args[0] == "dnsmasq":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="Dnsmasq version 2.90\n", stderr="")
+        if args[0] == "ping":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="64 bytes: time=1.2 ms", stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    dm._run = fake_run  # type: ignore[method-assign]
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        dhcp_manager=dm,
+    )
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    # Reject DHCP on WAN1
+    bad_wan = client.put(
+        "/api/dhcp/pools",
+        json={"pools": [{"interface": "ens3", "enabled": True, "range_start": "200.1.1.1", "range_end": "200.1.1.2"}]},
+    )
+    assert bad_wan.status_code == 400
+
+    # Configure LAN DHCP pool
+    ok_pool = client.put(
+        "/api/dhcp/pools",
+        json={
+            "dns_enabled": False,
+            "ensure_firewall_rules": True,
+            "pools": [
+                {
+                    "interface": "ens5",
+                    "enabled": True,
+                    "range_start": "10.10.20.100",
+                    "range_end": "10.10.20.200",
+                    "netmask": "255.255.255.0",
+                    "gateway": "10.10.20.1",
+                    "dns_servers": ["1.1.1.1", "8.8.8.8"],
+                    "lease_time": "12h",
+                }
+            ],
+        },
+    )
+    assert ok_pool.status_code == 200
+    conf_text = conf_file.read_text(encoding="utf-8")
+    assert "port=0" in conf_text
+    assert "no-dhcp-interface=ens3" in conf_text
+    assert "dhcp-range=set:ens5,10.10.20.100,10.10.20.200,255.255.255.0,12h" in conf_text
+
+    # Add static reservation & verify host inventory merges DHCP + ARP + Reservation
+    r_resv = client.post(
+        "/api/dhcp/reservations",
+        json={"mac": "aa:bb:cc:dd:ee:02", "ip": "10.10.20.50", "hostname": "srv-db"},
+    )
+    assert r_resv.status_code == 201
+    assert "dhcp-host=aa:bb:cc:dd:ee:02,srv-db,10.10.20.50" in conf_file.read_text(encoding="utf-8")
+
+    r_hosts = client.get("/api/hosts")
+    assert r_hosts.status_code == 200
+    hosts = {h["ip"]: h for h in r_hosts.json()["hosts"]}
+    assert hosts["10.10.20.105"]["hostname"] == "notebook-ana"
+    assert hosts["10.10.20.105"]["status"] == "online"
+    assert hosts["10.10.20.50"]["reserved"] is True
+    assert hosts["10.10.20.50"]["hostname"] == "srv-db"
+
+    # Active ping scan updates latency
+    r_scan = client.post("/api/hosts/scan")
+    assert r_scan.status_code == 200
+    scanned = {h["ip"]: h for h in r_scan.json()["hosts"]}
+    assert scanned["10.10.20.50"]["latency_ms"] == 1.2
+
+    # Block host in iptables
+    r_blk = client.post("/api/hosts/10.10.20.105/block", json={"reason": "teste"})
+    assert r_blk.status_code == 200
+    assert r_blk.json()["blocked"] is True
+
+
+
 
 
