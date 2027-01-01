@@ -84,6 +84,10 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           <span>Monitor de Hosts</span>
         </button>
+        <button class="nav-item" data-view="proxy" id="nav-proxy">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
+          <span>Proxy &amp; Filtro Web</span>
+        </button>
         <button class="nav-item" data-view="rules" id="nav-rules">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span>Regras IPTables</span>
@@ -543,6 +547,322 @@
               </table>
             </div>
           </section>
+        </section>
+
+        <!-- VIEW: PROXY & WEB FILTER (SQUID) -->
+        <section id="view-proxy" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Serviço Proxy (Squid)</span>
+              <strong id="proxy-metric-service" class="metric-value mono">—</strong>
+              <span id="proxy-metric-port" class="metric-sub mono">Porta 3128</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Autenticação</span>
+              <strong id="proxy-metric-auth" class="metric-value mono">—</strong>
+              <span id="proxy-metric-force" class="metric-sub">Modo explícito</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Usuários Ativos</span>
+              <strong id="proxy-metric-users" class="metric-value mono">0</strong>
+              <span class="metric-sub">Login &amp; senha</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Grupos / Categorias</span>
+              <strong id="proxy-metric-groups" class="metric-value mono">0 / 0</strong>
+              <span class="metric-sub">Políticas de acesso</span>
+            </article>
+          </div>
+
+          <div class="toolbar">
+            <div class="segmented-tabs" role="tablist" aria-label="Seções do Proxy">
+              <button type="button" class="seg-tab proxy-subtab active" data-proxy-tab="general">Geral &amp; Filtro Global</button>
+              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="users">Usuários</button>
+              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="groups">Grupos &amp; Regras</button>
+              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="categories">Categorias (DNS)</button>
+              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="logs">Logs de Acesso</button>
+            </div>
+            <div class="toolbar-right">
+              <span class="list-row-sub mono" id="proxy-pac-hint">PAC: /proxy.pac</span>
+            </div>
+          </div>
+
+          <!-- Proxy Subtab: General -->
+          <div id="proxy-pane-general" class="proxy-pane">
+            <form id="proxy-settings-form" class="form-stack">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Configuração do Proxy Autenticado (Squid)</h2>
+                    <p class="panel-subtitle">Exige login e senha dos usuários da rede local para navegar na Internet conforme o grupo e domínio/categoria.</p>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Proxy</button>
+                </div>
+
+                <div class="form-row-3">
+                  <div class="field">
+                    <label class="switch-control">
+                      <input type="checkbox" id="proxy-enabled" />
+                      <span>Ativar Servidor Proxy</span>
+                    </label>
+                  </div>
+                  <div class="field">
+                    <label for="proxy-port">Porta do Proxy</label>
+                    <input id="proxy-port" class="mono" type="number" min="1024" max="65535" value="3128" />
+                  </div>
+                  <div class="field">
+                    <label for="proxy-realm">Título do Login (Realm)</label>
+                    <input id="proxy-realm" type="text" value="FW Proxy - Autenticacao Obrigatoria" />
+                  </div>
+                </div>
+
+                <div class="zones-options">
+                  <label class="checkbox-row">
+                    <input id="proxy-require-auth" type="checkbox" checked />
+                    <span>Exigir <strong>usuário e senha</strong> (<code>basic_ncsa_auth</code>) para todos os clientes da rede local</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input id="proxy-ensure-input" type="checkbox" checked />
+                    <span>Liberar automaticamente a porta do proxy em <code>filter/INPUT</code> nas interfaces locais</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input id="proxy-force-block" type="checkbox" />
+                    <span><strong>Forçar uso do Proxy:</strong> bloquear navegação direta <code>TCP 80,443</code> em <code>filter/FORWARD</code> (impede burlar o proxy)</span>
+                  </label>
+                </div>
+
+                <div class="form-row-2 mt-md">
+                  <div class="field">
+                    <label for="proxy-subnets">Sub-redes Locais Permitidas (1 CIDR por linha)</label>
+                    <textarea id="proxy-subnets" class="mono" rows="3" placeholder="10.10.20.0/24&#10;10.10.30.0/24"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="proxy-bypass">IPs / Redes com Bypass (sem pedir login, 1 por linha)</label>
+                    <textarea id="proxy-bypass" class="mono" rows="3" placeholder="Ex: 10.10.20.10 (servidor de updates)"></textarea>
+                  </div>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Filtro Global (Categorias &amp; Domínios/DNS)</h2>
+                    <p class="panel-subtitle">Regras globais aplicadas por padrão; grupos e usuários podem ter políticas próprias mais flexíveis ou mais restritas.</p>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label>Categorias Bloqueadas Globalmente</label>
+                  <div id="proxy-global-cats" class="chip-checkboxes"></div>
+                </div>
+
+                <div class="form-row-2 mt-md">
+                  <div class="field">
+                    <label for="proxy-global-blocked">Domínios Bloqueados Globalmente (1 por linha)</label>
+                    <textarea id="proxy-global-blocked" class="mono" rows="4" placeholder="Ex:&#10;.tiktok.com&#10;.exemplo-bloqueado.com"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="proxy-global-allowed">Domínios Sempre Liberados / Whitelist (1 por linha)</label>
+                    <textarea id="proxy-global-allowed" class="mono" rows="4" placeholder="Ex:&#10;.gov.br&#10;.receita.fazenda.gov.br"></textarea>
+                  </div>
+                </div>
+              </section>
+            </form>
+          </div>
+
+          <!-- Proxy Subtab: Users -->
+          <div id="proxy-pane-users" class="proxy-pane hidden">
+            <div class="split-grid-wide">
+              <section class="panel">
+                <div class="panel-header">
+                  <h2>Usuários do Proxy</h2>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Usuário</th>
+                        <th>Nome</th>
+                        <th>Grupo</th>
+                        <th>Exceções (Domínios)</th>
+                        <th>Status</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="proxy-users-tbody"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <h2 id="proxy-user-form-title">Novo Usuário do Proxy</h2>
+                  <button type="button" id="btn-proxy-user-reset" class="btn btn-ghost btn-xs">Limpar</button>
+                </div>
+                <form id="proxy-user-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pu-username">Login *</label>
+                      <input id="pu-username" class="mono" type="text" required placeholder="Ex: joao.silva" />
+                    </div>
+                    <div class="field">
+                      <label for="pu-password">Senha (obrigatória ao criar)</label>
+                      <input id="pu-password" type="password" placeholder="Mínimo 4 caracteres" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pu-fullname">Nome / Setor</label>
+                      <input id="pu-fullname" type="text" placeholder="Ex: João — Financeiro" />
+                    </div>
+                    <div class="field">
+                      <label for="pu-group">Grupo de Acesso *</label>
+                      <select id="pu-group" required></select>
+                    </div>
+                  </div>
+                  <label class="checkbox-row">
+                    <input id="pu-enabled" type="checkbox" checked />
+                    <span>Usuário ativo (desmarque para suspender acesso à Internet imediatamente)</span>
+                  </label>
+                  <div class="field">
+                    <label for="pu-allowed">Domínios Liberados extras para este usuário (1 por linha)</label>
+                    <textarea id="pu-allowed" class="mono" rows="2" placeholder=".youtube.com"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="pu-blocked">Domínios Bloqueados extras para este usuário (1 por linha)</label>
+                    <textarea id="pu-blocked" class="mono" rows="2" placeholder=".instagram.com"></textarea>
+                  </div>
+                  <button type="submit" class="btn btn-primary">Salvar Usuário</button>
+                </form>
+              </section>
+            </div>
+          </div>
+
+          <!-- Proxy Subtab: Groups -->
+          <div id="proxy-pane-groups" class="proxy-pane hidden">
+            <div class="split-grid-wide">
+              <section class="panel">
+                <div class="panel-header">
+                  <h2>Grupos e Políticas de Navegação</h2>
+                </div>
+                <div id="proxy-groups-list" class="compact-list"></div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <h2>Criar / Editar Grupo</h2>
+                  <button type="button" id="btn-proxy-group-reset" class="btn btn-ghost btn-xs">Limpar</button>
+                </div>
+                <form id="proxy-group-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pg-name">Nome do Grupo *</label>
+                      <input id="pg-name" class="mono" type="text" required placeholder="Ex: financeiro, recepcao" />
+                    </div>
+                    <div class="field">
+                      <label for="pg-time">Horário Permitido (opcional)</label>
+                      <input id="pg-time" class="mono" type="text" placeholder="Ex: 08:00-18:00" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="pg-desc">Descrição</label>
+                    <input id="pg-desc" type="text" placeholder="Ex: Somente sites bancários e ERP" />
+                  </div>
+                  <div class="field">
+                    <label for="pg-policy">Política do Grupo</label>
+                    <select id="pg-policy">
+                      <option value="allow_except_blocked">Blacklist — Liberar tudo exceto categorias/domínios bloqueados</option>
+                      <option value="deny_except_allowed">Whitelist estrita — Bloquear TUDO e liberar somente domínios permitidos</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>Categorias Bloqueadas (no modo Blacklist)</label>
+                    <div id="proxy-group-cats" class="chip-checkboxes"></div>
+                  </div>
+                  <div class="field">
+                    <label for="pg-allowed">Domínios Liberados do Grupo (1 por linha)</label>
+                    <textarea id="pg-allowed" class="mono" rows="3" placeholder=".caixa.gov.br&#10;.bb.com.br"></textarea>
+                  </div>
+                  <div class="field">
+                    <label for="pg-blocked">Domínios Bloqueados do Grupo (1 por linha)</label>
+                    <textarea id="pg-blocked" class="mono" rows="3" placeholder=".facebook.com&#10;.youtube.com"></textarea>
+                  </div>
+                  <button type="submit" class="btn btn-primary">Salvar Grupo</button>
+                </form>
+              </section>
+            </div>
+          </div>
+
+          <!-- Proxy Subtab: Categories -->
+          <div id="proxy-pane-categories" class="proxy-pane hidden">
+            <div class="split-grid-wide">
+              <section class="panel">
+                <div class="panel-header">
+                  <h2>Categorias de Domínios / DNS</h2>
+                </div>
+                <div id="proxy-categories-list" class="compact-list"></div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <h2>Criar / Editar Categoria</h2>
+                  <button type="button" id="btn-proxy-cat-reset" class="btn btn-ghost btn-xs">Limpar</button>
+                </div>
+                <form id="proxy-cat-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pc-id">ID da Categoria *</label>
+                      <input id="pc-id" class="mono" type="text" required placeholder="Ex: bancos, compras" />
+                    </div>
+                    <div class="field">
+                      <label for="pc-label">Nome Exibido *</label>
+                      <input id="pc-label" type="text" required placeholder="Ex: Lojas e Compras" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="pc-domains">Domínios da Categoria (1 por linha)</label>
+                    <textarea id="pc-domains" class="mono" rows="8" placeholder=".mercadolivre.com.br&#10;.amazon.com.br&#10;.shopee.com.br"></textarea>
+                  </div>
+                  <button type="submit" class="btn btn-primary">Salvar Categoria</button>
+                </form>
+              </section>
+            </div>
+          </div>
+
+          <!-- Proxy Subtab: Access Logs -->
+          <div id="proxy-pane-logs" class="proxy-pane hidden">
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Logs de Acesso do Proxy (<code>/var/log/squid/access.log</code>)</h2>
+                  <p class="panel-subtitle">Acompanhe em tempo real quem acessou quais domínios e o que foi bloqueado.</p>
+                </div>
+                <div class="toolbar-right">
+                  <input id="proxy-logs-search" type="search" class="search-input" placeholder="Filtrar usuário, IP ou domínio..." />
+                  <label class="checkbox-row">
+                    <input id="proxy-logs-only-denied" type="checkbox" />
+                    <span>Só Bloqueados</span>
+                  </label>
+                  <button type="button" id="btn-proxy-logs-refresh" class="btn btn-secondary btn-sm">Atualizar</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Horário (UTC)</th>
+                      <th>Ação</th>
+                      <th>Usuário</th>
+                      <th>IP Cliente</th>
+                      <th>Método</th>
+                      <th>Domínio / URL</th>
+                    </tr>
+                  </thead>
+                  <tbody id="proxy-logs-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         </section>
 
         <!-- VIEW: RULES -->

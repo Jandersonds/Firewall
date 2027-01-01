@@ -736,4 +736,188 @@ class HostBlockRequest(BaseModel):
         return cleaned[:64]
 
 
+PROXY_USER_RE = re.compile(r"^[a-zA-Z0-9._-]{2,32}$")
+PROXY_GROUP_RE = re.compile(r"^[a-zA-Z0-9_-]{2,32}$")
+PROXY_CAT_RE = re.compile(r"^[a-z0-9_-]{2,32}$")
+PROXY_DOMAIN_RE = re.compile(r"^\.?[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+$")
+TIME_WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$")
+
+
+def normalize_domain_list(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = raw.strip().lower()
+        if not item:
+            continue
+        # Strip scheme/path if user pasted a URL
+        item = re.sub(r"^https?://", "", item).split("/", 1)[0].split(":", 1)[0]
+        if not item:
+            continue
+        if not PROXY_DOMAIN_RE.match(item):
+            raise ValueError(f"Domínio inválido: '{raw}' (ex: youtube.com ou .facebook.com)")
+        if not item.startswith("."):
+            item = "." + item
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+class ProxySettingsUpdate(BaseModel):
+    enabled: bool = False
+    port: int = Field(default=3128, ge=1024, le=65535)
+    require_auth: bool = True
+    auth_realm: str = Field(default="FW Proxy - Autenticacao Obrigatoria", min_length=2, max_length=80)
+    allowed_subnets: list[str] = Field(default_factory=list)
+    bypass_ips: list[str] = Field(default_factory=list)
+    force_proxy_block_direct: bool = False
+    ensure_firewall_input: bool = True
+    global_blocked_categories: list[str] = Field(default_factory=list)
+    global_blocked_domains: list[str] = Field(default_factory=list)
+    global_allowed_domains: list[str] = Field(default_factory=list)
+
+    @field_validator("allowed_subnets", "bypass_ips")
+    @classmethod
+    def check_cidrs(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for v in values:
+            s = v.strip()
+            if not s:
+                continue
+            validated = validate_ip_or_cidr(s, allow_negation=False)
+            if validated:
+                cleaned.append(validated)
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("global_blocked_categories")
+    @classmethod
+    def check_cats(cls, values: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for c in values:
+            s = c.strip().lower()
+            if not s:
+                continue
+            if not PROXY_CAT_RE.match(s):
+                raise ValueError(f"ID de categoria inválido: '{c}'")
+            cleaned.append(s)
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("global_blocked_domains", "global_allowed_domains")
+    @classmethod
+    def check_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+    @field_validator("auth_realm")
+    @classmethod
+    def check_realm(cls, value: str) -> str:
+        cleaned = re.sub(r'["\r\n]', "", value.strip())
+        if len(cleaned) < 2:
+            raise ValueError("Mensagem de autenticação inválida.")
+        return cleaned
+
+
+class ProxyCategoryUpdate(BaseModel):
+    id: str = Field(..., min_length=2, max_length=32)
+    label: str = Field(..., min_length=2, max_length=64)
+    domains: list[str] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def check_id(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not PROXY_CAT_RE.match(cleaned):
+            raise ValueError("ID da categoria deve usar letras minúsculas, números, _ ou -.")
+        return cleaned
+
+    @field_validator("domains")
+    @classmethod
+    def check_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+
+class ProxyGroupCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=32)
+    description: Optional[str] = None
+    policy: Literal["allow_except_blocked", "deny_except_allowed"] = "allow_except_blocked"
+    blocked_categories: list[str] = Field(default_factory=list)
+    blocked_domains: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
+    time_window: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not PROXY_GROUP_RE.match(cleaned):
+            raise ValueError("Nome do grupo deve ter 2-32 caracteres (letras, números, _ ou -).")
+        return cleaned
+
+    @field_validator("blocked_categories")
+    @classmethod
+    def check_cats(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for c in values:
+            s = c.strip().lower()
+            if s and not PROXY_CAT_RE.match(s):
+                raise ValueError(f"Categoria inválida: '{c}'")
+            if s:
+                out.append(s)
+        return list(dict.fromkeys(out))
+
+    @field_validator("blocked_domains", "allowed_domains")
+    @classmethod
+    def check_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+    @field_validator("time_window")
+    @classmethod
+    def check_time(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if not TIME_WINDOW_RE.match(cleaned):
+            raise ValueError("Horário inválido. Use o formato HH:MM-HH:MM (ex: 08:00-18:00).")
+        return cleaned
+
+
+class ProxyUserCreate(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: Optional[str] = Field(default=None, min_length=4, max_length=128)
+    full_name: Optional[str] = None
+    group: str = "padrao"
+    enabled: bool = True
+    blocked_domains: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
+
+    @field_validator("username")
+    @classmethod
+    def check_username(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not PROXY_USER_RE.match(cleaned):
+            raise ValueError("Usuário deve ter 2-32 caracteres (letras, números, '.', '_' ou '-').")
+        return cleaned
+
+    @field_validator("group")
+    @classmethod
+    def check_group(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not PROXY_GROUP_RE.match(cleaned):
+            raise ValueError("Grupo inválido.")
+        return cleaned
+
+    @field_validator("full_name")
+    @classmethod
+    def check_full_name(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        return value.strip()[:64]
+
+    @field_validator("blocked_domains", "allowed_domains")
+    @classmethod
+    def check_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+
+
 

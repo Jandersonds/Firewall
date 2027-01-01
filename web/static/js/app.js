@@ -13,6 +13,7 @@
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
     hosts: "Monitor de Hosts",
+    proxy: "Proxy & Filtro Web",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
@@ -30,6 +31,9 @@
     tableCache: {},
     connections: [],
     hosts: [],
+    proxyData: null,
+    proxyLogs: [],
+    proxyTab: "general",
     rollbackInterval: null,
     rollbackExpiresAt: null,
   };
@@ -219,6 +223,7 @@
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
       else if (viewName === "hosts") await renderHostsView();
+      else if (viewName === "proxy") await renderProxyView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -805,6 +810,216 @@
               }
             </div>
           </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  // --- View: Proxy & Web Filter (Squid) ---
+
+  function splitLines(text) {
+    return String(text || "")
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function switchProxyTab(tabName) {
+    state.proxyTab = tabName;
+    document.querySelectorAll(".proxy-subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.proxyTab === tabName);
+    });
+    document.querySelectorAll(".proxy-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `proxy-pane-${tabName}`);
+    });
+    if (tabName === "logs") {
+      loadProxyLogs();
+    }
+  }
+
+  function renderCategoryCheckboxes(containerId, categories, checkedIds, inputName) {
+    const el = $(containerId);
+    const set = new Set(checkedIds || []);
+    el.innerHTML = Object.entries(categories || {})
+      .map(
+        ([id, cat]) => `
+        <label>
+          <input type="checkbox" name="${inputName}" value="${escapeHtml(id)}" ${set.has(id) ? "checked" : ""} />
+          <span>${escapeHtml(cat.label)} (${(cat.domains || []).length})</span>
+        </label>`
+      )
+      .join("");
+  }
+
+  async function renderProxyView() {
+    const data = await api("/api/proxy");
+    state.proxyData = data;
+    const svc = data.service || {};
+
+    $("proxy-metric-service").textContent = !svc.installed
+      ? "AUSENTE"
+      : svc.active
+      ? "ATIVO"
+      : "PARADO";
+    $("proxy-metric-port").textContent = `Porta ${data.port} · ${svc.ncsa_auth_available ? "NCSA Auth OK" : "basic_ncsa_auth"}`;
+    $("proxy-metric-auth").textContent = data.require_auth ? "OBRIGATÓRIA" : "ABERTA";
+    $("proxy-metric-force").textContent = data.force_proxy_block_direct
+      ? "Forçado (80/443 bloqueadas)"
+      : "Modo explícito";
+    const activeUsers = (data.users || []).filter((u) => u.enabled).length;
+    $("proxy-metric-users").textContent = `${activeUsers}/${(data.users || []).length}`;
+    $("proxy-metric-groups").textContent = `${(data.groups || []).length} / ${Object.keys(data.categories || {}).length}`;
+    $("proxy-pac-hint").textContent = `PAC: ${window.location.origin}/proxy.pac`;
+
+    // General form
+    $("proxy-enabled").checked = Boolean(data.enabled);
+    $("proxy-port").value = data.port || 3128;
+    $("proxy-realm").value = data.auth_realm || "FW Proxy - Autenticacao Obrigatoria";
+    $("proxy-require-auth").checked = Boolean(data.require_auth);
+    $("proxy-ensure-input").checked = Boolean(data.ensure_firewall_input);
+    $("proxy-force-block").checked = Boolean(data.force_proxy_block_direct);
+    $("proxy-subnets").value = (data.allowed_subnets || []).join("\n");
+    $("proxy-bypass").value = (data.bypass_ips || []).join("\n");
+    $("proxy-global-blocked").value = (data.global_blocked_domains || []).join("\n");
+    $("proxy-global-allowed").value = (data.global_allowed_domains || []).join("\n");
+
+    renderCategoryCheckboxes("proxy-global-cats", data.categories, data.global_blocked_categories, "proxy-global-cat");
+    renderCategoryCheckboxes("proxy-group-cats", data.categories, [], "proxy-group-cat");
+
+    // Populate group dropdown in user form
+    const grpSel = $("pu-group");
+    const prevGrp = grpSel.value;
+    grpSel.innerHTML = (data.groups || [])
+      .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} — ${escapeHtml(g.description || g.policy)}</option>`)
+      .join("");
+    if (prevGrp && [...grpSel.options].some((o) => o.value === prevGrp)) {
+      grpSel.value = prevGrp;
+    }
+
+    // Users table
+    const usersBody = $("proxy-users-tbody");
+    const users = data.users || [];
+    if (!users.length) {
+      usersBody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum usuário cadastrado. Crie usuários ao lado para exigir login e senha na navegação.</td></tr>`;
+    } else {
+      usersBody.innerHTML = users
+        .map((u) => {
+          const exc = [];
+          if (u.allowed_domains?.length) exc.push(`+${u.allowed_domains.length} liber.`);
+          if (u.blocked_domains?.length) exc.push(`-${u.blocked_domains.length} bloq.`);
+          return `
+          <tr>
+            <td class="mono"><strong>${escapeHtml(u.username)}</strong></td>
+            <td>${escapeHtml(u.full_name || "—")}</td>
+            <td><span class="badge badge-nat">${escapeHtml(u.group)}</span></td>
+            <td class="mono list-row-sub">${escapeHtml(exc.join(" · ") || "Herda do grupo")}</td>
+            <td><span class="badge ${u.enabled ? "badge-accept" : "badge-drop"}">${u.enabled ? "ATIVO" : "SUSPENSO"}</span></td>
+            <td>
+              <div class="row-actions">
+                <button class="btn btn-secondary btn-xs" data-edit-puser="${escapeHtml(u.username)}">Editar</button>
+                <button class="btn btn-danger-outline btn-xs" data-del-puser="${escapeHtml(u.username)}">Excluir</button>
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join("");
+    }
+
+    // Groups list
+    const groupsEl = $("proxy-groups-list");
+    const memberCount = {};
+    users.forEach((u) => {
+      memberCount[u.group] = (memberCount[u.group] || 0) + 1;
+    });
+    groupsEl.innerHTML = (data.groups || [])
+      .map((g) => {
+        const policyBadge =
+          g.policy === "deny_except_allowed"
+            ? `<span class="badge badge-reject">WHITELIST ESTRITA</span>`
+            : `<span class="badge badge-accept">BLACKLIST</span>`;
+        const catsText = (g.blocked_categories || []).length
+          ? `Bloqueia categorias: ${(g.blocked_categories || []).join(", ")}`
+          : "Sem categorias bloqueadas";
+        const timeText = g.time_window ? ` · Horário: ${g.time_window}` : "";
+        return `
+        <div class="list-row">
+          <div class="list-row-meta">
+            <div>
+              <strong class="mono">${escapeHtml(g.name)}</strong>
+              ${policyBadge}
+              <span class="badge badge-neutral">${memberCount[g.name] || 0} usuários</span>
+            </div>
+            <span class="list-row-sub">${escapeHtml(g.description || "")}</span>
+            <span class="list-row-sub mono">${escapeHtml(catsText)}${escapeHtml(timeText)}</span>
+          </div>
+          <div class="action-row">
+            <button class="btn btn-secondary btn-xs" data-edit-pgroup="${escapeHtml(g.name)}">Editar</button>
+            <button class="btn btn-danger-outline btn-xs" data-del-pgroup="${escapeHtml(g.name)}">Excluir</button>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    // Categories list
+    const catsEl = $("proxy-categories-list");
+    catsEl.innerHTML = Object.entries(data.categories || {})
+      .map(
+        ([id, cat]) => `
+      <div class="list-row">
+        <div class="list-row-meta">
+          <div>
+            <strong>${escapeHtml(cat.label)}</strong>
+            <span class="badge badge-neutral mono">${escapeHtml(id)}</span>
+            <span class="list-row-sub">${(cat.domains || []).length} domínios</span>
+          </div>
+          <span class="list-row-sub mono">${escapeHtml((cat.domains || []).slice(0, 6).join(", "))}${(cat.domains || []).length > 6 ? " ..." : ""}</span>
+        </div>
+        <div class="action-row">
+          <button class="btn btn-secondary btn-xs" data-edit-pcat="${escapeHtml(id)}">Editar</button>
+          <button class="btn btn-danger-outline btn-xs" data-del-pcat="${escapeHtml(id)}">Excluir</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    switchProxyTab(state.proxyTab);
+  }
+
+  async function loadProxyLogs() {
+    try {
+      const res = await api("/api/proxy/logs?limit=150");
+      state.proxyLogs = res.entries || [];
+      drawProxyLogs();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function drawProxyLogs() {
+    const q = ($("proxy-logs-search")?.value || "").trim().toLowerCase();
+    const onlyDenied = Boolean($("proxy-logs-only-denied")?.checked);
+    const tbody = $("proxy-logs-tbody");
+    const rows = state.proxyLogs.filter((e) => {
+      if (onlyDenied && e.action !== "DENIED") return false;
+      if (!q) return true;
+      return `${e.username} ${e.client_ip} ${e.url} ${e.result}`.toLowerCase().includes(q);
+    });
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum registro de acesso encontrado no log do Squid.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((e) => {
+        const cls =
+          e.action === "DENIED" ? "badge-drop" : e.action === "AUTH" ? "badge-reject" : "badge-accept";
+        return `
+        <tr>
+          <td class="mono">${escapeHtml(e.timestamp.replace("T", " ").slice(0, 19))}</td>
+          <td><span class="badge ${cls}">${escapeHtml(e.action)}</span></td>
+          <td class="mono"><strong>${escapeHtml(e.username)}</strong></td>
+          <td class="mono">${escapeHtml(e.client_ip)}</td>
+          <td class="mono">${escapeHtml(e.method)}</td>
+          <td class="mono rule-extra">${escapeHtml(e.url)}</td>
         </tr>`;
       })
       .join("");
@@ -1803,8 +2018,222 @@
       }
     });
 
+    // Proxy & Web Filter events
+    document.querySelectorAll(".proxy-subtab").forEach((btn) => {
+      btn.addEventListener("click", () => switchProxyTab(btn.dataset.proxyTab));
+    });
+
+    $("proxy-settings-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
+        const res = await api("/api/proxy/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("proxy-enabled").checked,
+            port: Number($("proxy-port").value || 3128),
+            require_auth: $("proxy-require-auth").checked,
+            auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
+            allowed_subnets: splitLines($("proxy-subnets").value),
+            bypass_ips: splitLines($("proxy-bypass").value),
+            force_proxy_block_direct: $("proxy-force-block").checked,
+            ensure_firewall_input: $("proxy-ensure-input").checked,
+            global_blocked_categories: globalCats,
+            global_blocked_domains: splitLines($("proxy-global-blocked").value),
+            global_allowed_domains: splitLines($("proxy-global-allowed").value),
+          }),
+        });
+        toast((res.notes && res.notes.join(" ")) || "Configurações do Proxy aplicadas.", "success");
+        await renderProxyView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-proxy-user-reset").addEventListener("click", () => {
+      $("proxy-user-form").reset();
+      $("pu-username").readOnly = false;
+      $("pu-enabled").checked = true;
+      $("proxy-user-form-title").textContent = "Novo Usuário do Proxy";
+    });
+
+    $("proxy-user-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const pw = $("pu-password").value;
+        await api("/api/proxy/users", {
+          method: "POST",
+          body: JSON.stringify({
+            username: $("pu-username").value.trim(),
+            password: pw ? pw : null,
+            full_name: $("pu-fullname").value.trim() || null,
+            group: $("pu-group").value,
+            enabled: $("pu-enabled").checked,
+            allowed_domains: splitLines($("pu-allowed").value),
+            blocked_domains: splitLines($("pu-blocked").value),
+          }),
+        });
+        $("proxy-user-form").reset();
+        $("pu-username").readOnly = false;
+        $("pu-enabled").checked = true;
+        $("proxy-user-form-title").textContent = "Novo Usuário do Proxy";
+        toast("Usuário do proxy salvo e aplicado.", "success");
+        await renderProxyView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-proxy-group-reset").addEventListener("click", () => {
+      $("proxy-group-form").reset();
+      $("pg-name").readOnly = false;
+      document.querySelectorAll('input[name="proxy-group-cat"]').forEach((c) => (c.checked = false));
+    });
+
+    $("proxy-group-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const cats = [...document.querySelectorAll('input[name="proxy-group-cat"]:checked')].map((el) => el.value);
+        await api("/api/proxy/groups", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("pg-name").value.trim(),
+            description: $("pg-desc").value.trim() || null,
+            policy: $("pg-policy").value,
+            blocked_categories: cats,
+            allowed_domains: splitLines($("pg-allowed").value),
+            blocked_domains: splitLines($("pg-blocked").value),
+            time_window: $("pg-time").value.trim() || null,
+          }),
+        });
+        $("proxy-group-form").reset();
+        $("pg-name").readOnly = false;
+        toast("Grupo de acesso salvo e aplicado.", "success");
+        await renderProxyView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-proxy-cat-reset").addEventListener("click", () => {
+      $("proxy-cat-form").reset();
+      $("pc-id").readOnly = false;
+    });
+
+    $("proxy-cat-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/proxy/categories", {
+          method: "POST",
+          body: JSON.stringify({
+            id: $("pc-id").value.trim(),
+            label: $("pc-label").value.trim(),
+            domains: splitLines($("pc-domains").value),
+          }),
+        });
+        $("proxy-cat-form").reset();
+        $("pc-id").readOnly = false;
+        toast("Categoria salva e aplicada.", "success");
+        await renderProxyView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("proxy-logs-search").addEventListener("input", drawProxyLogs);
+    $("proxy-logs-only-denied").addEventListener("change", drawProxyLogs);
+    $("btn-proxy-logs-refresh").addEventListener("click", loadProxyLogs);
+
     // Delegated clicks for dynamic elements
     document.body.addEventListener("click", async (e) => {
+      const editPUser = e.target.closest("[data-edit-puser]");
+      if (editPUser && state.proxyData) {
+        const u = (state.proxyData.users || []).find((x) => x.username === editPUser.dataset.editPuser);
+        if (u) {
+          $("pu-username").value = u.username;
+          $("pu-username").readOnly = true;
+          $("pu-password").value = "";
+          $("pu-fullname").value = u.full_name || "";
+          $("pu-group").value = u.group;
+          $("pu-enabled").checked = Boolean(u.enabled);
+          $("pu-allowed").value = (u.allowed_domains || []).join("\n");
+          $("pu-blocked").value = (u.blocked_domains || []).join("\n");
+          $("proxy-user-form-title").textContent = `Editando: ${u.username}`;
+        }
+        return;
+      }
+
+      const delPUser = e.target.closest("[data-del-puser]");
+      if (delPUser) {
+        const uname = delPUser.dataset.delPuser;
+        if (!confirm(`Excluir usuário do proxy '${uname}'?`)) return;
+        try {
+          await api(`/api/proxy/users/${encodeURIComponent(uname)}`, { method: "DELETE" });
+          toast(`Usuário '${uname}' removido.`, "info");
+          await renderProxyView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const editPGroup = e.target.closest("[data-edit-pgroup]");
+      if (editPGroup && state.proxyData) {
+        const g = (state.proxyData.groups || []).find((x) => x.name === editPGroup.dataset.editPgroup);
+        if (g) {
+          $("pg-name").value = g.name;
+          $("pg-name").readOnly = true;
+          $("pg-desc").value = g.description || "";
+          $("pg-policy").value = g.policy || "allow_except_blocked";
+          $("pg-time").value = g.time_window || "";
+          $("pg-allowed").value = (g.allowed_domains || []).join("\n");
+          $("pg-blocked").value = (g.blocked_domains || []).join("\n");
+          renderCategoryCheckboxes("proxy-group-cats", state.proxyData.categories, g.blocked_categories, "proxy-group-cat");
+        }
+        return;
+      }
+
+      const delPGroup = e.target.closest("[data-del-pgroup]");
+      if (delPGroup) {
+        const gname = delPGroup.dataset.delPgroup;
+        if (!confirm(`Excluir o grupo '${gname}'?`)) return;
+        try {
+          await api(`/api/proxy/groups/${encodeURIComponent(gname)}`, { method: "DELETE" });
+          toast(`Grupo '${gname}' removido.`, "info");
+          await renderProxyView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
+      const editPCat = e.target.closest("[data-edit-pcat]");
+      if (editPCat && state.proxyData) {
+        const cid = editPCat.dataset.editPcat;
+        const cat = (state.proxyData.categories || {})[cid];
+        if (cat) {
+          $("pc-id").value = cid;
+          $("pc-id").readOnly = true;
+          $("pc-label").value = cat.label || cid;
+          $("pc-domains").value = (cat.domains || []).join("\n");
+        }
+        return;
+      }
+
+      const delPCat = e.target.closest("[data-del-pcat]");
+      if (delPCat) {
+        const cid = delPCat.dataset.delPcat;
+        if (!confirm(`Excluir categoria '${cid}'?`)) return;
+        try {
+          await api(`/api/proxy/categories/${encodeURIComponent(cid)}`, { method: "DELETE" });
+          toast(`Categoria '${cid}' removida.`, "info");
+          await renderProxyView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+
       const delResv = e.target.closest("[data-delete-resv]");
       if (delResv) {
         const mac = delResv.dataset.deleteResv;

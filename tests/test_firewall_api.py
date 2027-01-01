@@ -575,6 +575,146 @@ def test_dhcp_config_rendering_and_host_monitoring(tmp_path: Path):
     assert r_blk.json()["blocked"] is True
 
 
+def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
+    from app.dhcp_manager import DhcpHostManager
+    from app.proxy_manager import ProxyManager
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]})  # type: ignore[method-assign]
+    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens3", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens5", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+    dm = DhcpHostManager(cfg, net, fw, zm, vm)
+
+    squid_conf = tmp_path / "squid.conf"
+    access_log = tmp_path / "access.log"
+    access_log.write_text(
+        "1735740000.123 15 10.10.20.105 TCP_DENIED/403 3981 CONNECT tiktok.com:443 maria HIER_NONE/- text/html\n"
+        "1735740005.456 90 10.10.20.105 TCP_TUNNEL/200 12000 CONNECT google.com:443 maria HIER_DIRECT/142.250.1.1 -\n",
+        encoding="utf-8",
+    )
+
+    pm = ProxyManager(cfg, net, fw, zm, vm, squid_conf_file=squid_conf, access_log_file=access_log)
+
+    def fake_run(args, stdin_text=None, timeout=10):
+        if args[0] == "htpasswd":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=f"{args[4]}:$6$saltsalt$hashedpw\n", stderr="")
+        if args[0] == "squid":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout="Squid Cache: Version 5.7\n", stderr="")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    pm._run = fake_run  # type: ignore[method-assign]
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        dhcp_manager=dm,
+        proxy_manager=pm,
+    )
+    client = TestClient(app)
+
+    # /proxy.pac works without login
+    pac = client.get("/proxy.pac", headers={"host": "10.10.20.1:8080"})
+    assert pac.status_code == 200
+    assert "PROXY 10.10.20.1:3128" in pac.text
+
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    # Create strict whitelist group 'caixa'
+    g_res = client.post(
+        "/api/proxy/groups",
+        json={
+            "name": "caixa",
+            "description": "Somente ERP e banco",
+            "policy": "deny_except_allowed",
+            "allowed_domains": ["erp.empresa.com.br", "banco.com.br"],
+            "time_window": "08:00-18:00",
+        },
+    )
+    assert g_res.status_code == 200
+
+    # Create user 'maria' in group 'restrito' with personal allowed domain
+    u_res = client.post(
+        "/api/proxy/users",
+        json={
+            "username": "maria",
+            "password": "SenhaForte123",
+            "full_name": "Maria RH",
+            "group": "restrito",
+            "enabled": True,
+            "allowed_domains": ["linkedin.com"],
+            "blocked_domains": ["globo.com"],
+        },
+    )
+    assert u_res.status_code == 201
+    assert "password_hash" not in u_res.json()["user"]
+
+    # Create user 'caixa01' in strict whitelist group
+    u2 = client.post(
+        "/api/proxy/users",
+        json={"username": "caixa01", "password": "CaixaPass1", "group": "caixa", "enabled": True},
+    )
+    assert u2.status_code == 201
+
+    # Enable proxy with auth + force direct block
+    s_res = client.put(
+        "/api/proxy/settings",
+        json={
+            "enabled": True,
+            "port": 3128,
+            "require_auth": True,
+            "allowed_subnets": ["10.10.20.0/24"],
+            "bypass_ips": ["10.10.20.10"],
+            "force_proxy_block_direct": True,
+            "ensure_firewall_input": True,
+            "global_blocked_categories": ["adulto", "apostas"],
+            "global_allowed_domains": ["gov.br"],
+        },
+    )
+    assert s_res.status_code == 200
+
+    conf_text = squid_conf.read_text(encoding="utf-8")
+    assert "http_port 3128" in conf_text
+    assert "acl authenticated proxy_auth REQUIRED" in conf_text
+    assert "http_access deny !authenticated" in conf_text
+    assert "http_access allow usr_maria usr_maria_allow" in conf_text
+    assert "http_access deny usr_maria usr_maria_block" in conf_text
+    assert "acl grp_caixa_time time SMTWHFA 08:00-18:00" in conf_text
+    assert "http_access deny grp_caixa" in conf_text
+    assert "maria:$6$saltsalt$hashedpw" in pm.passwd_file.read_text(encoding="utf-8")
+
+    # Access log parser extracts DENIED and ALLOWED with username
+    logs = client.get("/api/proxy/logs")
+    assert logs.status_code == 200
+    entries = logs.json()["entries"]
+    assert len(entries) == 2
+    assert any(e["username"] == "maria" and e["action"] == "DENIED" and "tiktok.com" in e["url"] for e in entries)
+
+
+
 
 
 

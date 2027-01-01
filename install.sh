@@ -42,6 +42,8 @@ apt-get install -y --no-install-recommends \
   iputils-ping \
   vlan \
   dnsmasq \
+  squid \
+  apache2-utils \
   procps \
   tcpdump \
   net-tools \
@@ -53,8 +55,8 @@ apt-get install -y --no-install-recommends \
   python3-venv \
   python3-pip
 
-# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq
-echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq..."
+# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid
+echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid..."
 if [ -d /run/systemd/system ]; then
   for svc in ufw firewalld; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
@@ -68,8 +70,13 @@ if [ -d /run/systemd/system ]; then
     systemctl disable dnsmasq >/dev/null 2>&1 || true
     echo "      dnsmasq instalado (será ativado ao configurar pools DHCP no painel)."
   fi
+  if [ ! -f /etc/fw/proxy.json ]; then
+    systemctl stop squid >/dev/null 2>&1 || true
+    systemctl disable squid >/dev/null 2>&1 || true
+    echo "      squid instalado (será ativado ao habilitar o Proxy no painel)."
+  fi
 fi
-mkdir -p /etc/dnsmasq.d /var/lib/misc
+mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists
 if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf; then
   echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi

@@ -32,6 +32,10 @@ from .models import (
     PolicyUpdate,
     PortForwardCreate,
     PresetApplyRequest,
+    ProxyCategoryUpdate,
+    ProxyGroupCreate,
+    ProxySettingsUpdate,
+    ProxyUserCreate,
     RawRestoreRequest,
     RuleCreate,
     RuleMoveRequest,
@@ -41,6 +45,7 @@ from .models import (
     ZonesApplyRequest,
 )
 from .network_manager import NetworkError, NetworkManager
+from .proxy_manager import ProxyError, ProxyManager
 from .vlan_manager import VlanError, VlanManager
 from .zones_manager import ZonesManager
 
@@ -54,6 +59,7 @@ def create_app(
     zones_manager: Optional[ZonesManager] = None,
     vlan_manager: Optional[VlanManager] = None,
     dhcp_manager: Optional[DhcpHostManager] = None,
+    proxy_manager: Optional[ProxyManager] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
@@ -61,6 +67,7 @@ def create_app(
     zones = zones_manager or ZonesManager(cfg, net, fw)
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
+    proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -75,6 +82,7 @@ def create_app(
     app.state.zones = zones
     app.state.vlans = vlans
     app.state.dhcp = dhcp
+    app.state.proxy = proxy
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -87,7 +95,7 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    # --- Frontend & Health ---
+    # --- Frontend, PAC & Health ---
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -95,6 +103,14 @@ def create_app(
         if not index_file.exists():
             return PlainTextResponse("Interface web não encontrada.", status_code=404)
         return FileResponse(index_file)
+
+    @app.get("/proxy.pac", include_in_schema=False)
+    def proxy_pac(request: Request):
+        host = request.headers.get("host", "10.10.20.1")
+        return PlainTextResponse(
+            proxy.render_pac_file(host),
+            media_type="application/x-ns-proxy-autoconfig",
+        )
 
     @app.get("/api/health")
     def health():
@@ -290,6 +306,68 @@ def create_app(
             return dhcp.unblock_host(ip, actor=user)
         except (DhcpError, IptablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Authenticated Proxy (Squid) & Web Filter ---
+
+    @app.get("/api/proxy")
+    def get_proxy(user: str = require_user):
+        try:
+            return proxy.get_status()
+        except (ProxyError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.put("/api/proxy/settings")
+    def update_proxy_settings(body: ProxySettingsUpdate, user: str = require_user):
+        try:
+            return proxy.update_settings(body, actor=user)
+        except (ProxyError, IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proxy/categories")
+    def upsert_proxy_category(body: ProxyCategoryUpdate, user: str = require_user):
+        try:
+            return proxy.upsert_category(body, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/proxy/categories/{cat_id}")
+    def delete_proxy_category(cat_id: str, user: str = require_user):
+        try:
+            return proxy.delete_category(cat_id, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/proxy/groups")
+    def upsert_proxy_group(body: ProxyGroupCreate, user: str = require_user):
+        try:
+            return proxy.upsert_group(body, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/proxy/groups/{name}")
+    def delete_proxy_group(name: str, user: str = require_user):
+        try:
+            return proxy.delete_group(name, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/proxy/users", status_code=status.HTTP_201_CREATED)
+    def upsert_proxy_user(body: ProxyUserCreate, user: str = require_user):
+        try:
+            return proxy.upsert_user(body, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/proxy/users/{username}")
+    def delete_proxy_user(username: str, user: str = require_user):
+        try:
+            return proxy.delete_user(username, actor=user)
+        except (ProxyError, IptablesError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/proxy/logs")
+    def get_proxy_logs(limit: int = Query(default=120, ge=1, le=500), user: str = require_user):
+        return proxy.get_access_logs(limit=limit)
 
     @app.get("/api/tables/{table}")
     def get_table(table: str, user: str = require_user):
