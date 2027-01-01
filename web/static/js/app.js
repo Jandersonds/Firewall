@@ -9,6 +9,7 @@
 
   const VIEW_TITLES = {
     overview: "Visão Geral",
+    traffic: "Tráfego WAN & Placas (PRTG)",
     zones: "Portas & Zonas (2 WAN · LAN · Backup)",
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
@@ -33,6 +34,12 @@
     hosts: [],
     hostsTraffic: null,
     hostsPollTimer: null,
+    trafficData: null,
+    trafficWindow: 300,
+    trafficSelected: "__wan_total__",
+    trafficHoverIdx: null,
+    trafficPollTimer: null,
+    overviewWanTimer: null,
     proxyData: null,
     proxyLogs: [],
     proxyTab: "general",
@@ -60,13 +67,23 @@
     return `${(n / 1024 ** 3).toFixed(2)} GB`;
   }
 
-  function formatSpeed(bytesPerSec) {
-    const bps = Number(bytesPerSec || 0) * 8;
+  function formatBitsPerSec(bitsPerSec) {
+    const bps = Number(bitsPerSec || 0);
     if (bps <= 0) return "0 bps";
     if (bps < 1000) return `${Math.round(bps)} bps`;
     if (bps < 1_000_000) return `${(bps / 1000).toFixed(1)} Kbps`;
     if (bps < 1_000_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
     return `${(bps / 1_000_000_000).toFixed(2)} Gbps`;
+  }
+
+  function formatSpeed(bytesPerSec) {
+    return formatBitsPerSec(Number(bytesPerSec || 0) * 8);
+  }
+
+  function formatShortTime(tsSec) {
+    const d = new Date(Number(tsSec || 0) * 1000);
+    if (Number.isNaN(d.getTime())) return "--:--:--";
+    return d.toTimeString().slice(0, 8);
   }
 
   function targetBadgeClass(target) {
@@ -119,31 +136,49 @@
 
   // --- Auth & Shell Visibility ---
 
-  function stopHostsPolling() {
+  function stopLivePolling() {
     if (state.hostsPollTimer) {
       clearInterval(state.hostsPollTimer);
       state.hostsPollTimer = null;
     }
+    if (state.trafficPollTimer) {
+      clearInterval(state.trafficPollTimer);
+      state.trafficPollTimer = null;
+    }
+    if (state.overviewWanTimer) {
+      clearInterval(state.overviewWanTimer);
+      state.overviewWanTimer = null;
+    }
   }
 
   function syncHostsPolling() {
-    stopHostsPolling();
-    if (
-      state.authenticated &&
-      state.currentView === "hosts" &&
-      $("hosts-live-toggle")?.checked
-    ) {
+    stopLivePolling();
+    if (!state.authenticated) return;
+
+    if (state.currentView === "hosts" && $("hosts-live-toggle")?.checked) {
       state.hostsPollTimer = setInterval(() => {
         if (state.authenticated && state.currentView === "hosts" && !document.hidden) {
           renderHostsView(true).catch(() => {});
         }
       }, 5000);
+    } else if (state.currentView === "traffic" && $("traffic-live-toggle")?.checked) {
+      state.trafficPollTimer = setInterval(() => {
+        if (state.authenticated && state.currentView === "traffic" && !document.hidden) {
+          renderTrafficView(true).catch(() => {});
+        }
+      }, 2000);
+    } else if (state.currentView === "overview") {
+      state.overviewWanTimer = setInterval(() => {
+        if (state.authenticated && state.currentView === "overview" && !document.hidden) {
+          renderOverviewWanWidget().catch(() => {});
+        }
+      }, 4000);
     }
   }
 
   function showLogin() {
     state.authenticated = false;
-    stopHostsPolling();
+    stopLivePolling();
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     $("login-password").focus();
@@ -255,6 +290,7 @@
   async function loadView(viewName) {
     try {
       if (viewName === "overview") await renderOverview();
+      else if (viewName === "traffic") await renderTrafficView();
       else if (viewName === "zones") await renderZonesView();
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
@@ -386,6 +422,444 @@
         </tr>`
         )
         .join("");
+    }
+
+    // Populate live WAN mini-sensors on Overview
+    renderOverviewWanWidget().catch(() => {});
+  }
+
+  // --- View: PRTG-Style WAN & Network Interface Telemetry Dashboard ---
+
+  function niceBitrateCeiling(maxBps) {
+    const steps = [
+      10_000,
+      50_000,
+      100_000,
+      250_000,
+      500_000,
+      1_000_000,
+      2_000_000,
+      5_000_000,
+      10_000_000,
+      25_000_000,
+      50_000_000,
+      100_000_000,
+      250_000_000,
+      500_000_000,
+      1_000_000_000,
+      2_500_000_000,
+      10_000_000_000,
+    ];
+    const target = Math.max(Number(maxBps || 0) * 1.18, 10_000);
+    for (const s of steps) {
+      if (s >= target) return s;
+    }
+    return Math.ceil(target / 1_000_000_000) * 1_000_000_000;
+  }
+
+  function getSelectedTrafficSensor() {
+    if (!state.trafficData) return null;
+    if (state.trafficSelected === "__wan_total__") {
+      return state.trafficData.wan_aggregate;
+    }
+    const found = (state.trafficData.interfaces || []).find((i) => i.name === state.trafficSelected);
+    return found || state.trafficData.wan_aggregate || (state.trafficData.interfaces || [])[0] || null;
+  }
+
+  function drawPrtgSparkline(canvas, points) {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(120, Math.floor(rect.width || canvas.clientWidth || 260));
+    const h = Math.max(54, Math.floor(rect.height || canvas.clientHeight || 76));
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle background grid
+    ctx.strokeStyle = "rgba(50, 66, 86, 0.35)";
+    ctx.lineWidth = 1;
+    for (let i = 1; i <= 2; i += 1) {
+      const y = Math.round((h / 3) * i) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+
+    const pts = Array.isArray(points) ? points : [];
+    if (!pts.length) return;
+
+    const maxVal = niceBitrateCeiling(
+      pts.reduce((m, p) => Math.max(m, Number(p.rx_bps || 0), Number(p.tx_bps || 0)), 0)
+    );
+    const padY = 6;
+    const plotH = h - padY * 2;
+    const xOf = (idx) => (pts.length === 1 ? w : (idx / (pts.length - 1)) * w);
+    const yOf = (val) => h - padY - (Math.min(val, maxVal) / maxVal) * plotH;
+
+    // RX (Download) filled area
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), h - padY);
+    pts.forEach((p, idx) => ctx.lineTo(xOf(idx), yOf(p.rx_bps || 0)));
+    ctx.lineTo(xOf(pts.length - 1), h - padY);
+    ctx.closePath();
+    const gradRx = ctx.createLinearGradient(0, padY, 0, h);
+    gradRx.addColorStop(0, "rgba(57, 197, 207, 0.35)");
+    gradRx.addColorStop(1, "rgba(57, 197, 207, 0.02)");
+    ctx.fillStyle = gradRx;
+    ctx.fill();
+
+    // RX line
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.rx_bps || 0);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#39c5cf";
+    ctx.lineWidth = 1.75;
+    ctx.stroke();
+
+    // TX (Upload) line
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.tx_bps || 0);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#4791ff";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  function drawPrtgMainChart(sensor) {
+    const canvas = $("traffic-main-canvas");
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(300, Math.floor(rect.width || canvas.clientWidth || 720));
+    const h = Math.max(220, Math.floor(rect.height || canvas.clientHeight || 290));
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { left: 74, right: 18, top: 18, bottom: 30 };
+    const plotW = Math.max(60, w - pad.left - pad.right);
+    const plotH = Math.max(60, h - pad.top - pad.bottom);
+
+    const pts = sensor?.points || [];
+    const maxRaw = pts.reduce((m, p) => Math.max(m, Number(p.rx_bps || 0), Number(p.tx_bps || 0)), 0);
+    const yMax = niceBitrateCeiling(maxRaw);
+
+    // Horizontal gridlines & Y-axis labels
+    const yTicks = 4;
+    ctx.font = '11px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i <= yTicks; i += 1) {
+      const ratio = i / yTicks;
+      const y = Math.round(pad.top + plotH * (1 - ratio)) + 0.5;
+      ctx.strokeStyle = i === 0 ? "rgba(92, 114, 140, 0.5)" : "rgba(50, 66, 86, 0.45)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash(i === 0 ? [] : [4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#8b98a9";
+      ctx.fillText(formatBitsPerSec(yMax * ratio), pad.left - 10, y);
+    }
+    ctx.setLineDash([]);
+
+    if (!pts.length) {
+      ctx.fillStyle = "#6c7a8c";
+      ctx.textAlign = "center";
+      ctx.font = '13px "Inter", sans-serif';
+      ctx.fillText("Coletando amostras de tráfego (/proc/net/dev)...", pad.left + plotW / 2, pad.top + plotH / 2);
+      return;
+    }
+
+    const xOf = (idx) =>
+      pts.length === 1 ? pad.left + plotW : pad.left + (idx / (pts.length - 1)) * plotW;
+    const yOf = (val) => pad.top + plotH - (Math.min(Number(val || 0), yMax) / yMax) * plotH;
+
+    // X-axis time labels
+    const xTickCount = Math.min(6, Math.max(2, pts.length));
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = "#8b98a9";
+    for (let t = 0; t < xTickCount; t += 1) {
+      const idx = Math.round((t / Math.max(1, xTickCount - 1)) * (pts.length - 1));
+      const x = xOf(idx);
+      ctx.fillText(formatShortTime(pts[idx].ts), x, pad.top + plotH + 9);
+    }
+
+    // RX (Download) gradient area
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), pad.top + plotH);
+    pts.forEach((p, idx) => ctx.lineTo(xOf(idx), yOf(p.rx_bps)));
+    ctx.lineTo(xOf(pts.length - 1), pad.top + plotH);
+    ctx.closePath();
+    const gradRx = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+    gradRx.addColorStop(0, "rgba(57, 197, 207, 0.34)");
+    gradRx.addColorStop(1, "rgba(57, 197, 207, 0.02)");
+    ctx.fillStyle = gradRx;
+    ctx.fill();
+
+    // TX (Upload) gradient area
+    ctx.beginPath();
+    ctx.moveTo(xOf(0), pad.top + plotH);
+    pts.forEach((p, idx) => ctx.lineTo(xOf(idx), yOf(p.tx_bps)));
+    ctx.lineTo(xOf(pts.length - 1), pad.top + plotH);
+    ctx.closePath();
+    const gradTx = ctx.createLinearGradient(0, pad.top, 0, pad.top + plotH);
+    gradTx.addColorStop(0, "rgba(47, 129, 247, 0.24)");
+    gradTx.addColorStop(1, "rgba(47, 129, 247, 0.01)");
+    ctx.fillStyle = gradTx;
+    ctx.fill();
+
+    // RX stroke
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.rx_bps);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#39c5cf";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    // TX stroke
+    ctx.beginPath();
+    pts.forEach((p, idx) => {
+      const x = xOf(idx);
+      const y = yOf(p.tx_bps);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#4791ff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Hover crosshair & point markers
+    const hIdx = state.trafficHoverIdx;
+    if (hIdx != null && hIdx >= 0 && hIdx < pts.length) {
+      const hp = pts[hIdx];
+      const hx = xOf(hIdx);
+      const hyRx = yOf(hp.rx_bps);
+      const hyTx = yOf(hp.tx_bps);
+
+      ctx.strokeStyle = "rgba(230, 237, 243, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.top);
+      ctx.lineTo(hx, pad.top + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      [
+        { y: hyRx, color: "#39c5cf" },
+        { y: hyTx, color: "#4791ff" },
+      ].forEach((dot) => {
+        ctx.beginPath();
+        ctx.arc(hx, dot.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = dot.color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#0c1015";
+        ctx.stroke();
+      });
+    }
+  }
+
+  function buildPrtgSensorCardHtml(nic, { selected = false, overviewMode = false } = {}) {
+    const rxLabel = nic.is_wan ? "Download (RX)" : "Entrada (RX)";
+    const txLabel = nic.is_wan ? "Upload (TX)" : "Saída (TX)";
+    const roleBadge = nic.is_wan ? "badge-nat" : nic.role.startsWith("VLAN") ? "badge-reject" : "badge-accept";
+    const statusText = nic.status === "up" ? "UP" : nic.status === "warning" ? "ALERTA" : "QUEDA";
+    const statusPillClass = nic.status;
+    const speedText = nic.speed_mbps
+      ? nic.speed_mbps >= 1000
+        ? `${(nic.speed_mbps / 1000).toFixed(nic.speed_mbps % 1000 === 0 ? 0 : 1)} Gbps`
+        : `${nic.speed_mbps} Mbps`
+      : "Virtual/Auto";
+    const ipStr = (nic.ipv4 || []).join(", ") || "Sem IPv4";
+    const errs = Number(nic.stats?.rx_errors || 0) + Number(nic.stats?.tx_errors || 0);
+    const drops = Number(nic.stats?.rx_drops || 0) + Number(nic.stats?.tx_drops || 0);
+    const dataAttr = overviewMode
+      ? `data-open-traffic-nic="${escapeHtml(nic.name)}"`
+      : `data-select-traffic-nic="${escapeHtml(nic.name)}"`;
+
+    return `
+      <article class="prtg-sensor-card status-${escapeHtml(nic.status)} ${selected ? "selected" : ""}" ${dataAttr}>
+        <div class="prtg-sensor-head">
+          <div>
+            <div class="prtg-sensor-title">
+              <span class="prtg-dot ${escapeHtml(nic.status)}"></span>
+              <span class="badge ${roleBadge}">${escapeHtml(nic.role)}</span>
+              <strong class="mono">${escapeHtml(nic.name === "__wan_total__" ? "WAN1 + WAN2" : nic.name)}</strong>
+            </div>
+            <div class="list-row-sub mono" style="margin-top:3px;">${escapeHtml(ipStr)} · ${escapeHtml(speedText)}</div>
+          </div>
+          <span class="prtg-status-pill ${escapeHtml(statusPillClass)}">${escapeHtml(statusText)}${
+            nic.current?.utilization_pct != null ? ` · ${nic.current.utilization_pct}%` : ""
+          }</span>
+        </div>
+
+        <div class="prtg-sensor-rates">
+          <div class="prtg-rate-box">
+            <span class="prtg-channel-label">${escapeHtml(rxLabel)}</span>
+            <strong class="mono traffic-rx">↓ ${escapeHtml(formatBitsPerSec(nic.current?.rx_bps))}</strong>
+            <span class="prtg-channel-meta mono">Pico ${escapeHtml(formatBitsPerSec(nic.stats?.peak_rx_bps))} · Méd ${escapeHtml(formatBitsPerSec(nic.stats?.avg_rx_bps))}</span>
+          </div>
+          <div class="prtg-rate-box">
+            <span class="prtg-channel-label">${escapeHtml(txLabel)}</span>
+            <strong class="mono traffic-tx">↑ ${escapeHtml(formatBitsPerSec(nic.current?.tx_bps))}</strong>
+            <span class="prtg-channel-meta mono">Pico ${escapeHtml(formatBitsPerSec(nic.stats?.peak_tx_bps))} · Méd ${escapeHtml(formatBitsPerSec(nic.stats?.avg_tx_bps))}</span>
+          </div>
+        </div>
+
+        <div class="prtg-sparkline-wrap">
+          <canvas class="prtg-sparkline" data-spark-nic="${escapeHtml(nic.name)}"></canvas>
+        </div>
+
+        <div class="prtg-sensor-foot mono">
+          <span>Sessão: ↓ ${escapeHtml(formatBytes(nic.stats?.rx_bytes_session))} · ↑ ${escapeHtml(formatBytes(nic.stats?.tx_bytes_session))}</span>
+          <span>${escapeHtml(Number((nic.current?.rx_pps || 0) + (nic.current?.tx_pps || 0)).toFixed(0))} pkt/s · ${errs} err · ${drops} drop</span>
+        </div>
+      </article>`;
+  }
+
+  async function renderOverviewWanWidget() {
+    const grid = $("overview-wan-grid");
+    if (!grid) return;
+    const data = await api("/api/traffic/interfaces?window=120");
+    const wanNics = (data.interfaces || []).filter((i) => i.is_wan);
+    const list = wanNics.length ? wanNics : (data.interfaces || []).slice(0, 2);
+    if (!list.length) {
+      grid.innerHTML = `<div class="empty-state">Nenhuma placa de rede detectada para monitoramento.</div>`;
+      return;
+    }
+    grid.innerHTML = list.map((nic) => buildPrtgSensorCardHtml(nic, { overviewMode: true })).join("");
+    list.forEach((nic) => {
+      const cv = grid.querySelector(`canvas[data-spark-nic="${CSS.escape(nic.name)}"]`);
+      drawPrtgSparkline(cv, nic.points || []);
+    });
+  }
+
+  function renderSelectedTrafficDetails() {
+    const sensor = getSelectedTrafficSensor();
+    if (!sensor) return;
+
+    const dot = $("traffic-main-dot");
+    dot.className = `prtg-dot ${sensor.status || "up"}`;
+    $("traffic-main-title").textContent =
+      sensor.name === "__wan_total__"
+        ? sensor.label
+        : `${sensor.role} · ${sensor.name}`;
+
+    const speedTxt = sensor.speed_mbps ? `${sensor.speed_mbps} Mbps` : "Link virtual/auto";
+    const ipTxt = (sensor.ipv4 || []).join(", ") || "Sem IPv4";
+    const metaParts = [ipTxt, speedTxt];
+    if (sensor.mac) metaParts.push(`MAC ${sensor.mac}`);
+    if (sensor.mtu) metaParts.push(`MTU ${sensor.mtu}`);
+    $("traffic-main-sub").textContent = metaParts.join(" · ");
+
+    drawPrtgMainChart(sensor);
+
+    const rxTitle = sensor.is_wan ? "Download (RX)" : "Entrada (RX)";
+    const txTitle = sensor.is_wan ? "Upload (TX)" : "Saída (TX)";
+    const errs = Number(sensor.stats?.rx_errors || 0) + Number(sensor.stats?.tx_errors || 0);
+    const drops = Number(sensor.stats?.rx_drops || 0) + Number(sensor.stats?.tx_drops || 0);
+    const totalPps = Number(sensor.current?.rx_pps || 0) + Number(sensor.current?.tx_pps || 0);
+
+    $("traffic-main-channels").innerHTML = `
+      <div class="prtg-channel-card">
+        <span class="prtg-channel-label">${escapeHtml(rxTitle)}</span>
+        <strong class="prtg-channel-val mono traffic-rx">↓ ${escapeHtml(formatBitsPerSec(sensor.current?.rx_bps))}</strong>
+        <span class="prtg-channel-meta mono">Média ${escapeHtml(formatBitsPerSec(sensor.stats?.avg_rx_bps))} · Pico ${escapeHtml(formatBitsPerSec(sensor.stats?.peak_rx_bps))}</span>
+        <span class="prtg-channel-meta mono">Sessão ${escapeHtml(formatBytes(sensor.stats?.rx_bytes_session))} · Total ${escapeHtml(formatBytes(sensor.stats?.rx_bytes_total))}</span>
+      </div>
+      <div class="prtg-channel-card">
+        <span class="prtg-channel-label">${escapeHtml(txTitle)}</span>
+        <strong class="prtg-channel-val mono traffic-tx">↑ ${escapeHtml(formatBitsPerSec(sensor.current?.tx_bps))}</strong>
+        <span class="prtg-channel-meta mono">Média ${escapeHtml(formatBitsPerSec(sensor.stats?.avg_tx_bps))} · Pico ${escapeHtml(formatBitsPerSec(sensor.stats?.peak_tx_bps))}</span>
+        <span class="prtg-channel-meta mono">Sessão ${escapeHtml(formatBytes(sensor.stats?.tx_bytes_session))} · Total ${escapeHtml(formatBytes(sensor.stats?.tx_bytes_total))}</span>
+      </div>
+      <div class="prtg-channel-card">
+        <span class="prtg-channel-label">Taxa de Pacotes</span>
+        <strong class="prtg-channel-val mono">${escapeHtml(totalPps.toFixed(1))} pkt/s</strong>
+        <span class="prtg-channel-meta mono">RX ${escapeHtml(Number(sensor.current?.rx_pps || 0).toFixed(1))} pkt/s · TX ${escapeHtml(Number(sensor.current?.tx_pps || 0).toFixed(1))} pkt/s</span>
+        <span class="prtg-channel-meta mono">Janela: ${Math.round((state.trafficData?.window_seconds || 300) / 60)} min (${(sensor.points || []).length} pts)</span>
+      </div>
+      <div class="prtg-channel-card">
+        <span class="prtg-channel-label">Saúde do Sensor</span>
+        <strong class="prtg-channel-val mono">${escapeHtml(sensor.status === "up" ? "OK (UP)" : sensor.status === "warning" ? "ALERTA" : "QUEDA")}</strong>
+        <span class="prtg-channel-meta mono">Uso link: ${sensor.current?.utilization_pct != null ? `${sensor.current.utilization_pct}%` : "N/A"} · ${escapeHtml(speedTxt)}</span>
+        <span class="prtg-channel-meta mono">Erros: ${errs} · Drops: ${drops}</span>
+      </div>`;
+  }
+
+  async function renderTrafficView() {
+    const data = await api(`/api/traffic/interfaces?window=${state.trafficWindow}`);
+    state.trafficData = data;
+    const s = data.summary || {};
+
+    $("traffic-kpi-wan-rx").textContent = formatBitsPerSec(s.wan_rx_bps || 0);
+    $("traffic-kpi-wan-rx-sub").textContent = `Pico ${formatBitsPerSec(s.wan_peak_rx_bps || 0)} · Sessão ${formatBytes(s.wan_rx_bytes_session || 0)}`;
+    $("traffic-kpi-wan-tx").textContent = formatBitsPerSec(s.wan_tx_bps || 0);
+    $("traffic-kpi-wan-tx-sub").textContent = `Pico ${formatBitsPerSec(s.wan_peak_tx_bps || 0)} · Sessão ${formatBytes(s.wan_tx_bytes_session || 0)}`;
+
+    $("traffic-kpi-sensors").textContent = `${s.sensors_up || 0} / ${s.sensors_total || 0} UP`;
+    $("traffic-kpi-status-pills").innerHTML = `
+      <span class="prtg-status-pill up">● ${s.sensors_up || 0} OK</span>
+      ${s.sensors_warning ? `<span class="prtg-status-pill warning">● ${s.sensors_warning} Alerta</span>` : ""}
+      ${s.sensors_down ? `<span class="prtg-status-pill down">● ${s.sensors_down} Queda</span>` : ""}`;
+
+    $("traffic-kpi-pps").textContent = `${Number(s.total_pps || 0).toFixed(0)} pkt/s`;
+    $("traffic-kpi-health").textContent = `${s.total_errors || 0} erros · ${s.total_drops || 0} drops`;
+
+    // Build quick sensor selector tabs
+    const allTabs = [data.wan_aggregate, ...(data.interfaces || [])].filter(Boolean);
+    if (!allTabs.some((t) => t.name === state.trafficSelected)) {
+      state.trafficSelected = "__wan_total__";
+    }
+    $("traffic-sensor-tabs").innerHTML = allTabs
+      .map(
+        (t) => `
+      <button type="button" class="prtg-sensor-tab ${t.name === state.trafficSelected ? "active" : ""}" data-select-traffic-nic="${escapeHtml(t.name)}">
+        <span class="prtg-dot ${escapeHtml(t.status || "up")}"></span>
+        <span>${escapeHtml(t.name === "__wan_total__" ? "WAN Total" : `${t.role} (${t.name})`)}</span>
+        <span class="mono traffic-rx">↓${escapeHtml(formatBitsPerSec(t.current?.rx_bps))}</span>
+      </button>`
+      )
+      .join("");
+
+    renderSelectedTrafficDetails();
+
+    // Render PRTG Sensor Cards Grid (all physical + VLAN interfaces)
+    const grid = $("traffic-sensors-grid");
+    const nics = data.interfaces || [];
+    if (!nics.length) {
+      grid.innerHTML = `<div class="empty-state">Nenhuma placa de rede detectada em /proc/net/dev.</div>`;
+    } else {
+      grid.innerHTML = nics
+        .map((nic) => buildPrtgSensorCardHtml(nic, { selected: nic.name === state.trafficSelected }))
+        .join("");
+      nics.forEach((nic) => {
+        const cv = grid.querySelector(`canvas[data-spark-nic="${CSS.escape(nic.name)}"]`);
+        drawPrtgSparkline(cv, nic.points || []);
+      });
     }
   }
 
@@ -2366,8 +2840,121 @@
     $("proxy-logs-only-denied").addEventListener("change", drawProxyLogs);
     $("btn-proxy-logs-refresh").addEventListener("click", loadProxyLogs);
 
+    // PRTG WAN & NIC Telemetry Dashboard events
+    document.querySelectorAll(".traffic-win-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.trafficWindow = Number(btn.dataset.window || 300);
+        document.querySelectorAll(".traffic-win-btn").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        state.trafficHoverIdx = null;
+        renderTrafficView().catch(() => {});
+      });
+    });
+
+    $("traffic-live-toggle").addEventListener("change", () => {
+      syncHostsPolling();
+      if ($("traffic-live-toggle").checked) {
+        renderTrafficView().catch(() => {});
+      }
+    });
+
+    $("btn-traffic-reset").addEventListener("click", async () => {
+      if (!confirm("Zerar o histórico e os contadores de sessão do monitoramento de WAN e placas?")) return;
+      try {
+        await api("/api/traffic/interfaces/reset", { method: "POST" });
+        state.trafficHoverIdx = null;
+        await renderTrafficView();
+        toast("Histórico de tráfego zerado.", "info");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    const trafficCanvas = $("traffic-main-canvas");
+    const trafficTooltip = $("traffic-chart-tooltip");
+    trafficCanvas.addEventListener("mousemove", (e) => {
+      const sensor = getSelectedTrafficSensor();
+      const pts = sensor?.points || [];
+      if (!pts.length) {
+        trafficTooltip.classList.add("hidden");
+        return;
+      }
+      const rect = trafficCanvas.getBoundingClientRect();
+      const padLeft = 74;
+      const padRight = 18;
+      const plotW = Math.max(60, rect.width - padLeft - padRight);
+      const relX = e.clientX - rect.left - padLeft;
+      const ratio = Math.max(0, Math.min(1, relX / plotW));
+      const idx = pts.length === 1 ? 0 : Math.round(ratio * (pts.length - 1));
+      state.trafficHoverIdx = idx;
+      drawPrtgMainChart(sensor);
+
+      const p = pts[idx];
+      const rxLbl = sensor.is_wan ? "Download" : "Entrada (RX)";
+      const txLbl = sensor.is_wan ? "Upload" : "Saída (TX)";
+      trafficTooltip.innerHTML = `
+        <div class="mono"><strong>${escapeHtml(formatShortTime(p.ts))}</strong></div>
+        <div class="prtg-tooltip-row mono"><span class="traffic-rx">↓ ${escapeHtml(rxLbl)}</span><strong>${escapeHtml(formatBitsPerSec(p.rx_bps))}</strong></div>
+        <div class="prtg-tooltip-row mono"><span class="traffic-tx">↑ ${escapeHtml(txLbl)}</span><strong>${escapeHtml(formatBitsPerSec(p.tx_bps))}</strong></div>
+        <div class="prtg-tooltip-row mono"><span>Total</span><span>${escapeHtml(formatBitsPerSec(Number(p.rx_bps || 0) + Number(p.tx_bps || 0)))}</span></div>
+        <div class="prtg-tooltip-row mono"><span>Pacotes</span><span>${escapeHtml(Number((p.rx_pps || 0) + (p.tx_pps || 0)).toFixed(1))} pkt/s</span></div>`;
+      trafficTooltip.classList.remove("hidden");
+
+      const tipW = trafficTooltip.offsetWidth || 180;
+      const leftPos = e.clientX - rect.left + 14 + tipW > rect.width
+        ? Math.max(8, e.clientX - rect.left - tipW - 14)
+        : e.clientX - rect.left + 14;
+      const topPos = Math.max(8, Math.min(rect.height - 96, e.clientY - rect.top - 24));
+      trafficTooltip.style.left = `${leftPos}px`;
+      trafficTooltip.style.top = `${topPos}px`;
+    });
+
+    trafficCanvas.addEventListener("mouseleave", () => {
+      state.trafficHoverIdx = null;
+      trafficTooltip.classList.add("hidden");
+      const sensor = getSelectedTrafficSensor();
+      if (sensor) drawPrtgMainChart(sensor);
+    });
+
+    window.addEventListener("resize", () => {
+      if (state.currentView === "traffic" && state.trafficData) {
+        renderSelectedTrafficDetails();
+        const grid = $("traffic-sensors-grid");
+        (state.trafficData.interfaces || []).forEach((nic) => {
+          const cv = grid?.querySelector(`canvas[data-spark-nic="${CSS.escape(nic.name)}"]`);
+          drawPrtgSparkline(cv, nic.points || []);
+        });
+      }
+    });
+
     // Delegated clicks for dynamic elements
     document.body.addEventListener("click", async (e) => {
+      const openTrafficNic = e.target.closest("[data-open-traffic-nic]");
+      if (openTrafficNic) {
+        state.trafficSelected = openTrafficNic.dataset.openTrafficNic || "__wan_total__";
+        state.trafficHoverIdx = null;
+        switchView("traffic");
+        return;
+      }
+
+      const selectTrafficNic = e.target.closest("[data-select-traffic-nic]");
+      if (selectTrafficNic) {
+        state.trafficSelected = selectTrafficNic.dataset.selectTrafficNic || "__wan_total__";
+        state.trafficHoverIdx = null;
+        document.querySelectorAll(".prtg-sensor-tab").forEach((b) => {
+          b.classList.toggle("active", b.dataset.selectTrafficNic === state.trafficSelected);
+        });
+        document.querySelectorAll("#traffic-sensors-grid .prtg-sensor-card").forEach((c) => {
+          c.classList.toggle("selected", c.dataset.selectTrafficNic === state.trafficSelected);
+        });
+        renderSelectedTrafficDetails();
+        if (selectTrafficNic.classList.contains("prtg-sensor-card")) {
+          $("traffic-chart-box")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
+
       const editPUser = e.target.closest("[data-edit-puser]");
       if (editPUser && state.proxyData) {
         const u = (state.proxyData.users || []).find((x) => x.username === editPUser.dataset.editPuser);

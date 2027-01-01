@@ -46,6 +46,7 @@ from .models import (
 )
 from .network_manager import NetworkError, NetworkManager
 from .proxy_manager import ProxyError, ProxyManager
+from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
 from .zones_manager import ZonesManager
 
@@ -60,6 +61,7 @@ def create_app(
     vlan_manager: Optional[VlanManager] = None,
     dhcp_manager: Optional[DhcpHostManager] = None,
     proxy_manager: Optional[ProxyManager] = None,
+    traffic_monitor: Optional[InterfaceTrafficMonitor] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
@@ -68,6 +70,7 @@ def create_app(
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
     proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans)
+    traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -83,6 +86,7 @@ def create_app(
     app.state.vlans = vlans
     app.state.dhcp = dhcp
     app.state.proxy = proxy
+    app.state.traffic = traffic
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -92,10 +96,15 @@ def create_app(
     except Exception:
         pass
 
-    # Start lightweight per-host traffic accounting sampler (production instances)
+    # Start lightweight background telemetry samplers (production instances)
     if dhcp_manager is None and iptables_manager is None:
         try:
             dhcp.start_traffic_monitor(interval=5)
+        except Exception:
+            pass
+    if traffic_monitor is None and network_manager is None:
+        try:
+            traffic.start()
         except Exception:
             pass
 
@@ -181,6 +190,27 @@ def create_app(
                 "recent_audit": fw.get_audit_log(limit=12),
             }
         except (IptablesError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # --- Real-time WAN & NIC Telemetry Dashboard (PRTG-style) ---
+
+    @app.get("/api/traffic/interfaces")
+    def get_interface_traffic(
+        window: int = Query(default=300, ge=60, le=1800),
+        user: str = require_user,
+    ):
+        try:
+            return traffic.get_dashboard_data(window_seconds=window)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/traffic/interfaces/reset")
+    def reset_interface_traffic(user: str = require_user):
+        try:
+            traffic.reset()
+            fw.log_audit(user, "traffic_monitor_reset", "Histórico de tráfego WAN e placas zerado")
+            return traffic.get_dashboard_data(window_seconds=300)
+        except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # --- 4-Port Zones (WAN1, WAN2, LAN, LAN_BACKUP) & Dual-WAN Failover ---

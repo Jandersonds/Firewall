@@ -845,6 +845,107 @@ def test_host_traffic_accounting_and_ranking(tmp_path: Path):
     assert r_reset.json()["summary"]["total_bytes"] == 0
 
 
+def test_prtg_interface_traffic_dashboard(tmp_path: Path):
+    from app.traffic_monitor import InterfaceTrafficMonitor
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens4", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:04", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "DOWN", "mtu": 1500, "mac": "52:54:00:00:00:05", "flags": [], "ipv4": [], "ipv6": []},
+        {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:06", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens4", "mode": "dhcp"},
+                {"role": "WAN2", "interface": "ens5", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens6", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    # Mock /proc/net/dev and /sys/class/net
+    proc_file = tmp_path / "proc_net_dev"
+    sys_dir = tmp_path / "sys_net"
+    for nic, op, car, spd in [("ens4", "up", "1", "1000"), ("ens5", "down", "0", "-1"), ("ens6", "up", "1", "1000")]:
+        d = sys_dir / nic
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "operstate").write_text(op + "\n", encoding="utf-8")
+        (d / "carrier").write_text(car + "\n", encoding="utf-8")
+        (d / "speed").write_text(spd + "\n", encoding="utf-8")
+
+    proc_file.write_text(
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        "    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+        "  ens4: 1000000 1000 0 0 0 0 0 0 500000 500 0 0 0 0 0 0\n"
+        "  ens5: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+        "  ens6: 500000 500 0 0 0 0 0 0 1000000 1000 0 0 0 0 0 0\n",
+        encoding="utf-8",
+    )
+
+    tm = InterfaceTrafficMonitor(net, zm, vm, proc_net_dev=proc_file, sys_class_net=sys_dir)
+    tm.sample(force=True)
+
+    # Simulate 2 seconds elapsed with +2.5 MB RX (10 Mbps) and +500 KB TX (2 Mbps) on WAN1 (ens4)
+    proc_file.write_text(
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        "    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n"
+        "  ens4: 3500000 3000 0 0 0 0 0 0 1000000 1000 0 0 0 0 0 0\n"
+        "  ens5: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+        "  ens6: 1000000 1000 0 0 0 0 0 0 3500000 3000 0 0 0 0 0 0\n",
+        encoding="utf-8",
+    )
+    tm._last_sample_mono = (tm._last_sample_mono or 0) - 2.0
+    tm.sample(force=True)
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        traffic_monitor=tm,
+    )
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    res = client.get("/api/traffic/interfaces?window=300")
+    assert res.status_code == 200
+    body = res.json()
+
+    assert body["summary"]["sensors_total"] == 3
+    assert body["summary"]["sensors_up"] == 2
+    assert body["summary"]["sensors_down"] == 1
+    # 2,500,000 bytes * 8 / 2s = 10,000,000 bps (10 Mbps)
+    assert 9_000_000 <= body["summary"]["wan_rx_bps"] <= 11_000_000
+    assert 1_800_000 <= body["summary"]["wan_tx_bps"] <= 2_200_000
+
+    by_name = {i["name"]: i for i in body["interfaces"]}
+    assert by_name["ens4"]["role"] == "WAN1"
+    assert by_name["ens4"]["status"] == "up"
+    assert by_name["ens4"]["speed_mbps"] == 1000
+    assert by_name["ens5"]["role"] == "WAN2"
+    assert by_name["ens5"]["status"] == "down"
+    assert len(body["wan_aggregate"]["points"]) >= 1
+
+    # Reset history endpoint works cleanly
+    rst = client.post("/api/traffic/interfaces/reset")
+    assert rst.status_code == 200
+    assert rst.json()["summary"]["wan_rx_bytes_session"] == 0
+
+
+
 
 
 

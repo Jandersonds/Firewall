@@ -68,6 +68,10 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
           <span>Visão Geral</span>
         </button>
+        <button class="nav-item" data-view="traffic" id="nav-traffic">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Tráfego WAN &amp; Placas</span>
+        </button>
         <button class="nav-item" data-view="zones" id="nav-zones">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M10 10v4M14 10v4M18 10v4"/></svg>
           <span>Portas &amp; Zonas</span>
@@ -197,6 +201,17 @@
             </article>
           </div>
 
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Tráfego WAN em Tempo Real</h2>
+                <p class="panel-subtitle">Resumo ao vivo de Download e Upload das interfaces WAN com acesso rápido ao painel completo de sensores.</p>
+              </div>
+              <button class="btn btn-primary btn-xs" data-goto="traffic">Abrir Dashboard PRTG →</button>
+            </div>
+            <div id="overview-wan-grid" class="prtg-overview-grid"></div>
+          </section>
+
           <div class="split-grid">
             <section class="panel">
               <div class="panel-header">
@@ -233,6 +248,80 @@
                 <tbody id="overview-audit-body"></tbody>
               </table>
             </div>
+          </section>
+        </section>
+
+        <!-- VIEW: PRTG TRAFFIC DASHBOARD (WAN & NETWORK INTERFACES) -->
+        <section id="view-traffic" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">WAN Download (↓)</span>
+              <strong id="traffic-kpi-wan-rx" class="metric-value mono traffic-rx">0 bps</strong>
+              <span id="traffic-kpi-wan-rx-sub" class="metric-sub mono">Pico 0 bps · Vol 0 B</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">WAN Upload (↑)</span>
+              <strong id="traffic-kpi-wan-tx" class="metric-value mono traffic-tx">0 bps</strong>
+              <span id="traffic-kpi-wan-tx-sub" class="metric-sub mono">Pico 0 bps · Vol 0 B</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Sensores de Placas</span>
+              <strong id="traffic-kpi-sensors" class="metric-value mono">0 / 0 UP</strong>
+              <div id="traffic-kpi-status-pills" class="prtg-pill-row"></div>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Pacotes &amp; Integridade</span>
+              <strong id="traffic-kpi-pps" class="metric-value mono">0 pkt/s</strong>
+              <span id="traffic-kpi-health" class="metric-sub mono">0 erros · 0 drops</span>
+            </article>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <div class="prtg-title-line">
+                  <span id="traffic-main-dot" class="prtg-dot up"></span>
+                  <h2 id="traffic-main-title">WAN Agregado</h2>
+                </div>
+                <p id="traffic-main-sub" class="panel-subtitle mono">Amostragem direta de /proc/net/dev a cada 2s</p>
+              </div>
+              <div class="toolbar-right">
+                <label class="switch-control" title="Atualiza os gráficos de WAN e placas automaticamente a cada 2 segundos">
+                  <input type="checkbox" id="traffic-live-toggle" checked />
+                  <span>Tempo real (2s)</span>
+                </label>
+                <div class="segmented-tabs" id="traffic-window-tabs" role="tablist" aria-label="Janela de tempo">
+                  <button type="button" class="seg-tab traffic-win-btn" data-window="120">2m</button>
+                  <button type="button" class="seg-tab traffic-win-btn active" data-window="300">5m</button>
+                  <button type="button" class="seg-tab traffic-win-btn" data-window="900">15m</button>
+                  <button type="button" class="seg-tab traffic-win-btn" data-window="1800">30m</button>
+                </div>
+                <button type="button" id="btn-traffic-reset" class="btn btn-secondary btn-sm">Zerar Histórico</button>
+              </div>
+            </div>
+
+            <div id="traffic-sensor-tabs" class="prtg-sensor-tabs"></div>
+
+            <div class="prtg-chart-box" id="traffic-chart-box">
+              <canvas id="traffic-main-canvas" class="prtg-main-canvas"></canvas>
+              <div id="traffic-chart-tooltip" class="prtg-tooltip hidden"></div>
+            </div>
+
+            <div id="traffic-main-channels" class="prtg-channels-grid"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Sensores das Placas de Rede (WAN · LAN · Backup · VLANs)</h2>
+                <p class="panel-subtitle">Clique em qualquer placa para focar no gráfico detalhado acima. Verde = UP · Amarelo = Alerta/Erros · Vermelho = Queda.</p>
+              </div>
+              <div class="traffic-legend">
+                <span class="legend-item"><i class="legend-dot rx"></i>Download / RX</span>
+                <span class="legend-item"><i class="legend-dot tx"></i>Upload / TX</span>
+              </div>
+            </div>
+            <div id="traffic-sensors-grid" class="prtg-sensors-grid"></div>
           </section>
         </section>
 

@@ -68,6 +68,7 @@ http://<IP_DO_SERVIDOR>:8080
 
 ## Funcionalidades Completas
 
+- **Tráfego WAN & Placas (Estilo PRTG)**: dashboard em tempo real (amostragem a cada 2s via `/proc/net/dev` e `/sys/class/net`) com gráfico interativo de **Download e Upload** para **WAN Agregado (`WAN1 + WAN2`)** e cada interface física/VLAN, janelas de `2m / 5m / 15m / 30m`, tooltip detalhado no gráfico, cards de sensores com status **UP / ALERTA / QUEDA**, sparklines ao vivo, pico, média, taxa de pacotes (`pkt/s`), erros e drops.
 - **Portas & Zonas (4 Interfaces)**: auto-detecção ou seleção manual de placas, DHCP/Estático, `interfaces.d`, NAT Dual-WAN automático e Failover `WAN1 → WAN2` com failback.
 - **VLANs (802.1Q)**: crie múltiplas subinterfaces VLAN sobre a mesma porta Trunk (ex.: `ens5.10`, `ens5.20`, `ens5.30`) direto pelo painel web — sem precisar de novas placas físicas — com persistência em `/etc/network/interfaces.d/99-fw-vlans`, módulo `8021q` no boot, liberação automática de Internet e opção de isolamento entre redes internas (Visitantes/IoT/DMZ).
 - **Servidor DHCP (`dnsmasq`)**: pools DHCP independentes para `LAN`, `LAN_BACKUP` e cada **VLAN** (com faixa sugerida automaticamente, DNS, gateway, lease time e reservas estáticas MAC → IP fixo), validado com `dnsmasq --test` e bloqueado automaticamente nas portas WAN.
