@@ -715,6 +715,137 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
     assert any(e["username"] == "maria" and e["action"] == "DENIED" and "tiktok.com" in e["url"] for e in entries)
 
 
+def test_host_traffic_accounting_and_ranking(tmp_path: Path):
+    from app.dhcp_manager import DhcpHostManager
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens3", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw.list_table = MagicMock(
+        return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]}
+    )  # type: ignore[method-assign]
+
+    # Simulate kernel mangle accounting counters evolving between two samples
+    sample_step = {"n": 0}
+
+    def fake_exec(table: str, args: list[str]) -> str:
+        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_UP"]:
+            if sample_step["n"] == 0:
+                return (
+                    "Chain FW_ACCT_UP (1 references)\n"
+                    "    pkts      bytes target     prot opt in     out     source               destination\n"
+                    "     100    1000000 RETURN     0    --  *      *       10.10.20.105         0.0.0.0/0            /* fw-acct-up-10.10.20.105 */\n"
+                    "      50     200000 RETURN     0    --  *      *       10.10.20.50          0.0.0.0/0            /* fw-acct-up-10.10.20.50 */\n"
+                )
+            return (
+                "Chain FW_ACCT_UP (1 references)\n"
+                "    pkts      bytes target     prot opt in     out     source               destination\n"
+                "     150    1500000 RETURN     0    --  *      *       10.10.20.105         0.0.0.0/0            /* fw-acct-up-10.10.20.105 */\n"
+                "      50     200000 RETURN     0    --  *      *       10.10.20.50          0.0.0.0/0            /* fw-acct-up-10.10.20.50 */\n"
+            )
+        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_DOWN"]:
+            if sample_step["n"] == 0:
+                return (
+                    "Chain FW_ACCT_DOWN (1 references)\n"
+                    "    pkts      bytes target     prot opt in     out     source               destination\n"
+                    "     500    8000000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.105         /* fw-acct-down-10.10.20.105 */\n"
+                    "     100    1800000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.50          /* fw-acct-down-10.10.20.50 */\n"
+                )
+            return (
+                "Chain FW_ACCT_DOWN (1 references)\n"
+                "    pkts      bytes target     prot opt in     out     source               destination\n"
+                "     900   10000000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.105         /* fw-acct-down-10.10.20.105 */\n"
+                "     100    1800000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.50          /* fw-acct-down-10.10.20.50 */\n"
+            )
+        if table == "mangle" and args[:1] == ["-Z"]:
+            sample_step["n"] = -1
+            return ""
+        return ""
+
+    fw._exec_iptables = fake_exec  # type: ignore[method-assign]
+
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens3", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens5", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    leases_file = tmp_path / "dnsmasq.leases"
+    leases_file.write_text(
+        "1900000000 aa:bb:cc:dd:ee:01 10.10.20.105 notebook-ana *\n"
+        "1900000000 aa:bb:cc:dd:ee:02 10.10.20.50 pc-joao *\n",
+        encoding="utf-8",
+    )
+    dm = DhcpHostManager(cfg, net, fw, zm, vm, leases_file=leases_file, conf_file=tmp_path / "99-fw-dhcp.conf")
+    dm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        dhcp_manager=dm,
+    )
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    # Sample 1: Initial accounting totals & ranking
+    r1 = client.get("/api/hosts")
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["traffic"]["available"] is True
+    ranking = body1["traffic"]["ranking"]
+    assert len(ranking) == 2
+    assert ranking[0]["ip"] == "10.10.20.105"
+    assert ranking[0]["rank"] == 1
+    assert ranking[0]["rx_bytes"] == 8_000_000
+    assert ranking[0]["tx_bytes"] == 1_000_000
+    assert ranking[0]["total_bytes"] == 9_000_000
+    assert ranking[0]["share_pct"] == 81.8
+    assert ranking[1]["ip"] == "10.10.20.50"
+    assert ranking[1]["total_bytes"] == 2_000_000
+
+    # Sample 2: Simulate 2 seconds elapsed with +2MB download and +500KB upload on 10.10.20.105
+    sample_step["n"] = 1
+    dm.traffic._last_sample_ts = (dm.traffic._last_sample_ts or 0) - 2.0
+    r2 = client.get("/api/hosts")
+    assert r2.status_code == 200
+    hosts2 = {h["ip"]: h for h in r2.json()["hosts"]}
+    assert hosts2["10.10.20.105"]["rx_bytes"] == 10_000_000
+    assert hosts2["10.10.20.105"]["tx_bytes"] == 1_500_000
+    assert hosts2["10.10.20.105"]["rx_bps"] > 500_000
+    assert hosts2["10.10.20.105"]["tx_bps"] > 100_000
+
+    # Reset counters clears totals cleanly
+    def zero_exec(table: str, args: list[str]) -> str:
+        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_UP"]:
+            return "Chain FW_ACCT_UP (1 references)\npkts bytes target prot opt in out source destination\n"
+        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_DOWN"]:
+            return "Chain FW_ACCT_DOWN (1 references)\npkts bytes target prot opt in out source destination\n"
+        return ""
+
+    fw._exec_iptables = zero_exec  # type: ignore[method-assign]
+    r_reset = client.post("/api/hosts/traffic/reset")
+    assert r_reset.status_code == 200
+    assert r_reset.json()["summary"]["total_bytes"] == 0
+
+
+
 
 
 

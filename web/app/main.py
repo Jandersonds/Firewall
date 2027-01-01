@@ -92,6 +92,13 @@ def create_app(
     except Exception:
         pass
 
+    # Start lightweight per-host traffic accounting sampler (production instances)
+    if dhcp_manager is None and iptables_manager is None:
+        try:
+            dhcp.start_traffic_monitor(interval=5)
+        except Exception:
+            pass
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -286,6 +293,13 @@ def create_app(
         try:
             return dhcp.scan_hosts(actor=user)
         except (DhcpError, NetworkError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/hosts/traffic/reset")
+    def reset_host_traffic(user: str = require_user):
+        try:
+            return dhcp.reset_host_traffic(actor=user)
+        except (DhcpError, IptablesError, NetworkError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/hosts/{ip}/block")

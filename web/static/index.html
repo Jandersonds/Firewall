@@ -491,41 +491,77 @@
         <section id="view-hosts" class="view hidden">
           <div class="metrics-strip">
             <article class="metric-card">
-              <span class="metric-label">Total de Hosts</span>
-              <strong id="hosts-metric-total" class="metric-value mono">0</strong>
+              <span class="metric-label">Hosts Online</span>
+              <strong id="hosts-metric-online" class="metric-value mono">0 / 0</strong>
               <span id="hosts-metric-scan" class="metric-sub">ARP + DHCP + Reservas</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Hosts Online</span>
-              <strong id="hosts-metric-online" class="metric-value mono">0</strong>
-              <span class="metric-sub">Respondendo na rede</span>
+              <span class="metric-label">Download Total (↓)</span>
+              <strong id="hosts-metric-rx" class="metric-value mono traffic-rx">0 B</strong>
+              <span id="hosts-metric-rx-rate" class="metric-sub mono">0 B/s agora</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Leases DHCP</span>
-              <strong id="hosts-metric-dhcp" class="metric-value mono">0</strong>
-              <span class="metric-sub">Concessões ativas</span>
+              <span class="metric-label">Upload Total (↑)</span>
+              <strong id="hosts-metric-tx" class="metric-value mono traffic-tx">0 B</strong>
+              <span id="hosts-metric-tx-rate" class="metric-sub mono">0 B/s agora</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Hosts Bloqueados</span>
-              <strong id="hosts-metric-blocked" class="metric-value mono">0</strong>
-              <span class="metric-sub">DROP em filter/FORWARD</span>
+              <span class="metric-label">Consumo Total</span>
+              <strong id="hosts-metric-total-bytes" class="metric-value mono">0 B</strong>
+              <span id="hosts-metric-top" class="metric-sub">Top consumidor: —</span>
             </article>
           </div>
 
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2>Monitoramento de Hosts da Rede Local</h2>
-                <p class="panel-subtitle">Combina tabela ARP do kernel, leases do DHCP e reservas estáticas com bloqueio instantâneo no <code>iptables</code>.</p>
+                <h2>Ranking de Consumo de Banda (Top Hosts)</h2>
+                <p id="hosts-ranking-subtitle" class="panel-subtitle">Contabilização em tempo real por IP no kernel (<code>iptables/mangle</code> — tráfego direto NAT + Proxy).</p>
               </div>
               <div class="toolbar-right">
+                <div class="traffic-legend">
+                  <span class="legend-item"><i class="legend-dot rx"></i>Download</span>
+                  <span class="legend-item"><i class="legend-dot tx"></i>Upload</span>
+                </div>
+                <select id="hosts-ranking-mode" style="width:auto;" aria-label="Critério do ranking">
+                  <option value="total">Ranking: Volume Total</option>
+                  <option value="rx">Ranking: Download (↓)</option>
+                  <option value="tx">Ranking: Upload (↑)</option>
+                  <option value="speed">Ranking: Velocidade Atual</option>
+                </select>
+                <button type="button" id="btn-hosts-reset-traffic" class="btn btn-secondary btn-sm">Zerar Contadores</button>
+              </div>
+            </div>
+            <div id="hosts-ranking-list" class="ranking-list"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Monitoramento de Hosts da Rede Local</h2>
+                <p class="panel-subtitle">Combina tabela ARP, leases DHCP, reservas estáticas e consumo individual (Download / Upload) com bloqueio instantâneo.</p>
+              </div>
+              <div class="toolbar-right">
+                <label class="switch-control" title="Atualiza tráfego e velocidades automaticamente a cada 5 segundos">
+                  <input type="checkbox" id="hosts-live-toggle" checked />
+                  <span>Tempo real (5s)</span>
+                </label>
                 <input id="hosts-search" type="search" class="search-input" placeholder="Filtrar IP, MAC, hostname..." />
                 <select id="hosts-filter" style="width:auto;">
                   <option value="all">Todos</option>
                   <option value="online">Online</option>
+                  <option value="traffic">Com Tráfego</option>
                   <option value="dhcp">DHCP</option>
                   <option value="reserved">Reservados</option>
                   <option value="blocked">Bloqueados</option>
+                </select>
+                <select id="hosts-sort" style="width:auto;" aria-label="Ordenar hosts">
+                  <option value="total">Ordenar: Maior Consumo</option>
+                  <option value="speed">Ordenar: Velocidade</option>
+                  <option value="rx">Ordenar: Download</option>
+                  <option value="tx">Ordenar: Upload</option>
+                  <option value="ip">Ordenar: IP</option>
+                  <option value="status">Ordenar: Online</option>
                 </select>
                 <button type="button" id="btn-hosts-scan" class="btn btn-primary btn-sm">Verificar Hosts (Ping)</button>
               </div>
@@ -536,10 +572,11 @@
                   <tr>
                     <th>Status</th>
                     <th>Hostname</th>
-                    <th>Endereço IP</th>
-                    <th>MAC</th>
-                    <th>Rede / Interface</th>
-                    <th>Origem / Lease</th>
+                    <th>IP / MAC</th>
+                    <th>Rede / Origem</th>
+                    <th>Download (↓)</th>
+                    <th>Upload (↑)</th>
+                    <th>Total</th>
                     <th></th>
                   </tr>
                 </thead>

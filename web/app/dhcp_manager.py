@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,9 +26,321 @@ DNSMASQ_LEASES_FILE = Path("/var/lib/misc/dnsmasq.leases")
 
 HOST_BLOCK_PREFIX = "fw-host-block-"
 
+ACCT_CHAIN_UP = "FW_ACCT_UP"
+ACCT_CHAIN_DOWN = "FW_ACCT_DOWN"
+ACCT_COMMENT_UP = "fw-acct-up-"
+ACCT_COMMENT_DOWN = "fw-acct-down-"
+MAX_TRACKED_HOSTS = 256
+
+_ACCT_COMMENT_RE = re.compile(r"/\*\s*fw-acct-(?:up|down)-(\d+\.\d+\.\d+\.\d+)\s*\*/")
+_IPV4_SIMPLE_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+
 
 class DhcpError(RuntimeError):
     """Raised when DHCP configuration or service control fails."""
+
+
+class HostTrafficTracker:
+    """Per-host Download/Upload traffic accounting via iptables mangle custom chains.
+
+    Uses dedicated chains FW_ACCT_UP (jumped from mangle/PREROUTING) and
+    FW_ACCT_DOWN (jumped from mangle/POSTROUTING) with `-j RETURN` counter rules so
+    both direct NAT/routed traffic AND local Squid proxy traffic are counted accurately
+    without touching the filter table.
+    """
+
+    def __init__(self, settings: Settings, firewall: IptablesManager):
+        self.settings = settings
+        self.firewall = firewall
+        self.state_file = settings.data_dir / "host_traffic.json"
+        self._lock = threading.RLock()
+        self._totals: dict[str, dict[str, int]] = {}
+        self._last_kernel: dict[str, dict[str, int]] = {}
+        self._rates: dict[str, dict[str, int]] = {}
+        self._since: str = datetime.now(timezone.utc).isoformat()
+        self._last_sample_ts: Optional[float] = None
+        self._last_jump_check_ts: float = 0.0
+        self._last_save_ts: float = 0.0
+        self._available: bool = False
+        self._dirty: bool = False
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self.state_file.exists():
+            return
+        try:
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("since"), str) and raw["since"]:
+                    self._since = raw["since"]
+                totals = raw.get("totals")
+                if isinstance(totals, dict):
+                    for ip, vals in totals.items():
+                        if isinstance(vals, dict):
+                            self._totals[ip] = {
+                                "rx_bytes": int(vals.get("rx_bytes", 0)),
+                                "tx_bytes": int(vals.get("tx_bytes", 0)),
+                                "rx_packets": int(vals.get("rx_packets", 0)),
+                                "tx_packets": int(vals.get("tx_packets", 0)),
+                            }
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    def _save_state(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (not self._dirty or (now - self._last_save_ts) < 30.0):
+            return
+        try:
+            self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "since": self._since,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "totals": self._totals,
+            }
+            self.state_file.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            self._dirty = False
+            self._last_save_ts = now
+        except OSError:
+            pass
+
+    @staticmethod
+    def _parse_chain_counters(output: str, direction: str) -> dict[str, tuple[int, int]]:
+        """Parse `iptables -t mangle -L <chain> -v -n -x` output into {ip: (packets, bytes)}."""
+        parsed: dict[str, tuple[int, int]] = {}
+        for raw_line in (output or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("Chain ") or line.startswith("pkts"):
+                continue
+            parts = line.split()
+            if len(parts) < 9:
+                continue
+            if not (parts[0].isdigit() and parts[1].isdigit()):
+                continue
+            pkts = int(parts[0])
+            nbytes = int(parts[1])
+
+            ip_match = _ACCT_COMMENT_RE.search(line)
+            if ip_match:
+                ip = ip_match.group(1)
+            else:
+                # Fallback to source column (index 7) for upload or destination (index 8) for download
+                cand = parts[7] if direction == "up" else parts[8]
+                if not _IPV4_SIMPLE_RE.match(cand) or cand == "0.0.0.0":
+                    continue
+                ip = cand
+            parsed[ip] = (pkts, nbytes)
+        return parsed
+
+    def _read_or_create_chain(self, chain_name: str, hook_chain: str, ensure_jump: bool) -> Optional[str]:
+        created = False
+        try:
+            out = self.firewall._exec_iptables("mangle", ["-L", chain_name, "-v", "-n", "-x"])
+        except IptablesError:
+            try:
+                self.firewall._exec_iptables("mangle", ["-N", chain_name])
+                created = True
+                out = self.firewall._exec_iptables("mangle", ["-L", chain_name, "-v", "-n", "-x"])
+            except IptablesError:
+                return None
+
+        if created or ensure_jump:
+            try:
+                self.firewall._exec_iptables("mangle", ["-C", hook_chain, "-j", chain_name])
+            except IptablesError:
+                try:
+                    self.firewall._exec_iptables("mangle", ["-I", hook_chain, "1", "-j", chain_name])
+                except IptablesError:
+                    return None
+        return out
+
+    def _ensure_host_rules(
+        self,
+        known_ips: list[str],
+        present_up: set[str],
+        present_down: set[str],
+    ) -> None:
+        valid_ips: list[str] = []
+        for raw_ip in known_ips:
+            try:
+                ip = str(ipaddress.IPv4Address(raw_ip))
+            except ValueError:
+                continue
+            if ip not in valid_ips:
+                valid_ips.append(ip)
+            if len(valid_ips) >= MAX_TRACKED_HOSTS:
+                break
+
+        for ip in valid_ips:
+            if ip not in present_up and len(present_up) < MAX_TRACKED_HOSTS:
+                try:
+                    self.firewall._exec_iptables(
+                        "mangle",
+                        [
+                            "-A",
+                            ACCT_CHAIN_UP,
+                            "-s",
+                            ip,
+                            "-m",
+                            "comment",
+                            "--comment",
+                            f"{ACCT_COMMENT_UP}{ip}",
+                            "-j",
+                            "RETURN",
+                        ],
+                    )
+                    present_up.add(ip)
+                except IptablesError:
+                    pass
+            if ip not in present_down and len(present_down) < MAX_TRACKED_HOSTS:
+                try:
+                    self.firewall._exec_iptables(
+                        "mangle",
+                        [
+                            "-A",
+                            ACCT_CHAIN_DOWN,
+                            "-d",
+                            ip,
+                            "-m",
+                            "comment",
+                            "--comment",
+                            f"{ACCT_COMMENT_DOWN}{ip}",
+                            "-j",
+                            "RETURN",
+                        ],
+                    )
+                    present_down.add(ip)
+                except IptablesError:
+                    pass
+
+    def tracked_ips(self) -> list[str]:
+        with self._lock:
+            return [
+                ip
+                for ip, v in self._totals.items()
+                if (v.get("rx_bytes", 0) + v.get("tx_bytes", 0)) > 0
+            ]
+
+    def sample(self, known_ips: list[str], force: bool = False) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            # Throttle frequent API refreshes (< 0.8s) unless forced so rate calculations stay smooth
+            if not force and self._last_sample_ts is not None and (now - self._last_sample_ts) < 0.8:
+                return self._build_snapshot()
+
+            ensure_jump = (now - self._last_jump_check_ts) >= 60.0 or self._last_jump_check_ts == 0.0
+            up_out = self._read_or_create_chain(ACCT_CHAIN_UP, "PREROUTING", ensure_jump)
+            down_out = self._read_or_create_chain(ACCT_CHAIN_DOWN, "POSTROUTING", ensure_jump)
+
+            if up_out is None or down_out is None:
+                self._available = False
+                return self._build_snapshot()
+
+            self._available = True
+            if ensure_jump:
+                self._last_jump_check_ts = now
+
+            up_map = self._parse_chain_counters(up_out, "up")
+            down_map = self._parse_chain_counters(down_out, "down")
+
+            # Register any newly discovered hosts into kernel chains
+            self._ensure_host_rules(known_ips, set(up_map.keys()), set(down_map.keys()))
+
+            dt = (now - self._last_sample_ts) if self._last_sample_ts is not None else 0.0
+            all_ips = set(up_map.keys()) | set(down_map.keys()) | set(self._totals.keys())
+
+            for ip in all_ips:
+                tx_pkts, tx_bytes = up_map.get(ip, (0, 0))
+                rx_pkts, rx_bytes = down_map.get(ip, (0, 0))
+
+                prev = self._last_kernel.get(ip)
+                tot = self._totals.setdefault(
+                    ip,
+                    {"rx_bytes": 0, "tx_bytes": 0, "rx_packets": 0, "tx_packets": 0},
+                )
+
+                if prev is None:
+                    # First observation in this process lifetime:
+                    # If kernel already has bytes and persisted totals are 0, seed from kernel without rate spike;
+                    # if persisted totals already exist (post-restart), only add positive excess if kernel > persisted.
+                    if tot["rx_bytes"] == 0 and tot["tx_bytes"] == 0 and (rx_bytes > 0 or tx_bytes > 0):
+                        tot["rx_bytes"] = rx_bytes
+                        tot["tx_bytes"] = tx_bytes
+                        tot["rx_packets"] = rx_pkts
+                        tot["tx_packets"] = tx_pkts
+                        self._dirty = True
+                    self._rates[ip] = {"rx_bps": 0, "tx_bps": 0}
+                else:
+                    d_rx = (rx_bytes - prev["rx_bytes"]) if rx_bytes >= prev["rx_bytes"] else rx_bytes
+                    d_tx = (tx_bytes - prev["tx_bytes"]) if tx_bytes >= prev["tx_bytes"] else tx_bytes
+                    d_rx_p = (rx_pkts - prev["rx_packets"]) if rx_pkts >= prev["rx_packets"] else rx_pkts
+                    d_tx_p = (tx_pkts - prev["tx_packets"]) if tx_pkts >= prev["tx_packets"] else tx_pkts
+
+                    if d_rx > 0 or d_tx > 0 or d_rx_p > 0 or d_tx_p > 0:
+                        tot["rx_bytes"] += d_rx
+                        tot["tx_bytes"] += d_tx
+                        tot["rx_packets"] += d_rx_p
+                        tot["tx_packets"] += d_tx_p
+                        self._dirty = True
+
+                    if dt >= 0.25:
+                        self._rates[ip] = {
+                            "rx_bps": int(round(d_rx / dt)),
+                            "tx_bps": int(round(d_tx / dt)),
+                        }
+
+                self._last_kernel[ip] = {
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "rx_packets": rx_pkts,
+                    "tx_packets": tx_pkts,
+                }
+
+            self._last_sample_ts = now
+            self._save_state(force=False)
+            return self._build_snapshot()
+
+    def _build_snapshot(self) -> dict[str, Any]:
+        hosts: dict[str, dict[str, int]] = {}
+        for ip, tot in self._totals.items():
+            rate = self._rates.get(ip, {"rx_bps": 0, "tx_bps": 0})
+            rx_b = int(tot.get("rx_bytes", 0))
+            tx_b = int(tot.get("tx_bytes", 0))
+            rx_r = int(rate.get("rx_bps", 0))
+            tx_r = int(rate.get("tx_bps", 0))
+            hosts[ip] = {
+                "rx_bytes": rx_b,
+                "tx_bytes": tx_b,
+                "total_bytes": rx_b + tx_b,
+                "rx_packets": int(tot.get("rx_packets", 0)),
+                "tx_packets": int(tot.get("tx_packets", 0)),
+                "rx_bps": rx_r,
+                "tx_bps": tx_r,
+                "total_bps": rx_r + tx_r,
+            }
+        return {
+            "available": self._available,
+            "since": self._since,
+            "hosts": hosts,
+        }
+
+    def reset(self, known_ips: list[str]) -> dict[str, Any]:
+        with self._lock:
+            for chain in (ACCT_CHAIN_UP, ACCT_CHAIN_DOWN):
+                try:
+                    self.firewall._exec_iptables("mangle", ["-Z", chain])
+                except IptablesError:
+                    pass
+            self._totals = {}
+            self._last_kernel = {}
+            self._rates = {}
+            self._since = datetime.now(timezone.utc).isoformat()
+            self._last_sample_ts = None
+            self._dirty = True
+            self._save_state(force=True)
+            return self.sample(known_ips, force=True)
 
 
 def suggest_pool_from_cidr(cidr: str) -> Optional[dict[str, str]]:
@@ -85,6 +398,43 @@ class DhcpHostManager:
         self._lock = threading.RLock()
         self._ping_cache: dict[str, dict[str, Any]] = {}
         self._last_scan_at: Optional[str] = None
+        self.traffic = HostTrafficTracker(settings, firewall)
+        self._traffic_stop = threading.Event()
+        self._traffic_thread: Optional[threading.Thread] = None
+
+    def start_traffic_monitor(self, interval: int = 5) -> None:
+        if self._traffic_thread and self._traffic_thread.is_alive():
+            return
+        self._traffic_stop.clear()
+
+        def _loop() -> None:
+            while not self._traffic_stop.is_set():
+                try:
+                    self._sample_discovered_hosts()
+                except Exception:
+                    pass
+                self._traffic_stop.wait(max(2, interval))
+
+        self._traffic_thread = threading.Thread(target=_loop, name="fw-host-traffic", daemon=True)
+        self._traffic_thread.start()
+
+    def stop_traffic_monitor(self) -> None:
+        self._traffic_stop.set()
+
+    def _sample_discovered_hosts(self) -> dict[str, Any]:
+        cfg = self.load_config()
+        wan_ifaces = set(self._get_wan_interfaces())
+        ips: list[str] = []
+        for n in self.read_arp_neighbors():
+            if n["interface"] not in wan_ifaces:
+                ips.append(n["ip"])
+        for l in self.read_leases():
+            ips.append(l["ip"])
+        for r in cfg.get("reservations", []):
+            ips.append(r["ip"])
+        for tip in self.traffic.tracked_ips():
+            ips.append(tip)
+        return self.traffic.sample(ips)
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
         try:
@@ -622,11 +972,48 @@ class DhcpHostManager:
                 "comment": r.get("comment") or "",
             }
 
-        # 4. Enrich with ping results & firewall block status
+        # 3b. Keep recently active traffic consumers visible even if ARP expired
+        for tip in self.traffic.tracked_ips():
+            if tip not in hosts_by_ip:
+                iface = guess_iface(tip)
+                if iface in wan_ifaces:
+                    continue
+                hosts_by_ip[tip] = {
+                    "ip": tip,
+                    "mac": "",
+                    "hostname": "",
+                    "interface": iface,
+                    "zone_role": role_map.get(iface, iface or "Local"),
+                    "origin": "traffic",
+                    "arp_state": "OFFLINE",
+                    "lease_expires": None,
+                    "reserved": False,
+                    "comment": "",
+                }
+
+        # 4. Sample kernel mangle accounting counters for all known hosts
+        traffic_snap = self.traffic.sample(list(hosts_by_ip.keys()))
+        traffic_by_ip: dict[str, dict[str, int]] = traffic_snap.get("hosts", {})
+
+        total_rx_bytes = sum(int(traffic_by_ip.get(ip, {}).get("rx_bytes", 0)) for ip in hosts_by_ip)
+        total_tx_bytes = sum(int(traffic_by_ip.get(ip, {}).get("tx_bytes", 0)) for ip in hosts_by_ip)
+        total_all_bytes = total_rx_bytes + total_tx_bytes
+        total_rx_bps = sum(int(traffic_by_ip.get(ip, {}).get("rx_bps", 0)) for ip in hosts_by_ip)
+        total_tx_bps = sum(int(traffic_by_ip.get(ip, {}).get("tx_bps", 0)) for ip in hosts_by_ip)
+
+        # 5. Enrich with ping results, traffic usage & firewall block status
         result_list: list[dict[str, Any]] = []
         for ip, h in hosts_by_ip.items():
             ping_info = self._ping_cache.get(ip)
             blk = blocked.get(ip)
+            tr = traffic_by_ip.get(ip, {})
+            rx_bytes = int(tr.get("rx_bytes", 0))
+            tx_bytes = int(tr.get("tx_bytes", 0))
+            host_total_bytes = rx_bytes + tx_bytes
+            rx_bps = int(tr.get("rx_bps", 0))
+            tx_bps = int(tr.get("tx_bps", 0))
+            share_pct = round((host_total_bytes / total_all_bytes) * 100.0, 1) if total_all_bytes > 0 else 0.0
+
             arp = h["arp_state"]
             if ping_info is not None:
                 online_status = "online" if ping_info["online"] else "offline"
@@ -645,6 +1032,15 @@ class DhcpHostManager:
                     "last_ping": ping_info.get("checked_at") if ping_info else None,
                     "blocked": blk is not None,
                     "blocked_packets": blk["packets"] if blk else 0,
+                    "rx_bytes": rx_bytes,
+                    "tx_bytes": tx_bytes,
+                    "total_bytes": host_total_bytes,
+                    "rx_packets": int(tr.get("rx_packets", 0)),
+                    "tx_packets": int(tr.get("tx_packets", 0)),
+                    "rx_bps": rx_bps,
+                    "tx_bps": tx_bps,
+                    "total_bps": rx_bps + tx_bps,
+                    "share_pct": share_pct,
                 }
             )
 
@@ -656,14 +1052,68 @@ class DhcpHostManager:
 
         result_list.sort(key=sort_key)
 
+        # Build Top Consumption Ranking (top 10 consumers)
+        ranked_hosts = sorted(
+            result_list,
+            key=lambda x: (x["total_bytes"], x["total_bps"], x["rx_bytes"]),
+            reverse=True,
+        )
+        ranking = [
+            {
+                "rank": idx + 1,
+                "ip": h["ip"],
+                "hostname": h["hostname"],
+                "zone_role": h["zone_role"],
+                "interface": h["interface"],
+                "status": h["status"],
+                "blocked": h["blocked"],
+                "rx_bytes": h["rx_bytes"],
+                "tx_bytes": h["tx_bytes"],
+                "total_bytes": h["total_bytes"],
+                "rx_bps": h["rx_bps"],
+                "tx_bps": h["tx_bps"],
+                "total_bps": h["total_bps"],
+                "share_pct": h["share_pct"],
+            }
+            for idx, h in enumerate(ranked_hosts[:10])
+        ]
+
         summary = {
             "total": len(result_list),
             "online": sum(1 for h in result_list if h["status"] == "online"),
             "dhcp_leases": len(leases),
             "blocked": sum(1 for h in result_list if h["blocked"]),
             "last_scan_at": self._last_scan_at,
+            "total_rx_bytes": total_rx_bytes,
+            "total_tx_bytes": total_tx_bytes,
+            "total_bytes": total_all_bytes,
+            "total_rx_bps": total_rx_bps,
+            "total_tx_bps": total_tx_bps,
         }
-        return {"summary": summary, "hosts": result_list}
+        traffic_meta = {
+            "available": bool(traffic_snap.get("available", False)),
+            "since": traffic_snap.get("since"),
+            "total_rx_bytes": total_rx_bytes,
+            "total_tx_bytes": total_tx_bytes,
+            "total_bytes": total_all_bytes,
+            "total_rx_bps": total_rx_bps,
+            "total_tx_bps": total_tx_bps,
+            "ranking": ranking,
+        }
+        return {"summary": summary, "traffic": traffic_meta, "hosts": result_list}
+
+    def reset_host_traffic(self, actor: str) -> dict[str, Any]:
+        """Zero per-host download/upload counters in kernel mangle chains and persisted state."""
+        current = self.list_hosts()
+        ips = [h["ip"] for h in current["hosts"]]
+        self.traffic.reset(ips)
+        self.firewall.log_audit(
+            actor,
+            "hosts_traffic_reset",
+            f"Contadores de consumo zerados para {len(ips)} hosts",
+            table="mangle",
+        )
+        return self.list_hosts()
 
     def _ping_single(self, ip: str) -> tuple[str, dict[str, Any]]:
         res = self._run(["ping", "-c", "1", "-W", "1", ip], timeout=3)

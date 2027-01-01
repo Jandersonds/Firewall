@@ -31,6 +31,8 @@
     tableCache: {},
     connections: [],
     hosts: [],
+    hostsTraffic: null,
+    hostsPollTimer: null,
     proxyData: null,
     proxyLogs: [],
     proxyTab: "general",
@@ -56,6 +58,15 @@
     if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
     if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
     return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  }
+
+  function formatSpeed(bytesPerSec) {
+    const bps = Number(bytesPerSec || 0) * 8;
+    if (bps <= 0) return "0 bps";
+    if (bps < 1000) return `${Math.round(bps)} bps`;
+    if (bps < 1_000_000) return `${(bps / 1000).toFixed(1)} Kbps`;
+    if (bps < 1_000_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
+    return `${(bps / 1_000_000_000).toFixed(2)} Gbps`;
   }
 
   function targetBadgeClass(target) {
@@ -108,8 +119,31 @@
 
   // --- Auth & Shell Visibility ---
 
+  function stopHostsPolling() {
+    if (state.hostsPollTimer) {
+      clearInterval(state.hostsPollTimer);
+      state.hostsPollTimer = null;
+    }
+  }
+
+  function syncHostsPolling() {
+    stopHostsPolling();
+    if (
+      state.authenticated &&
+      state.currentView === "hosts" &&
+      $("hosts-live-toggle")?.checked
+    ) {
+      state.hostsPollTimer = setInterval(() => {
+        if (state.authenticated && state.currentView === "hosts" && !document.hidden) {
+          renderHostsView(true).catch(() => {});
+        }
+      }, 5000);
+    }
+  }
+
   function showLogin() {
     state.authenticated = false;
+    stopHostsPolling();
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     $("login-password").focus();
@@ -124,6 +158,7 @@
       $("default-pw-banner").classList.remove("hidden");
     }
     loadView(state.currentView);
+    syncHostsPolling();
   }
 
   async function checkAuth() {
@@ -214,6 +249,7 @@
     });
     $("sidebar").classList.remove("open");
     loadView(viewName);
+    syncHostsPolling();
   }
 
   async function loadView(viewName) {
@@ -727,29 +763,160 @@
     };
   }
 
-  // --- View: Host Monitor ---
+  // --- View: Host Monitor & Consumption Ranking ---
 
   async function renderHostsView() {
     const data = await api("/api/hosts");
     state.hosts = data.hosts || [];
+    state.hostsTraffic = data.traffic || {};
     const s = data.summary || {};
-    $("hosts-metric-total").textContent = String(s.total || 0);
-    $("hosts-metric-online").textContent = String(s.online || 0);
-    $("hosts-metric-dhcp").textContent = String(s.dhcp_leases || 0);
-    $("hosts-metric-blocked").textContent = String(s.blocked || 0);
-    $("hosts-metric-scan").textContent = s.last_scan_at
-      ? `Último ping: ${s.last_scan_at.replace("T", " ").slice(11, 19)} UTC`
-      : "ARP + DHCP + Reservas";
+    const tr = data.traffic || {};
+
+    $("hosts-metric-online").textContent = `${s.online || 0} / ${s.total || 0}`;
+    const scanPart = s.last_scan_at
+      ? `Ping ${s.last_scan_at.replace("T", " ").slice(11, 19)}`
+      : `${s.dhcp_leases || 0} DHCP`;
+    $("hosts-metric-scan").textContent = `${scanPart} · ${s.blocked || 0} bloqueado(s)`;
+
+    $("hosts-metric-rx").textContent = formatBytes(s.total_rx_bytes || 0);
+    $("hosts-metric-rx-rate").textContent = `↓ ${formatSpeed(s.total_rx_bps || 0)} agora`;
+    $("hosts-metric-tx").textContent = formatBytes(s.total_tx_bytes || 0);
+    $("hosts-metric-tx-rate").textContent = `↑ ${formatSpeed(s.total_tx_bps || 0)} agora`;
+    $("hosts-metric-total-bytes").textContent = formatBytes(s.total_bytes || 0);
+
+    const topHost = (tr.ranking || [])[0];
+    $("hosts-metric-top").textContent =
+      topHost && topHost.total_bytes > 0
+        ? `Top #1: ${topHost.hostname || topHost.ip} (${topHost.share_pct}%)`
+        : "Top consumidor: aguardando tráfego";
+
+    const sinceStr = tr.since ? tr.since.replace("T", " ").slice(0, 19) + " UTC" : "início";
+    $("hosts-ranking-subtitle").innerHTML = tr.available
+      ? `Contabilizado via <code>iptables/mangle</code> (NAT + Proxy) desde <span class="mono">${escapeHtml(sinceStr)}</span>.`
+      : `Contadores <code>iptables/mangle</code> indisponíveis neste ambiente.`;
+
+    drawHostsRanking();
     drawHostsTable();
+  }
+
+  function ipToSortTuple(ip) {
+    return String(ip || "")
+      .split(".")
+      .map((n) => String(Number(n) || 0).padStart(3, "0"))
+      .join(".");
+  }
+
+  function drawHostsRanking() {
+    const container = $("hosts-ranking-list");
+    if (!container) return;
+    const mode = $("hosts-ranking-mode")?.value || "total";
+
+    const metricOf = (h) => {
+      if (mode === "rx") return Number(h.rx_bytes || 0);
+      if (mode === "tx") return Number(h.tx_bytes || 0);
+      if (mode === "speed") return Number(h.total_bps || 0);
+      return Number(h.total_bytes || 0);
+    };
+
+    const sorted = [...state.hosts].sort((a, b) => {
+      const diff = metricOf(b) - metricOf(a);
+      if (diff !== 0) return diff;
+      return Number(b.total_bytes || 0) - Number(a.total_bytes || 0);
+    });
+
+    const top = sorted.slice(0, 10);
+    if (!top.length) {
+      container.innerHTML = `<div class="empty-state">Nenhum host descoberto ainda. Conecte dispositivos na LAN/VLAN ou clique em "Verificar Hosts (Ping)".</div>`;
+      return;
+    }
+
+    const maxVal = Math.max(...top.map(metricOf), 1);
+    const totalSum = top.reduce((acc, h) => acc + metricOf(h), 0);
+
+    container.innerHTML = top
+      .map((h, idx) => {
+        const rank = idx + 1;
+        const val = metricOf(h);
+        const rxVal = mode === "speed" ? Number(h.rx_bps || 0) : Number(h.rx_bytes || 0);
+        const txVal = mode === "speed" ? Number(h.tx_bps || 0) : Number(h.tx_bytes || 0);
+
+        let rxPct = 0;
+        let txPct = 0;
+        if (val > 0) {
+          if (mode === "rx") {
+            rxPct = Math.max(2, (rxVal / maxVal) * 100);
+          } else if (mode === "tx") {
+            txPct = Math.max(2, (txVal / maxVal) * 100);
+          } else {
+            const totalBarPct = Math.max(2, (val / maxVal) * 100);
+            const sumDir = rxVal + txVal || 1;
+            rxPct = (rxVal / sumDir) * totalBarPct;
+            txPct = (txVal / sumDir) * totalBarPct;
+          }
+        }
+
+        const pctShare = totalSum > 0 ? ((val / totalSum) * 100).toFixed(1) : "0.0";
+        const rankClass = rank <= 3 ? `rank-${rank}` : "";
+        const stBadge =
+          h.status === "online"
+            ? `<span class="badge badge-accept">ON</span>`
+            : `<span class="badge badge-neutral">${escapeHtml((h.status || "OFF").toUpperCase())}</span>`;
+        const blkBadge = h.blocked ? `<span class="badge badge-drop">BLOQUEADO</span>` : "";
+
+        const primaryDisplay = mode === "speed" ? formatSpeed(val) : formatBytes(val);
+        const liveSpeedHint =
+          mode === "speed"
+            ? `Acumulado: ${formatBytes(h.total_bytes)}`
+            : h.total_bps > 0
+            ? `↓ ${formatSpeed(h.rx_bps)} · ↑ ${formatSpeed(h.tx_bps)}`
+            : `${pctShare}% do Top`;
+
+        return `
+        <div class="ranking-row">
+          <span class="rank-pos mono ${rankClass}">#${rank}</span>
+          <div class="rank-host">
+            <div class="rank-host-name">${escapeHtml(h.hostname || h.ip)} ${blkBadge}</div>
+            <div class="rank-host-sub mono">
+              ${stBadge}
+              <span>${escapeHtml(h.ip)}</span>
+              <span>· ${escapeHtml(h.zone_role || "LAN")}</span>
+            </div>
+          </div>
+          <div class="rank-bar-wrap">
+            <div class="rank-bar-track" title="Download: ${escapeHtml(formatBytes(h.rx_bytes))} | Upload: ${escapeHtml(formatBytes(h.tx_bytes))}">
+              <div class="rank-bar-rx" style="width:${rxPct.toFixed(2)}%"></div>
+              <div class="rank-bar-tx" style="width:${txPct.toFixed(2)}%"></div>
+            </div>
+            <div class="rank-bar-meta mono">
+              <span class="traffic-rx">↓ ${escapeHtml(mode === "speed" ? formatSpeed(h.rx_bps) : formatBytes(h.rx_bytes))}</span>
+              <span class="traffic-tx">↑ ${escapeHtml(mode === "speed" ? formatSpeed(h.tx_bps) : formatBytes(h.tx_bytes))}</span>
+            </div>
+          </div>
+          <div class="rank-totals">
+            <div class="rank-total-main">
+              <strong class="mono">${escapeHtml(primaryDisplay)}</strong>
+              <span class="rank-share mono">${escapeHtml(liveSpeedHint)}</span>
+            </div>
+            ${
+              h.blocked
+                ? `<button class="btn btn-success btn-xs" data-unblock-host="${escapeHtml(h.ip)}">Desbloquear</button>`
+                : `<button class="btn btn-danger-outline btn-xs" data-block-host="${escapeHtml(h.ip)}">Bloquear</button>`
+            }
+          </div>
+        </div>`;
+      })
+      .join("");
   }
 
   function drawHostsTable() {
     const q = ($("hosts-search")?.value || "").trim().toLowerCase();
     const filter = $("hosts-filter")?.value || "all";
+    const sortBy = $("hosts-sort")?.value || "total";
     const tbody = $("hosts-tbody");
 
     const filtered = state.hosts.filter((h) => {
       if (filter === "online" && h.status !== "online") return false;
+      if (filter === "traffic" && Number(h.total_bytes || 0) <= 0) return false;
       if (filter === "dhcp" && h.origin !== "dhcp") return false;
       if (filter === "reserved" && !h.reserved) return false;
       if (filter === "blocked" && !h.blocked) return false;
@@ -758,8 +925,21 @@
       return hay.includes(q);
     });
 
+    filtered.sort((a, b) => {
+      if (sortBy === "speed") return (b.total_bps || 0) - (a.total_bps || 0) || (b.total_bytes || 0) - (a.total_bytes || 0);
+      if (sortBy === "rx") return (b.rx_bytes || 0) - (a.rx_bytes || 0);
+      if (sortBy === "tx") return (b.tx_bytes || 0) - (a.tx_bytes || 0);
+      if (sortBy === "ip") return ipToSortTuple(a.ip).localeCompare(ipToSortTuple(b.ip));
+      if (sortBy === "status") {
+        const rank = (s) => (s === "online" ? 0 : s === "stale" ? 1 : 2);
+        return rank(a.status) - rank(b.status) || (b.total_bytes || 0) - (a.total_bytes || 0);
+      }
+      // Default: total consumption desc, then IP asc
+      return (b.total_bytes || 0) - (a.total_bytes || 0) || ipToSortTuple(a.ip).localeCompare(ipToSortTuple(b.ip));
+    });
+
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhum host encontrado para os filtros selecionados.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-state">Nenhum host encontrado para os filtros selecionados.</td></tr>`;
       return;
     }
 
@@ -774,10 +954,12 @@
         const lat = h.latency_ms != null ? ` · ${h.latency_ms} ms` : "";
         const originLabel =
           h.origin === "dhcp"
-            ? `DHCP${h.lease_expires ? ` (${h.lease_expires === "Permanente" ? "Perm." : h.lease_expires.slice(11, 19) + " UTC"})` : ""}`
+            ? `DHCP${h.lease_expires ? ` (${h.lease_expires === "Permanente" ? "Perm." : h.lease_expires.slice(11, 19)})` : ""}`
             : h.origin === "reservation"
-            ? "Reserva Estática"
-            : `Estático (ARP ${h.arp_state})`;
+            ? "Reserva"
+            : h.origin === "traffic"
+            ? "Histórico"
+            : `ARP ${h.arp_state}`;
         const hostBadges = [
           h.reserved ? `<span class="badge badge-nat">FIXO</span>` : "",
           h.blocked ? `<span class="badge badge-drop">BLOQUEADO (${h.blocked_packets} pkts)</span>` : "",
@@ -792,10 +974,32 @@
             <div><strong>${escapeHtml(h.hostname || "—")}</strong> ${hostBadges}</div>
             ${h.comment ? `<span class="rule-comment">${escapeHtml(h.comment)}</span>` : ""}
           </td>
-          <td class="mono"><strong>${escapeHtml(h.ip)}</strong></td>
-          <td class="mono">${escapeHtml(h.mac || "—")}</td>
-          <td class="mono"><span class="badge badge-neutral">${escapeHtml(h.zone_role)}</span> ${escapeHtml(h.interface || "")}</td>
-          <td class="mono list-row-sub">${escapeHtml(originLabel)}</td>
+          <td class="mono">
+            <div><strong>${escapeHtml(h.ip)}</strong></div>
+            <div class="list-row-sub">${escapeHtml(h.mac || "sem MAC")}</div>
+          </td>
+          <td class="mono">
+            <div><span class="badge badge-neutral">${escapeHtml(h.zone_role)}</span> ${escapeHtml(h.interface || "")}</div>
+            <div class="list-row-sub">${escapeHtml(originLabel)}</div>
+          </td>
+          <td class="mono">
+            <div class="traffic-cell">
+              <strong class="traffic-rx">↓ ${escapeHtml(formatBytes(h.rx_bytes))}</strong>
+              <span class="traffic-rate ${h.rx_bps > 0 ? "active" : ""}">${escapeHtml(formatSpeed(h.rx_bps))}</span>
+            </div>
+          </td>
+          <td class="mono">
+            <div class="traffic-cell">
+              <strong class="traffic-tx">↑ ${escapeHtml(formatBytes(h.tx_bytes))}</strong>
+              <span class="traffic-rate ${h.tx_bps > 0 ? "active" : ""}">${escapeHtml(formatSpeed(h.tx_bps))}</span>
+            </div>
+          </td>
+          <td class="mono">
+            <div class="traffic-cell">
+              <strong>${escapeHtml(formatBytes(h.total_bytes))}</strong>
+              <span class="traffic-rate">${escapeHtml(Number(h.share_pct || 0).toFixed(1))}%</span>
+            </div>
+          </td>
           <td>
             <div class="row-actions">
               ${
@@ -2001,6 +2205,24 @@
     // Host Monitor events
     $("hosts-search").addEventListener("input", drawHostsTable);
     $("hosts-filter").addEventListener("change", drawHostsTable);
+    $("hosts-sort").addEventListener("change", drawHostsTable);
+    $("hosts-ranking-mode").addEventListener("change", drawHostsRanking);
+    $("hosts-live-toggle").addEventListener("change", () => {
+      syncHostsPolling();
+      if ($("hosts-live-toggle").checked) {
+        renderHostsView().catch(() => {});
+      }
+    });
+    $("btn-hosts-reset-traffic").addEventListener("click", async () => {
+      if (!confirm("Zerar os contadores acumulados de Download e Upload de todos os hosts?")) return;
+      try {
+        await api("/api/hosts/traffic/reset", { method: "POST" });
+        await renderHostsView();
+        toast("Contadores de consumo zerados.", "info");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
     $("btn-hosts-scan").addEventListener("click", async () => {
       const btn = $("btn-hosts-scan");
       btn.disabled = true;
