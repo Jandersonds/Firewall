@@ -830,7 +830,7 @@ class IptablesManager:
             {
                 "id": "nat_router",
                 "name": "Roteador / Firewall de Borda (WAN ↔ LAN)",
-                "category": "Gateway / GNS3",
+                "category": "Gateway / Borda",
                 "description": (
                     "Configura MASQUERADE na interface WAN, ativa IP Forwarding, libera saída "
                     "da LAN para WAN e retorno stateful (ESTABLISHED,RELATED), definindo FORWARD=DROP."

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Instalador completo do FW (Servidor Web IPTables) para VM Debian / Ubuntu
-# (GNS3 QEMU, Proxmox, VirtualBox, VMware ou servidor bare-metal)
+# Instalador completo do FW (Servidor Web IPTables) para Debian / Ubuntu
+# (servidor físico bare-metal ou máquina virtual)
 #
 # Uso:
 #   sudo bash install.sh
@@ -29,7 +29,7 @@ FW_PASS="${FIREWALL_PASSWORD:-firewall123}"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "============================================================"
-echo "  FW — Instalador VM Debian (IPTables Web)"
+echo "  FW — Instalador Debian (IPTables Web)"
 echo "============================================================"
 
 # 1. Instalar pacotes necessários via apt

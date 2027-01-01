@@ -56,7 +56,7 @@ def create_app(
     app = FastAPI(
         title="FW",
         version="2.0.0",
-        description="Servidor web completo de gerenciamento de firewall iptables para VM Debian (GNS3 QEMU & rede real).",
+        description="Servidor web completo de gerenciamento de firewall iptables para Debian Linux.",
     )
 
     app.state.settings = cfg

@@ -1,38 +1,33 @@
-# FW — Servidor Web IPTables (Debian · GNS3)
+# FW — Firewall Web IPTables para Debian
 
-Servidor web completo e aberto para gerenciamento de firewall **IPTables** em **Debian Linux**, projetado para rodar em **VM no GNS3 (QEMU)** e atuar como **host de firewall/gateway real da rede** (Proxmox, VirtualBox, VMware ou bare-metal) com serviço `systemd` e persistência automática no boot.
-
----
-
-## Funcionalidades
-
-- **Gerenciamento de 4 Portas & Zonas (`WAN1`, `WAN2`, `LAN`, `LAN_BACKUP`)**:
-  - **Auto-detecção** das 4 placas de rede da VM ou atribuição manual de qual interface será **WAN 1**, **WAN 2**, **LAN** e **LAN Backup** direto no painel web.
-  - Configuração de **DHCP** ou **IP Estático (CIDR)** + Gateway e Métrica persistida em `/etc/network/interfaces.d/99-fw-zones` e `/etc/fw/interfaces.json`.
-  - Geração automática de **NAT (`MASQUERADE`) nas 2 WANs** e regras stateful `FORWARD` para **LAN** e **LAN Backup** (com controle de comunicação entre LAN e Backup LAN).
-  - **Failover Automático Dual-WAN (`WAN1 → WAN2`)**: monitora a conectividade dos links via `ping` e alterna a rota padrão automaticamente em caso de queda (com opção de retorno automático / failback).
-- **Tabelas completas do IPTables**: gerenciamento completo de `filter`, `nat` e `mangle`, políticas padrão (`ACCEPT`/`DROP`), chains customizadas, reordenação de regras e contadores de pacotes/bytes em tempo real.
-- **Assistente de NAT & Port Forwarding**:
-  - **DNAT (Port Forwarding)** em `nat/PREROUTING` com criação automática da regra correspondente em `filter/FORWARD`.
-  - **MASQUERADE (WAN ↔ LAN)** com ativação automática de `net.ipv4.ip_forward` e regras stateful de saída/retorno.
-- **Proteção Anti-Lockout e Modo Seguro (Auto-Rollback)**:
-  - Ao alterar `INPUT` para `DROP`, protege automaticamente `lo`, `ESTABLISHED,RELATED` e a porta do painel web.
-  - No **Modo Seguro**, alterações críticas iniciam um contador regressivo (padrão 60s): se você perder acesso e não confirmar, o firewall reverte automaticamente para o estado anterior.
-- **Templates de Segurança (1 clique)**:
-  - Hardening Base (`INPUT=DROP` + anti-lockout), Anti-SYN Flood, Anti-Port Scan, Roteador NAT de Borda (`WAN ↔ LAN`) e Reset Aberto.
-- **Rede, Rotas e Diagnóstico**:
-  - Interfaces de rede (`ip addr`), tabela de rotas IPv4 com criação/remoção de rotas estáticas, controle de `net.ipv4.ip_forward`, tabela de conexões ativas (`conntrack`) e logs de pacotes do kernel (`-j LOG` via `journalctl -k` / `dmesg`).
-- **Persistência, Snapshots e Editor Raw**:
-  - Regras salvas em `/etc/fw/rules.v4` e restauradas automaticamente no boot via `systemd`.
-  - Snapshots nomeados, download `.v4` e validação prévia com `iptables-restore --test`.
-- **Autenticação e Auditoria**:
-  - Login com cookie HMAC-SHA256 / Bearer token e histórico completo de alterações em `/etc/fw/audit.jsonl`.
+Servidor web completo e aberto para gerenciamento de firewall **IPTables** em **Debian Linux** (servidor físico ou máquina virtual), com suporte nativo a **4 placas de rede (2 WANs com failover automático + LAN + LAN Backup)**, serviço `systemd` e persistência automática no boot.
 
 ---
 
-## Instalação Rápida na VM Debian (GNS3 QEMU ou Servidor Real)
+## Requisitos de Placas de Rede no Servidor
 
-Dentro da VM **Debian 12/13** (ou Ubuntu) com **4 placas de rede**, execute:
+Antes de instalar, garanta que o servidor Debian possua **4 interfaces de rede** (ou ajuste no painel para usar apenas as placas disponíveis):
+
+| Papel no Painel | Função | Modo Padrão | Exemplo de IP / Métrica |
+| :--- | :--- | :--- | :--- |
+| **`WAN1`** | Link de Internet Principal | DHCP ou Estático | Métrica `100` (prioritário) |
+| **`WAN2`** | Link de Internet Secundário (Failover) | DHCP ou Estático | Métrica `200` (contingência) |
+| **`LAN`** | Rede Interna Principal | Estático | `10.10.20.1/24` |
+| **`LAN_BACKUP`** | Rede Interna de Backup / Gerência | Estático | `10.10.30.1/24` |
+
+Para verificar quais placas de rede o Debian reconheceu antes ou depois da instalação:
+
+```bash
+ip -br link
+```
+
+> Não importa se o seu servidor chama as placas de `eth0..eth3`, `ens3..ens6`, `enp1s0..enp4s0` ou `eno1..eno4`: o painel web permite **auto-detectar** ou **escolher manualmente** qual placa corresponde a cada papel.
+
+---
+
+## Instalação Rápida (Debian 12 / 13)
+
+Em um servidor **Debian** com acesso temporário à internet em uma das interfaces:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git
@@ -41,45 +36,71 @@ cd fw
 sudo FIREWALL_USER=admin FIREWALL_PASSWORD=sua-senha-forte bash install.sh
 ```
 
-O instalador [`install.sh`](./install.sh) realiza toda a configuração automaticamente:
+O instalador [`install.sh`](./install.sh) configura tudo automaticamente:
 1. Instala `iptables`, `conntrack`, `iproute2`, `procps`, `tcpdump`, `dnsutils`, `python3-venv`, `curl` e `git`.
-2. Desativa `ufw` ou `firewalld` (caso instalados) para evitar conflitos.
+2. Desativa `ufw` ou `firewalld` (se presentes) para evitar conflito com `iptables`.
 3. Habilita `net.ipv4.ip_forward = 1` persistentemente em `/etc/sysctl.d/99-fw.conf`.
 4. Instala o servidor web em `/opt/fw` com ambiente virtual Python isolado (`.venv`).
-5. Cria `/etc/fw/fw.env` e auto-detecta o mapeamento inicial das 4 portas em `/etc/fw/interfaces.json`.
-6. Configura, habilita e inicia o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
+5. Cria `/etc/fw/fw.env` e gera o mapeamento inicial das placas em `/etc/fw/interfaces.json` (sem derrubar sua conexão atual).
+6. Habilita e inicia o serviço `systemd` **`fw.service`** com restauração automática de `/etc/fw/rules.v4` no boot.
 
-Acesse o console web pelo navegador em:
+---
+
+## Configurando as 4 Placas pelo Painel Web
+
+Abra no navegador:
+
 ```text
-http://<IP_DA_VM>:8080
+http://<IP_DO_SERVIDOR>:8080
 ```
 
+1. Faça login com o usuário e senha definidos na instalação (`admin` / padrão `firewall123`).
+2. Acesse **Portas & Zonas** no menu lateral.
+3. Clique em **Auto-Detectar Portas** ou atribua manualmente cada placa de rede a **`WAN1`**, **`WAN2`**, **`LAN`** e **`LAN_BACKUP`**.
+4. Defina **DHCP** ou **IP Estático (CIDR)** + Gateway e Métrica para cada interface.
+5. Mantenha marcadas as opções para:
+   - Persistir em `/etc/network/interfaces.d/99-fw-zones` e aplicar os IPs/rotas imediatamente;
+   - Gerar automaticamente **NAT (`MASQUERADE`) em `WAN1` e `WAN2`** e regras stateful **`FORWARD`** para `LAN` e `LAN_BACKUP`.
+6. (Opcional) Ative **Failover Automático Dual-WAN (`WAN1 → WAN2`)** para alternar o link automaticamente em caso de queda.
+7. Clique em **Salvar e Aplicar Portas** e depois em **Salvar Regras** no topo para persistir em `/etc/fw/rules.v4`.
+
 ---
 
-## Guia Completo para GNS3 (VM QEMU com 4 Portas: 2 WAN · LAN · Backup LAN)
+## Funcionalidades Completas
 
-Consulte [`gns3/GNS3_VM_SETUP.md`](./gns3/GNS3_VM_SETUP.md) para:
-- Criar a VM Debian no GNS3 QEMU com 4 interfaces VirtIO (`ens3` WAN1, `ens4` WAN2, `ens5` LAN, `ens6` LAN Backup).
-- Configurar as 4 portas (DHCP/Estático) e o **Failover Dual-WAN** diretamente pelo painel web.
-- Usar provisionamento automático via `cloud-init` com [`gns3/user-data.yaml`](./gns3/user-data.yaml).
+- **Portas & Zonas (4 Interfaces)**: auto-detecção ou seleção manual de placas, DHCP/Estático, `interfaces.d`, NAT Dual-WAN automático e Failover `WAN1 → WAN2` com failback.
+- **Regras IPTables (`filter`, `nat`, `mangle`)**: criação com prévia ao vivo do comando, reordenação, chains customizadas, políticas padrão (`ACCEPT`/`DROP`) e contadores de pacotes/bytes.
+- **NAT & Port Forwarding**: assistentes dedicados para DNAT (`PREROUTING` + `FORWARD`) e `MASQUERADE`.
+- **Proteção Anti-Lockout e Modo Seguro (Auto-Rollback)**: protege `lo`, `ESTABLISHED,RELATED` e a porta do painel web, e reverte alterações críticas automaticamente em 60s se não forem confirmadas.
+- **Templates de Segurança**: Hardening Base, Anti-SYN Flood, Anti-Port Scan, Roteador NAT e Reset Aberto.
+- **Rede & Diagnóstico**: interfaces (`ip addr`), rotas estáticas IPv4, toggle de `net.ipv4.ip_forward`, conexões ativas (`conntrack`) e logs de pacotes do kernel (`-j LOG` via `journalctl -k` / `dmesg`).
+- **Backup, Snapshots e Auditoria**: persistência no boot (`/etc/fw/rules.v4`), snapshots nomeados, editor raw com validação `iptables-restore --test` e log completo de ações.
 
 ---
 
-## Configuração (`/etc/fw/fw.env`)
+## Administração no Terminal Debian
 
-| Variável | Padrão | Descrição |
+```bash
+# Status e logs do serviço
+sudo systemctl status fw
+sudo journalctl -u fw -f
+
+# Editar porta, usuário ou senha e reiniciar
+sudo nano /etc/fw/fw.env
+sudo systemctl restart fw
+
+# Atualizar preservando senha, interfaces e regras salvas
+cd ~/fw && git pull && sudo bash install.sh
+```
+
+| Variável (`/etc/fw/fw.env`) | Padrão | Descrição |
 | :--- | :--- | :--- |
 | `FIREWALL_HOST` | `0.0.0.0` | Endereço de escuta do servidor web |
 | `FIREWALL_PORT` | `8080` | Porta HTTP do painel web |
 | `FIREWALL_USER` | `admin` | Usuário administrador |
-| `FIREWALL_PASSWORD` | `firewall123` | Senha do administrador (altere na instalação) |
-| `FIREWALL_DATA_DIR` | `/etc/fw` | Diretório de `rules.v4`, snapshots e auditoria |
+| `FIREWALL_PASSWORD` | `firewall123` | Senha do administrador |
+| `FIREWALL_DATA_DIR` | `/etc/fw` | Diretório de `rules.v4`, `interfaces.json`, snapshots e auditoria |
 | `FIREWALL_ROLLBACK_TIMEOUT` | `60` | Segundos até rollback automático no Modo Seguro |
-
-Após editar `/etc/fw/fw.env`, reinicie o serviço:
-```bash
-sudo systemctl restart fw
-```
 
 ---
 
@@ -87,15 +108,12 @@ sudo systemctl restart fw
 
 ```text
 fw/
-├── install.sh                 # Instalador completo para VM Debian
+├── install.sh                 # Instalador completo para Debian
 ├── systemd/
 │   └── fw.service             # Serviço systemd + restore no boot
-├── gns3/
-│   ├── GNS3_VM_SETUP.md       # Guia passo a passo VM Debian no GNS3 QEMU
-│   └── user-data.yaml         # Provisionamento cloud-init opcional
 ├── web/
 │   ├── requirements.txt
-│   ├── app/                   # Backend FastAPI + motor IPTables
+│   ├── app/                   # Backend FastAPI, motor IPTables e Dual-WAN
 │   └── static/                # Interface Web (HTML/CSS/JS)
 └── tests/
     └── test_firewall_api.py   # Testes automatizados (pytest)

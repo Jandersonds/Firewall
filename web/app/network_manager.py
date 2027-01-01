@@ -160,7 +160,7 @@ class NetworkManager:
             return {
                 "available": False,
                 "source": "conntrack",
-                "error": "Tabela conntrack indisponível neste namespace/kernel (normal em ambientes sandbox; ativa em GNS3/hosts Linux com nf_conntrack_netlink).",
+                "error": "Tabela conntrack indisponível neste namespace/kernel (ativa em servidores Debian/Linux com módulo nf_conntrack_netlink).",
                 "entries": [],
                 "total": 0,
             }
