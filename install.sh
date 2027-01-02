@@ -288,21 +288,21 @@ set -euo pipefail
 CS_PORT="${CROWDSEC_LAPI_PORT:-8088}"
 CHANGED=0
 if [ -f /etc/crowdsec/config.yaml ] && grep -Eq 'listen_uri:[[:space:]]*["'\'']?(127\.0\.0\.1|0\.0\.0\.0|localhost):8080["'\'']?' /etc/crowdsec/config.yaml; then
-  sed -i -E "s|(listen_uri:[[:space:]]*[\"']?)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080([\"']?)|\1localhost:${CS_PORT}\3|" /etc/crowdsec/config.yaml
+  sed -i -E "s#(listen_uri:[[:space:]]*[\"']?)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080([\"']?)#\1localhost:${CS_PORT}\3#" /etc/crowdsec/config.yaml
   CHANGED=1
 fi
 if [ -f /etc/crowdsec/local_api_credentials.yaml ] && grep -Eq 'url:[[:space:]]*["'\'']?https?://(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?["'\'']?' /etc/crowdsec/local_api_credentials.yaml; then
-  sed -i -E "s|(url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)|\1localhost:${CS_PORT}\3|" /etc/crowdsec/local_api_credentials.yaml
+  sed -i -E "s#(url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)#\1localhost:${CS_PORT}\3#" /etc/crowdsec/local_api_credentials.yaml
   CHANGED=1
 fi
 BOUNCER_CFG="/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
 if [ -f "${BOUNCER_CFG}" ] && grep -Eq 'api_url:[[:space:]]*["'\'']?https?://(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?["'\'']?' "${BOUNCER_CFG}"; then
-  sed -i -E "s|(api_url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)|\1localhost:${CS_PORT}/\3|" "${BOUNCER_CFG}"
+  sed -i -E "s#(api_url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)#\1localhost:${CS_PORT}/\3#" "${BOUNCER_CFG}"
   CHANGED=1
 fi
 # Substitui localhost por 127.0.0.1 de forma segura sem backreference adjacente a dígito
 if [ "${CHANGED}" -eq 1 ]; then
-  sed -i -E "s|localhost:${CS_PORT}|127.0.0.1:${CS_PORT}|g" /etc/crowdsec/config.yaml /etc/crowdsec/local_api_credentials.yaml "${BOUNCER_CFG}" 2>/dev/null || true
+  sed -i -E "s#localhost:${CS_PORT}#127.0.0.1:${CS_PORT}#g" /etc/crowdsec/config.yaml /etc/crowdsec/local_api_credentials.yaml "${BOUNCER_CFG}" 2>/dev/null || true
 fi
 if [ "${CHANGED}" -eq 1 ]; then
   echo "      [FW] CrowdSec LAPI movida de :8080 para 127.0.0.1:${CS_PORT} (evita conflito com o painel FW)."
