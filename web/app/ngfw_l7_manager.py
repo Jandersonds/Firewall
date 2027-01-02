@@ -245,6 +245,10 @@ class NgfwL7Manager:
         self._lock = threading.RLock()
 
     def _run(self, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -334,6 +338,25 @@ class NgfwL7Manager:
         self.dnsbl_dir.mkdir(parents=True, exist_ok=True)
         local_copy = self.dnsbl_dir / "98-fw-dnsbl.conf"
         local_copy.write_text(rendered, encoding="utf-8")
+
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                res = eng.call(
+                    "write_dnsmasq_dropin",
+                    {
+                        "filename": "98-fw-dnsbl.conf",
+                        "content": rendered if cfg.get("enabled") else "",
+                        "delete_if_empty": True,
+                        "validate_syntax": bool(cfg.get("enabled")),
+                        "restart_service": True,
+                    },
+                )
+                notes.extend(res.get("notes") or [])
+                return notes
+            except Exception as exc:
+                notes.append(f"Aviso ao gravar DNSBL via fw-engine: {exc}")
+                return notes
 
         if Path("/etc/dnsmasq.d").exists():
             try:

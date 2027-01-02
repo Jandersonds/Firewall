@@ -31,6 +31,16 @@ class Settings:
     tls_key_file: Path = None  # type: ignore[assignment]
     login_max_attempts: int = 5
     login_lockout_seconds: int = 300
+    engine_socket_path: Path = Path("/run/fw/engine.sock")
+    engine_mode: str = "auto"  # auto | rpc | direct
+    metrics_token: str = ""
+    metrics_allowed_cidrs: tuple[str, ...] = (
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    )
 
     def __post_init__(self) -> None:
         if self.admin_auth_file is None:
@@ -39,6 +49,14 @@ class Settings:
             object.__setattr__(self, "tls_cert_file", self.data_dir / "panel-tls.crt")
         if self.tls_key_file is None:
             object.__setattr__(self, "tls_key_file", self.data_dir / "panel-tls.key")
+
+    def resolve_engine_mode(self) -> str:
+        mode = (self.engine_mode or "auto").strip().lower()
+        if mode in ("rpc", "direct"):
+            return mode
+        if self.engine_socket_path.exists() or os.geteuid() != 0:
+            return "rpc"
+        return "direct"
 
 
 def _load_or_create_secret(data_dir: Path) -> str:
@@ -55,7 +73,7 @@ def _load_or_create_secret(data_dir: Path) -> str:
                 return stored
         generated = secrets.token_hex(32)
         secret_file.write_text(generated, encoding="utf-8")
-        os.chmod(secret_file, 0o600)
+        os.chmod(secret_file, 0o640)
         return generated
     except OSError:
         return secrets.token_hex(32)
@@ -66,6 +84,13 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if not raw:
         return default
     return raw in ("1", "true", "yes", "on")
+
+
+def _parse_cidrs(raw: str) -> tuple[str, ...]:
+    items = tuple(x.strip() for x in (raw or "").split(",") if x.strip())
+    if items:
+        return items
+    return ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 
 
 def load_settings() -> Settings:
@@ -101,4 +126,8 @@ def load_settings() -> Settings:
         tls_key_file=Path(os.getenv("FIREWALL_TLS_KEY", str(data_dir / "panel-tls.key"))),
         login_max_attempts=max(3, int(os.getenv("FIREWALL_LOGIN_MAX_ATTEMPTS", "5"))),
         login_lockout_seconds=max(30, int(os.getenv("FIREWALL_LOGIN_LOCKOUT_SECONDS", "300"))),
+        engine_socket_path=Path(os.getenv("FW_ENGINE_SOCKET", "/run/fw/engine.sock")),
+        engine_mode=os.getenv("FW_ENGINE_MODE", "auto"),
+        metrics_token=os.getenv("FIREWALL_METRICS_TOKEN", "").strip(),
+        metrics_allowed_cidrs=_parse_cidrs(os.getenv("FIREWALL_METRICS_ALLOWED_CIDRS", "")),
     )

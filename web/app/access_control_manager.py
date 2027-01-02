@@ -57,6 +57,10 @@ class AccessControlManager:
         self._expiry_thread: Optional[threading.Thread] = None
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(
                 args,
@@ -555,6 +559,27 @@ class AccessControlManager:
             return notes
 
         content, blocked_count = self.render_dns_filter_config(cfg)
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                self.dhcp.sync_wpad_from_proxy()
+            except Exception:
+                pass
+            try:
+                res = eng.call(
+                    "write_dnsmasq_dropin",
+                    {
+                        "filename": "98-fw-dns-filter.conf",
+                        "content": content,
+                        "ensure_conf_dir": True,
+                        "validate_syntax": True,
+                        "restart_service": True,
+                    },
+                )
+                notes.extend(res.get("notes") or [])
+                return notes
+            except Exception as exc:
+                raise AccessControlError(f"Falha ao aplicar filtro DNS via fw-engine: {exc}") from exc
         try:
             self.dns_filter_conf.parent.mkdir(parents=True, exist_ok=True)
             self.dns_filter_conf.write_text(content, encoding="utf-8")

@@ -404,6 +404,10 @@ class DhcpHostManager:
         return self.traffic.sample(ips)
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(
                 args,
@@ -672,6 +676,23 @@ class DhcpHostManager:
             return {"notes": notes, "firewall_commands": fw_cmds}
 
         content = self.render_dnsmasq_config(cfg)
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                res = eng.call(
+                    "write_dnsmasq_dropin",
+                    {
+                        "filename": "99-fw-dhcp.conf",
+                        "content": content,
+                        "ensure_conf_dir": True,
+                        "validate_syntax": True,
+                        "restart_service": True,
+                    },
+                )
+                notes.extend(res.get("notes") or [])
+                return {"notes": notes, "firewall_commands": fw_cmds}
+            except Exception as exc:
+                raise DhcpError(f"Falha ao gravar/aplicar DHCP via fw-engine: {exc}") from exc
         try:
             self.conf_file.parent.mkdir(parents=True, exist_ok=True)
             self.leases_file.parent.mkdir(parents=True, exist_ok=True)

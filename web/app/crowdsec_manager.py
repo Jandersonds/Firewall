@@ -108,6 +108,10 @@ class CrowdSecManager:
         self._lock = threading.RLock()
 
     def _run(self, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -200,7 +204,14 @@ class CrowdSecManager:
             self.acquis_preview_file.parent.mkdir(parents=True, exist_ok=True)
             self.acquis_preview_file.write_text(yaml_text, encoding="utf-8")
             notes: list[str] = []
-            if Path("/etc/crowdsec/acquis.d").exists():
+            eng = getattr(self.firewall, "engine_client", None)
+            if eng is not None:
+                try:
+                    eng.call("write_crowdsec_acquis", {"content": yaml_text, "restart_service": False})
+                    notes.append("acquis.d/fw-ngfw.yaml atualizado via fw-engine.")
+                except Exception as exc:
+                    notes.append(f"Aviso acquis.d via fw-engine: {exc}")
+            elif Path("/etc/crowdsec/acquis.d").exists():
                 try:
                     self.acquis_system_file.write_text(yaml_text, encoding="utf-8")
                     notes.append("acquis.d/fw-ngfw.yaml atualizado.")

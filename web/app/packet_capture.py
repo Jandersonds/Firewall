@@ -148,7 +148,27 @@ def build_bpf_filter(req: PacketCaptureRequest) -> list[str]:
     return [expr]
 
 
-def run_packet_capture(req: PacketCaptureRequest) -> dict[str, Any]:
+def run_packet_capture(
+    req: PacketCaptureRequest,
+    engine_client: Any = None,
+    actor: str = "system",
+) -> dict[str, Any]:
+    if engine_client is not None:
+        return dict(
+            engine_client.call(
+                "run_packet_capture",
+                {
+                    "interface": req.interface,
+                    "protocol": req.protocol,
+                    "host": req.host,
+                    "port": req.port,
+                    "count": int(req.count),
+                    "timeout_seconds": int(req.timeout_seconds),
+                },
+                actor=actor,
+                timeout=max(20.0, float(req.timeout_seconds) + 8.0),
+            )
+        )
     tcpdump_bin = shutil.which("tcpdump")
     if not tcpdump_bin:
         return {

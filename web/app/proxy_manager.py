@@ -226,6 +226,10 @@ class ProxyManager:
         stdin_text: Optional[str] = None,
         timeout: int = 10,
     ) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, stdin_text=stdin_text, timeout=timeout)
         try:
             return subprocess.run(
                 args,
@@ -1114,14 +1118,22 @@ class ProxyManager:
             return {"notes": notes, "firewall_commands": fw_cmds}
 
         content = self.render_squid_config(cfg, identities=identities)
-        try:
-            self.squid_conf_file.parent.mkdir(parents=True, exist_ok=True)
-            backup = self.squid_conf_file.with_suffix(".conf.orig")
-            if self.squid_conf_file.exists() and not backup.exists():
-                shutil.copy2(self.squid_conf_file, backup)
-            self.squid_conf_file.write_text(content, encoding="utf-8")
-        except OSError as exc:
-            raise ProxyError(f"Falha ao gravar {self.squid_conf_file}: {exc}") from exc
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                eng.call("write_squid_config", {"content": content, "validate_syntax": True})
+                notes.append("squid.conf validado e gravado via fw-engine.")
+            except Exception as exc:
+                raise ProxyError(f"Falha ao gravar/validar squid.conf via fw-engine: {exc}") from exc
+        else:
+            try:
+                self.squid_conf_file.parent.mkdir(parents=True, exist_ok=True)
+                backup = self.squid_conf_file.with_suffix(".conf.orig")
+                if self.squid_conf_file.exists() and not backup.exists():
+                    shutil.copy2(self.squid_conf_file, backup)
+                self.squid_conf_file.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                raise ProxyError(f"Falha ao gravar {self.squid_conf_file}: {exc}") from exc
 
         # Validate syntax with squid -k parse
         check = self._run(["squid", "-k", "parse", "-f", str(self.squid_conf_file)], timeout=12)

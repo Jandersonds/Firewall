@@ -18,10 +18,14 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/fw"
 DATA_DIR="/etc/fw"
+LOG_DIR="/var/log/fw"
+RUN_DIR="/run/fw"
 ENV_FILE="${DATA_DIR}/fw.env"
 SYSCTL_FILE="/etc/sysctl.d/99-fw.conf"
 RESTORE_HELPER="/usr/local/bin/fw-restore.sh"
-SERVICE_DEST="/etc/systemd/system/fw.service"
+ENGINE_SERVICE_DEST="/etc/systemd/system/fw-engine.service"
+WEB_SERVICE_DEST="/etc/systemd/system/fw-web.service"
+TMPFILES_DEST="/etc/tmpfiles.d/fw.conf"
 
 FW_HOST="${FIREWALL_HOST:-0.0.0.0}"
 FW_PORT="${FIREWALL_PORT:-8080}"
@@ -31,7 +35,7 @@ FW_PASS="${FIREWALL_PASSWORD:-firewall123}"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "============================================================"
-echo "  FW v8.0 — Instalador Debian (NGFW nftables Nativo)"
+echo "  FW v8.0 — Instalador Debian (nftables + Split-Privilege)"
 echo "============================================================"
 
 # 1. Instalar pacotes necessários via apt
@@ -189,8 +193,21 @@ fi
 "${INSTALL_DIR}/.venv/bin/pip" install --quiet --upgrade pip
 "${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/requirements.txt"
 
-# 5. Criar arquivo de configuração (preserva credenciais existentes em atualizações)
-echo "[5/6] Configurando variáveis em ${ENV_FILE}..."
+# 5. Criar usuário de sistema sem privilégios (fw-ui), configurar permissões e migrar senha para PBKDF2
+echo "[5/6] Configurando usuário fw-ui, permissões e ${ENV_FILE}..."
+if ! getent group fw-ui >/dev/null 2>&1; then
+  groupadd --system fw-ui
+fi
+if ! id -u fw-ui >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin -g fw-ui fw-ui
+fi
+
+mkdir -p "${LOG_DIR}" "${RUN_DIR}" "${DATA_DIR}/snapshots" "${DATA_DIR}/proxy_lists" "${DATA_DIR}/ips_feeds" "${DATA_DIR}/ids" "${DATA_DIR}/dnsbl" "${DATA_DIR}/crowdsec" "${DATA_DIR}/zeek"
+chown fw-ui:fw-ui "${LOG_DIR}"
+chmod 750 "${LOG_DIR}"
+chown root:fw-ui "${RUN_DIR}"
+chmod 750 "${RUN_DIR}"
+
 if [ ! -f "${ENV_FILE}" ]; then
   cat > "${ENV_FILE}" <<EOF
 FIREWALL_HOST=${FW_HOST}
@@ -200,14 +217,33 @@ FIREWALL_PASSWORD=${FW_PASS}
 FIREWALL_DATA_DIR=${DATA_DIR}
 FIREWALL_ROLLBACK_TIMEOUT=60
 FIREWALL_TLS=0
+FW_ENGINE_SOCKET=${RUN_DIR}/engine.sock
 EOF
-  chmod 600 "${ENV_FILE}"
-  echo "      Arquivo criado com usuário '${FW_USER}' na porta ${FW_PORT}."
+  echo "      Arquivo criado com usuário '${FW_USER}' na porta ${FW_PORT} (senha será migrada para PBKDF2)."
 else
-  echo "      ${ENV_FILE} já existe — credenciais preservadas."
+  echo "      ${ENV_FILE} já existe — configurações preservadas."
+  if ! grep -q '^FW_ENGINE_SOCKET=' "${ENV_FILE}"; then
+    echo "FW_ENGINE_SOCKET=${RUN_DIR}/engine.sock" >> "${ENV_FILE}"
+  fi
 fi
 
-# Script auxiliar executado no boot antes do servidor web para carregar atomicamente rules.nft
+# Migra FIREWALL_PASSWORD -> hash PBKDF2 em /etc/fw/admin_auth.json (0640 root:fw-ui) e remove senha em texto plano do fw.env
+"${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, "/opt/fw")
+from app.config import load_settings
+from app.auth import bootstrap_admin_auth_from_env
+
+cfg = load_settings()
+migrated = bootstrap_admin_auth_from_env(cfg, Path("/etc/fw/fw.env"))
+if migrated:
+    print("      Hash PBKDF2 inicial gerado em /etc/fw/admin_auth.json (0640 root:fw-ui) e FIREWALL_PASSWORD removido de fw.env.")
+else:
+    print("      Credencial PBKDF2 existente preservada em /etc/fw/admin_auth.json (FIREWALL_PASSWORD limpo de fw.env).")
+PYEOF
+
+# Script auxiliar executado no boot pelo fw-engine (root) antes de abrir o socket RPC
 cat > "${RESTORE_HELPER}" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -221,9 +257,9 @@ else
   /opt/fw/.venv/bin/python -c "import sys; sys.path.insert(0, '/opt/fw'); from app.config import load_settings; from app.network_manager import NetworkManager; from app.nftables_manager import NftablesManager; cfg = load_settings(); NftablesManager(cfg, NetworkManager(cfg)).ensure_base_tables()" || true
 fi
 EOF
-chmod +x "${RESTORE_HELPER}"
+chmod 750 "${RESTORE_HELPER}"
 
-# Launcher que suporta HTTPS opcional (FIREWALL_TLS=1 em /etc/fw/fw.env)
+# Launcher da camada web (fw-web roda como fw-ui com suporte a HTTPS opcional)
 cat > /usr/local/bin/fw-start.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -241,12 +277,8 @@ if [ "${TLS_ENABLED}" = "1" ] || [ "${TLS_ENABLED}" = "true" ]; then
 fi
 exec /opt/fw/.venv/bin/uvicorn app.main:app --host "${HOST}" --port "${PORT}" "${EXTRA_ARGS[@]}"
 EOF
-chmod +x /usr/local/bin/fw-start.sh
+chmod 755 /usr/local/bin/fw-start.sh
 rm -f /usr/local/bin/fw-install-snort3.sh
-
-# Diretórios NGFW (App-ID/DNSBL, CrowdSec, Zeek)
-mkdir -p /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
-chmod 755 /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
 
 # Helper opcional para instalar CrowdSec 1.8.x + bouncer NATIVO nftables (Debian 12/13)
 cat > /usr/local/bin/fw-install-crowdsec.sh <<'EOF'
@@ -260,7 +292,7 @@ apt-get install -y --no-install-recommends crowdsec crowdsec-firewall-bouncer-nf
 systemctl enable --now crowdsec crowdsec-firewall-bouncer || true
 echo "[FW] CrowdSec (bouncer nftables) pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel."
 EOF
-chmod +x /usr/local/bin/fw-install-crowdsec.sh
+chmod 750 /usr/local/bin/fw-install-crowdsec.sh
 
 # Helper opcional para instalar Zeek LTS (repositório oficial OBS Debian 12/13)
 cat > /usr/local/bin/fw-install-zeek.sh <<'EOF'
@@ -277,9 +309,9 @@ apt-get update -qq
 apt-get install -y --no-install-recommends zeek-lts
 echo "[FW] Zeek instalado em /opt/zeek! Configure a interface passiva em 'NGFW 4 Camadas -> Zeek Forense'."
 EOF
-chmod +x /usr/local/bin/fw-install-zeek.sh
+chmod 750 /usr/local/bin/fw-install-zeek.sh
 
-# Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) e inicializar tabelas base nftables
+# Auto-detectar mapeamento inicial das 4 portas e inicializar tabelas base nftables (executa como root)
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true
 import sys
 sys.path.insert(0, "/opt/fw")
@@ -302,36 +334,78 @@ for p in data.get("ports", []):
     print(f"        - {p['role']:10s} -> {p.get('interface') or 'não atribuída'} ({p.get('mode')})")
 PYEOF
 
-# 6. Instalar e iniciar serviço systemd
-echo "[6/6] Instalando serviço systemd (fw.service)..."
-mkdir -p /etc/systemd/system
-cp "${SCRIPT_DIR}/systemd/fw.service" "${SERVICE_DEST}"
+# Ajustar permissões finais de /etc/fw para fw-ui (preservando chaves privadas sensíveis)
+chown -R fw-ui:fw-ui "${DATA_DIR}"
+chmod 750 "${DATA_DIR}"
+find "${DATA_DIR}" -maxdepth 1 -type d -exec chmod 750 {} +
+[ -f "${ENV_FILE}" ] && chown root:fw-ui "${ENV_FILE}" && chmod 640 "${ENV_FILE}"
+[ -f "${DATA_DIR}/admin_auth.json" ] && chown root:fw-ui "${DATA_DIR}/admin_auth.json" && chmod 640 "${DATA_DIR}/admin_auth.json"
+[ -f "${DATA_DIR}/.secret" ] && chown fw-ui:fw-ui "${DATA_DIR}/.secret" && chmod 640 "${DATA_DIR}/.secret"
+[ -f "${DATA_DIR}/panel-tls.key" ] && chown root:fw-ui "${DATA_DIR}/panel-tls.key" && chmod 640 "${DATA_DIR}/panel-tls.key"
+[ -f "${DATA_DIR}/squid-sni.pem" ] && chown root:proxy "${DATA_DIR}/squid-sni.pem" 2>/dev/null || true
+[ -f "${DATA_DIR}/squid-sni.pem" ] && chmod 640 "${DATA_DIR}/squid-sni.pem" 2>/dev/null || true
+chown -R root:fw-ui "${INSTALL_DIR}" 2>/dev/null || true
+find "${INSTALL_DIR}" -type d -exec chmod 755 {} + 2>/dev/null || true
+
+# Leitura somente dos logs necessários pelo fw-ui (sem adicioná-lo ao grupo proxy que acessa squid-sni.pem)
+if command -v setfacl >/dev/null 2>&1; then
+  [ -d /var/log/suricata ] && setfacl -m u:fw-ui:rx /var/log/suricata 2>/dev/null || true
+  [ -f /var/log/suricata/eve.json ] && setfacl -m u:fw-ui:r /var/log/suricata/eve.json 2>/dev/null || true
+  [ -d /var/log/squid ] && setfacl -m u:fw-ui:rx /var/log/squid 2>/dev/null || true
+  [ -f /var/log/squid/access.log ] && setfacl -m u:fw-ui:r /var/log/squid/access.log 2>/dev/null || true
+  [ -d /opt/zeek/logs/current ] && setfacl -R -m u:fw-ui:rX /opt/zeek/logs/current 2>/dev/null || true
+else
+  [ -d /var/log/suricata ] && chmod 755 /var/log/suricata 2>/dev/null || true
+  [ -f /var/log/suricata/eve.json ] && chmod 644 /var/log/suricata/eve.json 2>/dev/null || true
+fi
+
+# 6. Instalar tmpfiles.d e ambos os serviços systemd endurecidos (fw-engine + fw-web)
+echo "[6/6] Instalando serviços systemd endurecidos (fw-engine.service + fw-web.service)..."
+mkdir -p /etc/systemd/system /etc/tmpfiles.d
+cp "${SCRIPT_DIR}/systemd/fw-tmpfiles.conf" "${TMPFILES_DEST}"
+cp "${SCRIPT_DIR}/systemd/fw-engine.service" "${ENGINE_SERVICE_DEST}"
+cp "${SCRIPT_DIR}/systemd/fw-web.service" "${WEB_SERVICE_DEST}"
 
 if [ -d /run/systemd/system ]; then
+  systemd-tmpfiles --create "${TMPFILES_DEST}" >/dev/null 2>&1 || true
+  # Migração segura: desativa o serviço monolítico legado fw.service caso exista
+  if systemctl list-unit-files fw.service >/dev/null 2>&1; then
+    systemctl stop fw.service >/dev/null 2>&1 || true
+    systemctl disable fw.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/fw.service
+    echo "      Serviço legado fw.service removido em favor de fw-engine + fw-web."
+  fi
   systemctl daemon-reload
-  systemctl enable fw.service
-  systemctl restart fw.service
+  systemctl enable fw-engine.service fw-web.service
+  systemctl restart fw-engine.service
   sleep 2
-  systemctl --no-pager --lines=5 status fw.service || true
+  systemctl restart fw-web.service
+  sleep 2
+  systemctl --no-pager --lines=4 status fw-engine.service || true
+  systemctl --no-pager --lines=4 status fw-web.service || true
 else
   echo "      [AVISO] systemd não detectado neste ambiente."
-  echo "      Para iniciar manualmente: ${INSTALL_DIR}/.venv/bin/uvicorn app.main:app --app-dir ${INSTALL_DIR} --host ${FW_HOST} --port ${FW_PORT}"
+  echo "      Engine: ${INSTALL_DIR}/.venv/bin/python -m app.engine_daemon"
+  echo "      Web   : FW_ENGINE_MODE=rpc ${INSTALL_DIR}/.venv/bin/uvicorn app.main:app --app-dir ${INSTALL_DIR} --host ${FW_HOST} --port ${FW_PORT}"
 fi
 
 echo ""
 echo "============================================================"
-echo "  Instalação FW v8.0 (nftables) concluída com sucesso!"
+echo "  Instalação FW v8.0 (Fase 2 — Split-Privilege) concluída!"
 echo "============================================================"
-echo "  Serviço : systemctl status fw"
-echo "  Logs    : journalctl -u fw -f"
-echo "  Config  : ${ENV_FILE}"
+echo "  Engine  : systemctl status fw-engine   (root, /run/fw/engine.sock 0660 root:fw-ui)"
+echo "  Web UI  : systemctl status fw-web      (fw-ui, ProtectSystem=strict, 0 caps)"
+echo "  Logs    : journalctl -u fw-engine -u fw-web -f"
+echo "  Config  : ${ENV_FILE} (0640 root:fw-ui, sem senha em texto plano)"
+echo "  Auth    : ${DATA_DIR}/admin_auth.json (PBKDF2-SHA256, 0640 root:fw-ui)"
 echo "  Regras  : ${DATA_DIR}/rules.nft"
+echo "  Métricas: http://<IP_DA_VM>:${FW_PORT}/metrics (Prometheus)"
 echo "  Versão  : $(nft --version 2>&1 || true)"
 echo ""
 echo "  Acesse o painel web em um dos IPs desta VM:"
 ip -4 -o addr show scope global 2>/dev/null | awk -v port="${FW_PORT}" '{split($4,a,"/"); printf "    -> http://%s:%s\n", a[1], port}' || echo "    -> http://<IP_DA_VM>:${FW_PORT}"
 echo ""
 if [ "${FW_PASS}" = "firewall123" ]; then
-  echo "  [AVISO] Altere a senha padrão editando ${ENV_FILE} e rodando:"
-  echo "          sudo systemctl restart fw"
+  echo "  [AVISO] Se ainda estiver usando a senha inicial 'firewall123', altere-a em:"
+  echo "          Painel Web -> Segurança & Senha (grava PBKDF2 em /etc/fw/admin_auth.json)."
 fi

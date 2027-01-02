@@ -123,6 +123,10 @@ class VpnManager:
         self._lock = threading.RLock()
 
     def _run(self, args: list[str], stdin_text: Optional[str] = None, timeout: int = 12) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, stdin_text=stdin_text, timeout=timeout)
         try:
             return subprocess.run(
                 args,

@@ -1,0 +1,30 @@
+[Unit]
+Description=FW v8.0 — Privileged Control Engine Daemon (nftables / RPC / Ring-Buffer)
+After=network-online.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=fw-ui
+WorkingDirectory=/opt/fw
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="FW_ENGINE_MODE=direct"
+Environment="FW_ENGINE_SOCKET=/run/fw/engine.sock"
+EnvironmentFile=-/etc/fw/fw.env
+RuntimeDirectory=fw
+RuntimeDirectoryMode=0750
+ExecStartPre=/usr/local/bin/fw-restore.sh
+ExecStart=/opt/fw/.venv/bin/python -m app.engine_daemon
+Restart=always
+RestartSec=2
+
+# Hardening — apenas as capabilities estritamente necessárias ao motor privileged
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_KILL CAP_DAC_OVERRIDE
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

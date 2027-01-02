@@ -22,8 +22,9 @@ class NetworkError(RuntimeError):
 
 
 class NetworkManager:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, engine_client: Any = None):
         self.settings = settings
+        self.engine_client = engine_client
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
         try:
@@ -49,6 +50,12 @@ class NetworkManager:
             return False
 
     def set_ip_forward(self, enabled: bool) -> bool:
+        if self.engine_client is not None:
+            try:
+                res = self.engine_client.call("set_ip_forward", {"enabled": bool(enabled)})
+                return bool((res or {}).get("ip_forward"))
+            except Exception as exc:
+                raise NetworkError(str(exc)) from exc
         value = "1" if enabled else "0"
         try:
             IP_FORWARD_PATH.write_text(value + "\n", encoding="utf-8")
@@ -64,6 +71,11 @@ class NetworkManager:
             return self.get_ip_forward()
 
     def get_interfaces(self) -> list[dict[str, Any]]:
+        if self.engine_client is not None:
+            try:
+                return list(self.engine_client.call("list_interfaces"))
+            except Exception as exc:
+                raise NetworkError(str(exc)) from exc
         res = self._run([self.settings.ip_bin, "-j", "addr", "show"])
         if res.returncode != 0:
             raise NetworkError(res.stderr.strip() or "Falha ao listar interfaces de rede.")
@@ -97,6 +109,11 @@ class NetworkManager:
         return interfaces
 
     def get_routes(self) -> list[dict[str, Any]]:
+        if self.engine_client is not None:
+            try:
+                return list(self.engine_client.call("list_routes"))
+            except Exception as exc:
+                raise NetworkError(str(exc)) from exc
         res = self._run([self.settings.ip_bin, "-j", "route", "show"])
         if res.returncode != 0:
             raise NetworkError(res.stderr.strip() or "Falha ao listar rotas.")
@@ -121,6 +138,15 @@ class NetworkManager:
         return routes
 
     def add_route(self, route: StaticRouteCreate) -> None:
+        if self.engine_client is not None:
+            try:
+                self.engine_client.call(
+                    "manage_route",
+                    {"op": "replace", "destination": route.destination, "gateway": route.gateway, "device": route.device},
+                )
+                return
+            except Exception as exc:
+                raise NetworkError(str(exc)) from exc
         cmd = [self.settings.ip_bin, "route", "replace", route.destination]
         if route.gateway:
             cmd.extend(["via", route.gateway])
@@ -131,6 +157,15 @@ class NetworkManager:
             raise NetworkError(res.stderr.strip() or "Falha ao adicionar rota estática.")
 
     def delete_route(self, destination: str, gateway: str | None = None, device: str | None = None) -> None:
+        if self.engine_client is not None:
+            try:
+                self.engine_client.call(
+                    "manage_route",
+                    {"op": "delete", "destination": destination, "gateway": gateway, "device": device},
+                )
+                return
+            except Exception as exc:
+                raise NetworkError(str(exc)) from exc
         cmd = [self.settings.ip_bin, "route", "del", destination]
         if gateway:
             cmd.extend(["via", gateway])
@@ -142,6 +177,17 @@ class NetworkManager:
 
     def get_connections(self, limit: int = 150) -> dict[str, Any]:
         """Return active conntrack entries if available, gracefully degrading otherwise."""
+        if self.engine_client is not None:
+            try:
+                return dict(self.engine_client.call("list_conntrack", {"limit": int(limit)}))
+            except Exception as exc:
+                return {
+                    "available": False,
+                    "source": "fw-engine",
+                    "error": str(exc),
+                    "entries": [],
+                    "total": 0,
+                }
         res = self._run([self.settings.conntrack_bin, "-L"], timeout=6)
         if res.returncode != 0:
             # Fallback: try /proc/net/nf_conntrack
@@ -224,7 +270,12 @@ class NetworkManager:
         return entries
 
     def get_kernel_logs(self, limit: int = 120) -> dict[str, Any]:
-        """Read recent iptables -j LOG packet entries from journalctl -k or dmesg."""
+        """Read recent firewall LOG packet entries from journalctl -k or dmesg."""
+        if self.engine_client is not None:
+            try:
+                return dict(self.engine_client.call("get_kernel_logs", {"limit": int(limit)}))
+            except Exception as exc:
+                return {"available": False, "source": "fw-engine", "error": str(exc), "entries": []}
         raw_lines: list[str] = []
         source = "journalctl"
 

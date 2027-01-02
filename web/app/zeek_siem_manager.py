@@ -161,6 +161,10 @@ class ZeekSiemManager:
         self._lock = threading.RLock()
 
     def _run(self, args: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:

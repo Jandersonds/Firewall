@@ -47,6 +47,10 @@ class VlanManager:
         self._lock = threading.RLock()
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(
                 args,
@@ -214,6 +218,22 @@ class VlanManager:
 
     def _write_debian_vlans_file(self, vlans: list[dict[str, Any]]) -> list[str]:
         notes: list[str] = []
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                res = eng.call(
+                    "apply_vlans_config",
+                    {
+                        "rendered_text": self.render_debian_vlans(vlans) if vlans else "",
+                        "load_8021q": bool(vlans),
+                        "ensure_ifaces": vlans,
+                        "remove_ifaces": [],
+                    },
+                )
+                return list(res.get("notes") or notes)
+            except Exception as exc:
+                notes.append(f"Aviso ao gravar VLANs via fw-engine: {exc}")
+                return notes
         try:
             if not vlans:
                 if DEBIAN_VLANS_DROPIN.exists():

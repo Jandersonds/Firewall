@@ -368,9 +368,10 @@ def parse_dpkg_query_output(stdout: str) -> dict[str, dict[str, str]]:
 
 
 class PackagesManager:
-    def __init__(self, settings: Settings, firewall: NftablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager, engine_client: Optional[Any] = None):
         self.settings = settings
         self.firewall = firewall
+        self._explicit_engine = engine_client
         self._lock = threading.RLock()
         self._apt_cache_checked_at: float = 0.0
         self._apt_available_map: dict[str, bool] = {}
@@ -386,6 +387,10 @@ class PackagesManager:
             "logs": deque(maxlen=400),
         }
 
+    @property
+    def _engine(self) -> Optional[Any]:
+        return self._explicit_engine if self._explicit_engine is not None else getattr(self.firewall, "engine_client", None)
+
     def _run(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
@@ -393,9 +398,19 @@ class PackagesManager:
             return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr=str(exc))
 
     def _has_apt(self) -> bool:
+        if self._engine is not None:
+            try:
+                return bool(self._engine.call("packages_status").get("has_apt"))
+            except Exception:
+                return False
         return bool(shutil.which("apt-get")) and bool(shutil.which("dpkg-query"))
 
     def _query_dpkg(self) -> dict[str, dict[str, str]]:
+        if self._engine is not None:
+            try:
+                return dict(self._engine.call("packages_status").get("dpkg") or {})
+            except Exception:
+                return {}
         if not shutil.which("dpkg-query"):
             return {}
         res = self._run(
@@ -546,6 +561,22 @@ class PackagesManager:
         }
 
     def get_job_status(self) -> dict[str, Any]:
+        if self._engine is not None:
+            try:
+                raw = self._engine.call("package_job_status", timeout=5.0)
+                return {
+                    "running": bool(raw.get("running")),
+                    "action": raw.get("action"),
+                    "targets": [raw["package"]] if raw.get("package") else [],
+                    "started_at": raw.get("started_at"),
+                    "finished_at": raw.get("finished_at"),
+                    "exit_code": 0 if raw.get("ok") is True else (1 if raw.get("ok") is False else None),
+                    "progress_pct": 100 if raw.get("ok") is True else (50 if raw.get("running") else 0),
+                    "message": "Em andamento via fw-engine…" if raw.get("running") else ("Concluído" if raw.get("ok") else "Ocioso"),
+                    "logs": list(raw.get("log") or []),
+                }
+            except Exception as exc:
+                return {"running": False, "action": None, "targets": [], "started_at": None, "finished_at": None, "exit_code": 1, "progress_pct": 0, "message": str(exc), "logs": []}
         with self._lock:
             return {
                 "running": bool(self._job["running"]),
@@ -629,6 +660,12 @@ class PackagesManager:
         meta = PACKAGE_MAP.get(name)
         if not meta:
             raise PackagesError(f"Pacote '{name}' não faz parte do catálogo permitido do firewall.")
+        if self._engine is not None:
+            try:
+                self._engine.call("package_install", {"package": name}, actor=actor, timeout=15.0)
+                return self.get_job_status()
+            except Exception as exc:
+                raise PackagesError(str(exc)) from exc
         if not self._has_apt():
             raise PackagesError("Gerenciador apt-get/dpkg indisponível neste ambiente.")
         if meta.get("requires_sse42") and not detect_cpu_sse42():
@@ -644,7 +681,7 @@ class PackagesManager:
                 )
         cmds = [
             ("Atualizando índice apt…", ["apt-get", "update", "-qq"]),
-            (f"Instalando {name}…", ["apt-get", "install", "-y", "--no-install-recommends", name]),
+            (f"Instalando {name}…", ["apt-get", "install", "-y", "--no-install-recommends", "--", name]),
         ]
         return self._start_job("install", [name], f"Instalando {name}…", cmds, actor)
 
@@ -654,10 +691,16 @@ class PackagesManager:
             raise PackagesError(f"Pacote '{name}' não faz parte do catálogo permitido do firewall.")
         if meta.get("essential"):
             raise PackagesError(f"O pacote '{name}' é essencial para o funcionamento do firewall e não pode ser removido pelo painel.")
+        if self._engine is not None:
+            try:
+                self._engine.call("package_remove", {"package": name}, actor=actor, timeout=15.0)
+                return self.get_job_status()
+            except Exception as exc:
+                raise PackagesError(str(exc)) from exc
         if not self._has_apt():
             raise PackagesError("Gerenciador apt-get/dpkg indisponível neste ambiente.")
         cmds = [
-            (f"Removendo {name}…", ["apt-get", "remove", "-y", name]),
+            (f"Removendo {name}…", ["apt-get", "remove", "-y", "--", name]),
         ]
         return self._start_job("remove", [name], f"Removendo {name}…", cmds, actor)
 

@@ -77,7 +77,9 @@ from .models import (
     ZonesApplyRequest,
 )
 from .crowdsec_manager import CrowdSecError, CrowdSecManager
+from .engine_client import EngineClient
 from .ids_engine_manager import IdsEngineError, IdsEngineManager, export_alerts_csv
+from .metrics_exporter import PROMETHEUS_CONTENT_TYPE, is_metrics_authorized, render_prometheus_metrics
 from .network_manager import NetworkError, NetworkManager
 from .ngfw_l7_manager import NgfwL7Error, NgfwL7Manager
 from .objects_manager import ObjectsError, ObjectsManager
@@ -111,16 +113,21 @@ def create_app(
     qos_manager: Optional[QosManager] = None,
     vpn_manager: Optional[VpnManager] = None,
     system_monitor: Optional[SystemMonitor] = None,
+    engine_client: Optional[EngineClient] = None,
 ) -> FastAPI:
     injected_fw = nftables_manager or iptables_manager
     cfg = settings or load_settings()
-    net = network_manager or NetworkManager(cfg)
-    fw = injected_fw or NftablesManager(cfg, net)
+    resolved_mode = "rpc" if engine_client is not None else ("direct" if injected_fw is not None else cfg.resolve_engine_mode())
+    eng: Optional[EngineClient] = engine_client
+    if eng is None and injected_fw is None and resolved_mode == "rpc":
+        eng = EngineClient(cfg.engine_socket_path)
+    net = network_manager or NetworkManager(cfg, engine_client=eng)
+    fw = injected_fw or NftablesManager(cfg, net, engine_client=eng)
     zones = zones_manager or ZonesManager(cfg, net, fw)
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
     proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans, dhcp_manager=dhcp)
-    traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
+    traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans, engine_client=eng)
     access_control = access_control_manager or AccessControlManager(cfg, net, fw, zones, vlans, dhcp, proxy)
     proxy.access_control = access_control
     vpn = vpn_manager or VpnManager(cfg, fw, zones)
@@ -132,6 +139,7 @@ def create_app(
         access_control_manager=access_control,
         vpn_manager=vpn,
         traffic_monitor=traffic,
+        engine_client=eng,
     )
     ips = ips_manager or IpsManager(cfg, net, fw, zones, alert_callback=sys_mon.dispatch_alert)
     ids_engines = IdsEngineManager(cfg, fw, zones_manager=zones, ips_manager=ips, alert_callback=sys_mon.dispatch_alert)
@@ -142,7 +150,7 @@ def create_app(
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
     objects_mgr = ObjectsManager(cfg, fw)
-    packages_mgr = PackagesManager(cfg, fw)
+    packages_mgr = PackagesManager(cfg, fw, engine_client=eng)
     zones.alert_callback = sys_mon.dispatch_alert
     login_throttle = LoginThrottle(
         max_attempts=cfg.login_max_attempts,
@@ -154,10 +162,12 @@ def create_app(
     app = FastAPI(
         title="FW",
         version="8.0.0",
-        description="Appliance NGFW Enterprise de Alta Performance (Fase 1: nftables inet atômico IPv4/IPv6 + sets O(1), Suricata 7, L7/DNSBL, CrowdSec, Zeek & SIEM).",
+        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Fase 2: nftables inet atômico + separação de privilégios fw-engine/fw-web + Ring-Buffer + Prometheus /metrics).",
     )
 
     app.state.settings = cfg
+    app.state.engine_client = eng
+    app.state.engine_mode = resolved_mode
     app.state.objects = objects_mgr
     app.state.packages = packages_mgr
     app.state.ids_engines = ids_engines
@@ -187,13 +197,14 @@ def create_app(
     except Exception:
         pass
 
-    # Start lightweight background telemetry & portal expiry watchers (production instances)
-    if dhcp_manager is None and injected_fw is None:
+    # Start lightweight background telemetry & portal expiry watchers (only in direct mode;
+    # in rpc mode the privileged fw-engine owns Ring-Buffer sampling, SQLite flush & Watchdog)
+    if dhcp_manager is None and injected_fw is None and eng is None:
         try:
             dhcp.start_traffic_monitor(interval=5)
         except Exception:
             pass
-    if traffic_monitor is None and network_manager is None:
+    if traffic_monitor is None and network_manager is None and eng is None:
         try:
             traffic.start()
         except Exception:
@@ -221,7 +232,7 @@ def create_app(
             ips.start_background_tasks()
         except Exception:
             pass
-    if system_monitor is None and injected_fw is None:
+    if system_monitor is None and injected_fw is None and eng is None:
         try:
             sys_mon.start()
         except Exception:
@@ -243,7 +254,7 @@ def create_app(
                 if origin_host and req_netloc and origin_host != req_netloc:
                     return PlainTextResponse("Origem cross-site bloqueada.", status_code=403)
 
-        if not path.startswith(("/api/", "/static/", "/portal", "/wpad.dat", "/proxy.pac")):
+        if not path.startswith(("/api/", "/static/", "/portal", "/wpad.dat", "/proxy.pac", "/metrics")):
             req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
             if req_host and req_host != "testserver":
                 ac_cfg = access_control.load_config()
@@ -335,7 +346,15 @@ def create_app(
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "version": "3.0.0", "hostname": net.get_hostname()}
+        engine_up = True if eng is None else eng.is_available()
+        return {
+            "status": "ok",
+            "version": "3.0.0",
+            "fw_version": "8.0.0",
+            "engine_mode": resolved_mode,
+            "engine_up": engine_up,
+            "hostname": net.get_hostname(),
+        }
 
     # --- Authentication & Hardening ---
 
@@ -1196,7 +1215,7 @@ def create_app(
     @app.post("/api/diagnostics/capture")
     def capture_packets(body: PacketCaptureRequest, user: str = require_user):
         fw.log_audit(user, "packet_capture", f"Captura em {body.interface} ({body.protocol}, {body.count} pkts)")
-        return run_packet_capture(body)
+        return run_packet_capture(body, engine_client=eng, actor=user)
 
     # --- v4.0: Security Posture Score & Aggregated Control Center ---
 
@@ -1593,6 +1612,87 @@ def create_app(
             return {"ok": True, "set": set_name, "element": element}
         except (NftablesError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v8.0 Phase 2: Engine RPC Status & Native Prometheus Exporter ---
+
+    @app.get("/api/engine/status")
+    def engine_status(user: str = require_user):
+        if eng is None:
+            return {
+                "mode": resolved_mode,
+                "connected": True,
+                "socket": str(cfg.engine_socket_path),
+                "ping": {"status": "direct"},
+                "watchdog_events": [],
+            }
+        try:
+            ping = eng.ping(timeout=3.0)
+            wd = eng.call("get_watchdog_events", {"limit": 20}, timeout=3.0)
+            return {
+                "mode": resolved_mode,
+                "connected": True,
+                "socket": str(cfg.engine_socket_path),
+                "ping": ping,
+                "watchdog_events": (wd or {}).get("events", []),
+            }
+        except Exception as exc:
+            return {
+                "mode": resolved_mode,
+                "connected": False,
+                "socket": str(cfg.engine_socket_path),
+                "error": str(exc),
+                "watchdog_events": [],
+            }
+
+    @app.get("/metrics")
+    def prometheus_metrics(request: Request):
+        if not is_metrics_authorized(request, cfg):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Acesso negado ao exporter /metrics (use Bearer token ou rede de gerência).",
+            )
+        engine_up = True
+        snapshot: dict = {}
+        if eng is not None:
+            try:
+                snapshot = dict(eng.call("get_telemetry_snapshot", {"window_seconds": 60}, timeout=4.0))
+            except Exception:
+                engine_up = False
+                snapshot = {}
+        else:
+            # Direct/test fallback assembled from in-process managers
+            try:
+                h = sys_mon.get_health()
+                tdata = traffic.get_dashboard_data(window_seconds=60)
+                ifaces_list = [
+                    {
+                        "name": i.get("name"),
+                        "role": i.get("role") or "UNASSIGNED",
+                        "status": i.get("status"),
+                        "rx_bytes": (i.get("stats") or {}).get("rx_bytes_total", 0),
+                        "tx_bytes": (i.get("stats") or {}).get("tx_bytes_total", 0),
+                        "rx_packets": (i.get("stats") or {}).get("rx_packets_total", 0),
+                        "tx_packets": (i.get("stats") or {}).get("tx_packets_total", 0),
+                        "rx_bps": (i.get("current") or {}).get("rx_bps", 0),
+                        "tx_bps": (i.get("current") or {}).get("tx_bps", 0),
+                    }
+                    for i in (tdata.get("interfaces") or [])
+                ]
+                fw_ov = fw.get_overview()
+                snapshot = {
+                    "health": h,
+                    "interfaces": ifaces_list,
+                    "nft_sets": [
+                        {"name": s.get("name"), "table": "filter", "count": int(s.get("count") or 0)}
+                        for s in (fw_ov.get("sets") or [])
+                    ],
+                    "services": h.get("services") or [],
+                }
+            except Exception:
+                snapshot = {}
+
+        body = render_prometheus_metrics(snapshot, engine_up=engine_up)
+        return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
 
     return app
 

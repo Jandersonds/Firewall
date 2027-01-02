@@ -85,6 +85,10 @@ class ZonesManager:
     # --- Helpers ---
 
     def _run(self, args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(
                 args,
@@ -245,6 +249,15 @@ class ZonesManager:
     def _write_debian_network_config(self, ports: list[ZonePortConfig]) -> list[str]:
         notes: list[str] = []
         content = self.render_debian_interfaces(ports)
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                res = eng.call("apply_zones_config", {"rendered_text": content})
+                notes.append(f"Configuração persistida via fw-engine em {res.get('written', DEBIAN_ZONES_DROPIN)}")
+                return notes
+            except Exception as exc:
+                notes.append(f"Aviso ao gravar zonas via fw-engine: {exc}")
+                return notes
         try:
             DEBIAN_ZONES_DROPIN.parent.mkdir(parents=True, exist_ok=True)
             DEBIAN_ZONES_DROPIN.write_text(content, encoding="utf-8")

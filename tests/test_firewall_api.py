@@ -2316,3 +2316,201 @@ def test_v8_phase1_nftables_sets_inet_and_atomic_export(tmp_path: Path):
     # 5. CrowdSec status targets nftables bouncer package
     cs_st = app.state.crowdsec.get_status()
     assert cs_st["system"]["bouncer_package"] == "crowdsec-firewall-bouncer-nftables"
+
+
+# ============================================================
+# v8.0 Phase 2 Tests: Split-Privilege RPC, SO_PEERCRED, Ring-Buffer, /metrics
+# ============================================================
+
+
+def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
+    import asyncio
+    import os
+    import threading
+    from app.engine_client import EngineClient, EngineRpcError
+    from app.engine_daemon import EngineDaemon, is_peer_authorized
+    from app.engine_protocol import ALLOWED_PACKAGES, ESSENTIAL_PACKAGES, validate_rpc_request
+
+    # 1. Immutable 29-package allowlist & zero arbitrary shell actions
+    assert len(ALLOWED_PACKAGES) == 29
+    assert "nftables" in ESSENTIAL_PACKAGES
+    for forbidden_action in ("exec_cmd", "run_shell", "bash", "apt_exec"):
+        with pytest.raises(ValueError):
+            validate_rpc_request({"id": "1", "action": forbidden_action, "params": {}})
+
+    # Extra unknown params rejected (extra='forbid')
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "2", "action": "update_nft_set", "params": {"set_name": "ips_banlist", "op": "add", "element": "1.2.3.4", "shell": "id"}})
+
+    # Arbitrary package name or flags rejected
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "3", "action": "package_install", "params": {"package": "netcat-openbsd"}})
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "4", "action": "package_install", "params": {"package": "-o Dpkg::Options::=--force"}})
+
+    # Invalid systemd unit rejected
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "5", "action": "restart_service", "params": {"unit": "ssh;id"}})
+
+    # 2. SO_PEERCRED authorization logic
+    assert is_peer_authorized((123, 0, 0), {999}, {999}) is True
+    assert is_peer_authorized((124, 999, 998), {999}, {998}) is True
+    assert is_peer_authorized((125, 999, 1000), {999}, {998}) is False
+    assert is_peer_authorized((126, 1000, 998), {999}, {998}) is False
+    assert is_peer_authorized(None, {999}, {998}) is False
+
+    # 3. Real Unix Domain Socket round-trip between EngineDaemon and EngineClient
+    cfg = make_settings(tmp_path)
+    sock_path = tmp_path / "engine.sock"
+    daemon = EngineDaemon(
+        settings=cfg,
+        socket_path=sock_path,
+        allowed_uids={os.getuid()},
+        allowed_gids={os.getgid()},
+        enable_background_loops=False,
+    )
+    daemon.telemetry.sample_once(force_slow=True)
+    daemon.telemetry.flush_sqlite()
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    async def _run_srv():
+        t = asyncio.create_task(daemon.serve())
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            await asyncio.sleep(0.02)
+        ready.set()
+        return t
+
+    srv_task_holder: list = []
+
+    def _thread_main():
+        asyncio.set_event_loop(loop)
+        t = loop.run_until_complete(_run_srv())
+        srv_task_holder.append(t)
+        try:
+            loop.run_until_complete(t)
+        except asyncio.CancelledError:
+            pass
+
+    th = threading.Thread(target=_thread_main, daemon=True)
+    th.start()
+    assert ready.wait(timeout=3.0)
+
+    try:
+        client = EngineClient(sock_path, timeout=5.0)
+        ping = client.ping()
+        assert ping["status"] == "ok"
+        assert ping["phase"] == 2
+        assert ping["allowed_packages_count"] == 29
+
+        snap = client.call("get_telemetry_snapshot", {"window_seconds": 300})
+        assert snap["max_samples"] == 900
+        assert snap["samples_in_buffer"] >= 1
+        assert "health" in snap and "interfaces" in snap
+
+        hist = client.call("get_telemetry_history", {"hours": 1})
+        assert len(hist["samples"]) >= 1
+
+        # Reject essential package removal directly inside fw-engine
+        with pytest.raises(EngineRpcError):
+            client.call("package_remove", {"package": "nftables"})
+        # Reject unknown action directly inside fw-engine
+        with pytest.raises(EngineRpcError):
+            client.call("exec_shell", {"cmd": "id"})
+
+        # FastAPI wired to real RPC socket exposes /api/engine/status & /metrics
+        rpc_cfg = make_settings(tmp_path / "web")
+        object.__setattr__(rpc_cfg, "engine_socket_path", sock_path)
+        object.__setattr__(rpc_cfg, "engine_mode", "rpc")
+        object.__setattr__(rpc_cfg, "metrics_token", "prom-secret-token")
+        rpc_app = create_app(settings=rpc_cfg, engine_client=client)
+        tc = TestClient(rpc_app)
+
+        assert tc.get("/api/health").json()["engine_mode"] == "rpc"
+        assert tc.get("/api/health").json()["engine_up"] is True
+
+        # /metrics rejects missing or wrong token
+        assert tc.get("/metrics").status_code == 403
+        assert tc.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 403
+
+        r_met = tc.get("/metrics", headers={"Authorization": "Bearer prom-secret-token"})
+        assert r_met.status_code == 200
+        assert "text/plain" in r_met.headers.get("content-type", "")
+        assert "fw_engine_up 1" in r_met.text
+        assert "fw_conntrack_entries" in r_met.text
+        assert "fw_cpu_percent" in r_met.text
+        assert "fw_memory_percent" in r_met.text
+    finally:
+        if srv_task_holder:
+            loop.call_soon_threadsafe(srv_task_holder[0].cancel)
+        th.join(timeout=3.0)
+        loop.close()
+
+
+def test_v8_phase2_pbkdf2_env_strip_and_systemd_hardening(tmp_path: Path):
+    import stat
+    from app.auth import bootstrap_admin_auth_from_env, verify_credentials
+
+    env_file = tmp_path / "fw.env"
+    env_file.write_text(
+        "FIREWALL_HOST=0.0.0.0\n"
+        "FIREWALL_PORT=8080\n"
+        "FIREWALL_USER=admin\n"
+        "FIREWALL_PASSWORD=SuperSecretInitial99\n"
+        "FIREWALL_TLS=0\n",
+        encoding="utf-8",
+    )
+    cfg = make_settings(tmp_path)
+    created = bootstrap_admin_auth_from_env(cfg, env_file=env_file)
+    assert created is True
+    assert cfg.admin_auth_file.exists()
+    assert stat.S_IMODE(cfg.admin_auth_file.stat().st_mode) == 0o640
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o640
+
+    # Plaintext password stripped from fw.env while keeping other env vars
+    cleaned_env = env_file.read_text(encoding="utf-8")
+    assert "FIREWALL_PASSWORD" not in cleaned_env
+    assert "SuperSecretInitial99" not in cleaned_env
+    assert "FIREWALL_PORT=8080" in cleaned_env
+    assert verify_credentials("admin", "SuperSecretInitial99", cfg) is True
+
+    # Verify systemd hardening directives are present in repo unit files
+    root = Path(__file__).resolve().parent.parent
+    eng_unit = (root / "systemd" / "fw-engine.service").read_text(encoding="utf-8")
+    web_unit = (root / "systemd" / "fw-web.service").read_text(encoding="utf-8")
+    tmpfiles = (root / "systemd" / "fw-tmpfiles.conf").read_text(encoding="utf-8")
+
+    for req_eng in (
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "NoNewPrivileges=yes",
+        "CAP_NET_ADMIN",
+        "CAP_NET_RAW",
+        "CAP_SYS_ADMIN",
+        "CAP_KILL",
+        "CAP_DAC_OVERRIDE",
+        "app.engine_daemon",
+    ):
+        assert req_eng in eng_unit, f"Missing {req_eng} in fw-engine.service"
+
+    for req_web in (
+        "User=fw-ui",
+        "Group=fw-ui",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictSUIDSGID=yes",
+        "ReadWritePaths=/etc/fw /var/log/fw",
+        "FW_ENGINE_MODE=rpc",
+    ):
+        assert req_web in web_unit, f"Missing {req_web} in fw-web.service"
+
+    assert "/run/fw 0750 root fw-ui" in tmpfiles
+

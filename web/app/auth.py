@@ -121,8 +121,9 @@ def get_password_version(settings: Settings) -> int:
 
 
 def is_using_default_password(settings: Settings) -> bool:
-    if _load_admin_override(settings) is not None:
-        return False
+    override = _load_admin_override(settings)
+    if override is not None:
+        return bool(override.get("using_default_password", False))
     return bool(settings.using_default_password)
 
 
@@ -233,7 +234,8 @@ def change_admin_password(
         settings.admin_auth_file.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = settings.admin_auth_file.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp_path, 0o600)
+        os.chmod(tmp_path, 0o640)
+        _apply_fw_ui_group(tmp_path)
         tmp_path.replace(settings.admin_auth_file)
     except OSError as exc:
         raise AuthError(f"Falha ao salvar nova senha: {exc}") from exc
@@ -243,6 +245,81 @@ def change_admin_password(
         "pw_version": next_version,
         "updated_at": record["updated_at"],
     }
+
+
+def _apply_fw_ui_group(path: Any) -> None:
+    """When running as root, assign group fw-ui so unprivileged fw-web can read 0640 files."""
+    if os.geteuid() != 0:
+        return
+    try:
+        import grp
+
+        gid = grp.getgrnam("fw-ui").gr_gid
+        os.chown(path, 0, gid)
+    except (KeyError, OSError):
+        pass
+
+
+def bootstrap_admin_auth_from_env(settings: Settings, env_file: Optional[Any] = None) -> bool:
+    """Migrate plaintext FIREWALL_PASSWORD from fw.env into salted PBKDF2 admin_auth.json (0640) and strip it from fw.env."""
+    from pathlib import Path
+
+    env_path = Path(env_file) if env_file is not None else (settings.data_dir / "fw.env")
+    env_password: Optional[str] = None
+    env_user = settings.admin_user
+    env_lines: list[str] = []
+
+    if env_path.exists():
+        try:
+            env_lines = env_path.read_text(encoding="utf-8").splitlines()
+            for ln in env_lines:
+                stripped = ln.strip()
+                if stripped.startswith("FIREWALL_PASSWORD="):
+                    env_password = stripped.split("=", 1)[1].strip()
+                elif stripped.startswith("FIREWALL_USER="):
+                    val = stripped.split("=", 1)[1].strip()
+                    if val:
+                        env_user = val
+        except OSError:
+            pass
+
+    created = False
+    if not settings.admin_auth_file.exists():
+        pw = env_password if env_password else settings.admin_password
+        pw_hash, salt_hex = hash_password(pw)
+        record = {
+            "username": env_user,
+            "password_hash": pw_hash,
+            "salt": salt_hex,
+            "algorithm": "pbkdf2_hmac_sha256",
+            "iterations": PBKDF2_ITERATIONS,
+            "pw_version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "using_default_password": pw == "firewall123",
+        }
+        settings.admin_auth_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = settings.admin_auth_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o640)
+        _apply_fw_ui_group(tmp)
+        tmp.replace(settings.admin_auth_file)
+        created = True
+    else:
+        try:
+            os.chmod(settings.admin_auth_file, 0o640)
+            _apply_fw_ui_group(settings.admin_auth_file)
+        except OSError:
+            pass
+
+    # Strip plaintext FIREWALL_PASSWORD from fw.env once PBKDF2 hash is persisted
+    if env_path.exists() and any(ln.strip().startswith("FIREWALL_PASSWORD=") for ln in env_lines):
+        cleaned = [ln for ln in env_lines if not ln.strip().startswith("FIREWALL_PASSWORD=")]
+        tmp_env = env_path.with_suffix(".env.tmp")
+        tmp_env.write_text("\n".join(cleaned).rstrip() + "\n", encoding="utf-8")
+        os.chmod(tmp_env, 0o640)
+        _apply_fw_ui_group(tmp_env)
+        tmp_env.replace(env_path)
+    return created
 
 
 def extract_token_from_request(request: Request) -> Optional[str]:

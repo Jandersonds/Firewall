@@ -555,9 +555,10 @@ def build_nft_rule_expr(rule: RuleCreate) -> str:
 class NftablesManager:
     """Atomic nftables data-plane controller (family inet: fw_filter, fw_nat, fw_mangle)."""
 
-    def __init__(self, settings: Settings, network: NetworkManager):
+    def __init__(self, settings: Settings, network: NetworkManager, engine_client: Optional[Any] = None):
         self.settings = settings
         self.network = network
+        self.engine_client = engine_client
         self._lock = threading.RLock()
         self._rollback_lock = threading.Lock()
         self._pending_rollback: Optional[dict[str, Any]] = None
@@ -602,7 +603,17 @@ class NftablesManager:
         return res.stdout
 
     def apply_nft_script(self, script: str, dry_run: bool = False, timeout: int = 20) -> str:
-        """Apply an nftables script in a single 100% atomic kernel transaction via `nft -f -`."""
+        """Apply an nftables script in a single 100% atomic kernel transaction via `nft -f -` or fw-engine RPC."""
+        if self.engine_client is not None:
+            try:
+                res = self.engine_client.call(
+                    "apply_nft_ruleset",
+                    {"script": script, "dry_run": bool(dry_run), "timeout": int(timeout)},
+                    timeout=max(25.0, float(timeout) + 5.0),
+                )
+                return str((res or {}).get("output") or "")
+            except Exception as exc:
+                raise NftablesError(str(exc)) from exc
         args = ["-c", "-f", "-"] if dry_run else ["-f", "-"]
         return self._exec_nft(args, stdin_text=script, timeout=timeout)
 
@@ -615,6 +626,12 @@ class NftablesManager:
     build_nft_rule_expr = staticmethod(build_nft_rule_expr)
 
     def get_version(self) -> str:
+        if self.engine_client is not None:
+            try:
+                res = self.engine_client.call("get_nft_version", timeout=5.0)
+                return str((res or {}).get("version") or "nft ausente")
+            except Exception:
+                return "engine indisponível"
         try:
             res = self._run([self.settings.nft_bin, "--version"])
         except NftablesError:
@@ -631,6 +648,11 @@ class NftablesManager:
             self._bootstrapped = True
 
     def _list_table_json(self, logical_table: str) -> dict[str, Any]:
+        if self.engine_client is not None:
+            try:
+                return self.engine_client.call("list_nft_table_json", {"table": logical_table}, timeout=12.0)
+            except Exception as exc:
+                raise NftablesError(str(exc)) from exc
         tname = nft_table_name(logical_table)
         try:
             out = self._exec_nft(["-j", "list", "table", NFT_FAMILY, tname])
@@ -646,6 +668,15 @@ class NftablesManager:
             raise NftablesError(f"Saída JSON inválida do nftables: {exc}") from exc
 
     def list_chain_json(self, logical_table: str, chain: str) -> dict[str, Any]:
+        if self.engine_client is not None:
+            try:
+                return self.engine_client.call(
+                    "list_nft_chain_json",
+                    {"table": logical_table, "chain": chain},
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                raise NftablesError(str(exc)) from exc
         tname = nft_table_name(logical_table)
         out = self._exec_nft(["-j", "list", "chain", NFT_FAMILY, tname, chain])
         try:
@@ -1084,6 +1115,12 @@ class NftablesManager:
             return {"moved": True}
 
     def zero_counters(self, table: str, chain: Optional[str], actor: str) -> None:
+        if self.engine_client is not None:
+            try:
+                self.engine_client.call("reset_nft_counters", {"table": table, "chain": chain}, actor=actor)
+                return
+            except Exception as exc:
+                raise NftablesError(str(exc)) from exc
         tname = nft_table_name(table)
         with self._lock:
             if chain:
@@ -1418,10 +1455,15 @@ class NftablesManager:
         for logical in VALID_TABLES:
             tname = TABLE_MAP[logical]
             try:
-                out = self._exec_nft(["list", "table", NFT_FAMILY, tname])
-                lines.append(out.strip())
-                lines.append("")
-            except NftablesError:
+                if self.engine_client is not None:
+                    res = self.engine_client.call("list_nft_table_text", {"table": logical}, timeout=12.0)
+                    out = str((res or {}).get("text") or "")
+                else:
+                    out = self._exec_nft(["list", "table", NFT_FAMILY, tname])
+                if out.strip():
+                    lines.append(out.strip())
+                    lines.append("")
+            except Exception:
                 continue
         return "\n".join(lines).rstrip() + "\n"
 

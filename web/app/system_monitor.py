@@ -58,6 +58,7 @@ class SystemMonitor:
         access_control_manager: Optional[Any] = None,
         vpn_manager: Optional[Any] = None,
         traffic_monitor: Optional[Any] = None,
+        engine_client: Optional[Any] = None,
     ):
         self.settings = settings
         self.firewall = firewall
@@ -66,6 +67,7 @@ class SystemMonitor:
         self.access_control = access_control_manager
         self.vpn = vpn_manager
         self.traffic = traffic_monitor
+        self._explicit_engine = engine_client
 
         self.config_file = settings.data_dir / "alerts.json"
         self.db_file = settings.data_dir / "telemetry.db"
@@ -75,6 +77,10 @@ class SystemMonitor:
         self._prev_cpu: Optional[tuple[int, int]] = None
         self._alert_cooldowns: dict[str, float] = {}
         self._init_db()
+
+    @property
+    def _engine(self) -> Optional[Any]:
+        return self._explicit_engine if self._explicit_engine is not None else getattr(self.firewall, "engine_client", None)
 
     # --- SQLite setup ---
 
@@ -310,6 +316,24 @@ class SystemMonitor:
         return out
 
     def get_health(self) -> dict[str, Any]:
+        if self._engine is not None:
+            try:
+                snap = self._engine.call("get_telemetry_snapshot", {"window_seconds": 60}, timeout=4.0)
+                h = dict((snap or {}).get("health") or {})
+                svcs = (snap or {}).get("services") or {}
+                svc_list = [{"unit": k, "label": k, "state": v} for k, v in svcs.items()] if isinstance(svcs, dict) else []
+                if h:
+                    h.setdefault("temperature_c", None)
+                    h.setdefault("uptime_seconds", 0)
+                    h.setdefault("load_1m", 0.0)
+                    h.setdefault("load_5m", 0.0)
+                    h.setdefault("load_15m", 0.0)
+                    h["tls_enabled"] = self.settings.tls_enabled
+                    h["services"] = svc_list
+                    h["source"] = "fw-engine-ringbuffer"
+                    return h
+            except Exception:
+                pass
         cpu = self._read_cpu_pct()
         mem = self._read_memory()
         disk = self._read_disk()
@@ -368,6 +392,11 @@ class SystemMonitor:
 
     def get_history(self, hours: int = 24) -> dict[str, Any]:
         hours = max(1, min(168, int(hours)))
+        if self._engine is not None:
+            try:
+                return dict(self._engine.call("get_telemetry_history", {"hours": hours}, timeout=6.0))
+            except Exception:
+                pass
         cutoff = int(time.time()) - (hours * 3600)
         samples: list[dict[str, Any]] = []
         try:
@@ -593,6 +622,16 @@ class SystemMonitor:
         started = time.monotonic()
         tool = req.tool
         target = req.target
+
+        if self._engine is not None and tool in ("ping", "traceroute", "dns"):
+            try:
+                if tool == "ping":
+                    return dict(self._engine.call("run_diagnostic_ping", {"target": target, "count": int(req.count)}, timeout=25.0))
+                if tool == "traceroute":
+                    return dict(self._engine.call("run_diagnostic_traceroute", {"target": target, "max_hops": 15}, timeout=30.0))
+                return dict(self._engine.call("run_diagnostic_dns", {"target": target}, timeout=15.0))
+            except Exception as exc:
+                return {"ok": False, "tool": tool, "target": target, "output": str(exc), "elapsed_ms": int((time.monotonic() - started) * 1000)}
 
         if tool == "ping":
             cmd = ["ping", "-c", str(req.count), "-W", "2", target]

@@ -552,6 +552,10 @@ class IdsEngineManager:
         self._last_autobanned: set[str] = set()
 
     def _run(self, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+        _eng = getattr(self.firewall, 'engine_client', None)
+        if _eng is not None:
+            from .rpc_bridge import run_via_engine
+            return run_via_engine(_eng, args, timeout=timeout)
         try:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -752,7 +756,13 @@ rule-files:
         self.custom_rules_file.write_text(rules_text, encoding="utf-8")
         self.suricata_yaml_file.write_text(self.render_suricata_yaml(cfg), encoding="utf-8")
         bins = self.detect_binaries()
-        if bins["suricata_installed"] and Path("/etc/suricata").exists():
+        eng = getattr(self.firewall, "engine_client", None)
+        if eng is not None:
+            try:
+                eng.call("write_suricata_rules", {"filename": "fw-custom.rules", "content": rules_text})
+            except Exception:
+                pass
+        elif bins["suricata_installed"] and Path("/etc/suricata").exists():
             try:
                 Path("/etc/suricata/fw-custom.rules").write_text(rules_text, encoding="utf-8")
             except OSError:

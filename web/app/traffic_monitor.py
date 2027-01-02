@@ -78,6 +78,7 @@ class InterfaceTrafficMonitor:
         sys_class_net: Path = SYS_CLASS_NET,
         max_samples: int = 900,
         interval_sec: float = 2.0,
+        engine_client: Optional[Any] = None,
     ):
         self.network = network
         self.zones = zones
@@ -86,6 +87,7 @@ class InterfaceTrafficMonitor:
         self.sys_class_net = sys_class_net
         self.max_samples = max_samples
         self.interval_sec = interval_sec
+        self.engine_client = engine_client
 
         self._lock = threading.RLock()
         self._history: dict[str, deque[dict[str, Any]]] = {}
@@ -220,6 +222,12 @@ class InterfaceTrafficMonitor:
             self._last_sample_mono = now_mono
 
     def reset(self) -> None:
+        if self.engine_client is not None:
+            try:
+                self.engine_client.call("reset_traffic_history")
+                return
+            except Exception:
+                pass
         with self._lock:
             self._history.clear()
             self._prev_raw.clear()
@@ -263,9 +271,113 @@ class InterfaceTrafficMonitor:
 
         return meta
 
+    def _format_from_engine_snapshot(self, snap: dict[str, Any], window_seconds: int) -> dict[str, Any]:
+        role_meta = self._get_role_metadata()
+        iface_pts = snap.get("interface_points") or {}
+        ifaces_out: list[dict[str, Any]] = []
+        wan_rx_bps = wan_tx_bps = 0
+        wan_rx_total = wan_tx_total = 0
+
+        for item in snap.get("interfaces") or []:
+            name = str(item.get("name") or "")
+            if not name or name == "lo":
+                continue
+            rm = role_meta.get(name, {"role": item.get("role") or "NIC", "label": name, "is_wan": False, "sort_rank": 80})
+            pts = list(iface_pts.get(name) or [])
+            rx_series = [int(p.get("rx_bps") or 0) for p in pts]
+            tx_series = [int(p.get("tx_bps") or 0) for p in pts]
+            rx_bps = int(item.get("rx_bps") or 0)
+            tx_bps = int(item.get("tx_bps") or 0)
+            if rm["is_wan"]:
+                wan_rx_bps += rx_bps
+                wan_tx_bps += tx_bps
+                wan_rx_total += int(item.get("rx_bytes") or 0)
+                wan_tx_total += int(item.get("tx_bytes") or 0)
+            ifaces_out.append({
+                "name": name,
+                "role": rm["role"],
+                "label": rm["label"],
+                "is_wan": rm["is_wan"],
+                "state": str(item.get("status") or "unknown").upper(),
+                "status": str(item.get("status") or "unknown").lower(),
+                "speed_mbps": None,
+                "ipv4": [],
+                "current": {"rx_bps": rx_bps, "tx_bps": tx_bps, "total_bps": rx_bps + tx_bps, "rx_pps": 0.0, "tx_pps": 0.0, "utilization_pct": None},
+                "stats": {
+                    "avg_rx_bps": int(round(sum(rx_series) / len(rx_series))) if rx_series else 0,
+                    "avg_tx_bps": int(round(sum(tx_series) / len(tx_series))) if tx_series else 0,
+                    "peak_rx_bps": max(rx_series) if rx_series else 0,
+                    "peak_tx_bps": max(tx_series) if tx_series else 0,
+                    "rx_bytes_session": int(item.get("rx_bytes") or 0),
+                    "tx_bytes_session": int(item.get("tx_bytes") or 0),
+                    "rx_bytes_total": int(item.get("rx_bytes") or 0),
+                    "tx_bytes_total": int(item.get("tx_bytes") or 0),
+                    "rx_errors": int(item.get("rx_errors") or 0),
+                    "tx_errors": int(item.get("tx_errors") or 0),
+                    "rx_drops": int(item.get("rx_drops") or 0),
+                    "tx_drops": int(item.get("tx_drops") or 0),
+                },
+                "points": pts,
+            })
+
+        agg_points = [
+            {"ts": p.get("ts"), "rx_bps": int(p.get("wan_rx_bps") or 0), "tx_bps": int(p.get("wan_tx_bps") or 0)}
+            for p in (snap.get("points") or [])
+        ]
+        wan_rx_series = [p["rx_bps"] for p in agg_points]
+        wan_tx_series = [p["tx_bps"] for p in agg_points]
+        wan_nics = [i for i in ifaces_out if i["is_wan"]]
+        wan_status = "up" if any(n["status"] == "up" for n in wan_nics) else "down"
+
+        return {
+            "sample_interval_sec": snap.get("interval_sec", 2.0),
+            "window_seconds": window_seconds,
+            "since": snap.get("since") or self._since,
+            "source": "fw-engine-ringbuffer",
+            "summary": {
+                "wan_rx_bps": wan_rx_bps,
+                "wan_tx_bps": wan_tx_bps,
+                "wan_peak_rx_bps": max(wan_rx_series) if wan_rx_series else 0,
+                "wan_peak_tx_bps": max(wan_tx_series) if wan_tx_series else 0,
+                "wan_avg_rx_bps": int(round(sum(wan_rx_series) / len(wan_rx_series))) if wan_rx_series else 0,
+                "wan_avg_tx_bps": int(round(sum(wan_tx_series) / len(wan_tx_series))) if wan_tx_series else 0,
+                "wan_rx_bytes_session": wan_rx_total,
+                "wan_tx_bytes_session": wan_tx_total,
+                "wan_rx_bytes_total": wan_rx_total,
+                "wan_tx_bytes_total": wan_tx_total,
+                "sensors_up": sum(1 for i in ifaces_out if i["status"] == "up"),
+                "sensors_warning": 0,
+                "sensors_down": sum(1 for i in ifaces_out if i["status"] != "up"),
+                "sensors_total": len(ifaces_out),
+                "total_pps": 0.0,
+                "total_errors": sum(i["stats"]["rx_errors"] + i["stats"]["tx_errors"] for i in ifaces_out),
+                "total_drops": sum(i["stats"]["rx_drops"] + i["stats"]["tx_drops"] for i in ifaces_out),
+            },
+            "wan_aggregate": {
+                "name": "__wan_total__",
+                "role": "WAN TOTAL",
+                "label": "WAN Agregado (" + " + ".join(n["role"] for n in wan_nics) + ")" if wan_nics else "WAN Agregado",
+                "is_wan": True,
+                "state": "UP" if wan_status == "up" else "DOWN",
+                "status": wan_status,
+                "speed_mbps": None,
+                "ipv4": [],
+                "current": {"rx_bps": wan_rx_bps, "tx_bps": wan_tx_bps, "total_bps": wan_rx_bps + wan_tx_bps, "rx_pps": 0.0, "tx_pps": 0.0, "utilization_pct": None},
+                "stats": {"avg_rx_bps": 0, "avg_tx_bps": 0, "peak_rx_bps": max(wan_rx_series) if wan_rx_series else 0, "peak_tx_bps": max(wan_tx_series) if wan_tx_series else 0, "rx_bytes_session": wan_rx_total, "tx_bytes_session": wan_tx_total, "rx_bytes_total": wan_rx_total, "tx_bytes_total": wan_tx_total, "rx_errors": 0, "tx_errors": 0, "rx_drops": 0, "tx_drops": 0},
+                "points": agg_points,
+            },
+            "interfaces": ifaces_out,
+        }
+
     def get_dashboard_data(self, window_seconds: int = 300) -> dict[str, Any]:
         """Return PRTG-style telemetry for all NICs plus aggregated WAN throughput."""
         window_seconds = max(60, min(1800, int(window_seconds)))
+        if self.engine_client is not None:
+            try:
+                snap = self.engine_client.call("get_telemetry_snapshot", {"window_seconds": window_seconds}, timeout=5.0)
+                return self._format_from_engine_snapshot(snap or {}, window_seconds)
+            except Exception:
+                pass
         self.sample(force=False)
 
         live_by_name: dict[str, dict[str, Any]] = {}
