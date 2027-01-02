@@ -280,6 +280,46 @@ EOF
 chmod 755 /usr/local/bin/fw-start.sh
 rm -f /usr/local/bin/fw-install-snort3.sh
 
+# Helper reutilizável para mover a LAPI do CrowdSec da porta 8080 (conflita com o painel FW) para 127.0.0.1:8088
+CROWDSEC_FIX_PORT_SCRIPT="/usr/local/bin/fw-fix-crowdsec-port.sh"
+cat > "${CROWDSEC_FIX_PORT_SCRIPT}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CS_PORT="${CROWDSEC_LAPI_PORT:-8088}"
+CHANGED=0
+if [ -f /etc/crowdsec/config.yaml ] && grep -Eq 'listen_uri:[[:space:]]*["'\'']?(127\.0\.0\.1|0\.0\.0\.0|localhost):8080["'\'']?' /etc/crowdsec/config.yaml; then
+  sed -i -E "s|(listen_uri:[[:space:]]*[\"']?)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080([\"']?)|\1localhost:${CS_PORT}\3|" /etc/crowdsec/config.yaml
+  CHANGED=1
+fi
+if [ -f /etc/crowdsec/local_api_credentials.yaml ] && grep -Eq 'url:[[:space:]]*["'\'']?https?://(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?["'\'']?' /etc/crowdsec/local_api_credentials.yaml; then
+  sed -i -E "s|(url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)|\1localhost:${CS_PORT}\3|" /etc/crowdsec/local_api_credentials.yaml
+  CHANGED=1
+fi
+BOUNCER_CFG="/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml"
+if [ -f "${BOUNCER_CFG}" ] && grep -Eq 'api_url:[[:space:]]*["'\'']?https?://(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?["'\'']?' "${BOUNCER_CFG}"; then
+  sed -i -E "s|(api_url:[[:space:]]*[\"']?https?://)(127\.0\.0\.1|0\.0\.0\.0|localhost):8080/?([\"']?)|\1localhost:${CS_PORT}/\3|" "${BOUNCER_CFG}"
+  CHANGED=1
+fi
+# Substitui localhost por 127.0.0.1 de forma segura sem backreference adjacente a dígito
+if [ "${CHANGED}" -eq 1 ]; then
+  sed -i -E "s|localhost:${CS_PORT}|127.0.0.1:${CS_PORT}|g" /etc/crowdsec/config.yaml /etc/crowdsec/local_api_credentials.yaml "${BOUNCER_CFG}" 2>/dev/null || true
+fi
+if [ "${CHANGED}" -eq 1 ]; then
+  echo "      [FW] CrowdSec LAPI movida de :8080 para 127.0.0.1:${CS_PORT} (evita conflito com o painel FW)."
+  if [ -d /run/systemd/system ]; then
+    systemctl restart crowdsec >/dev/null 2>&1 || true
+    sleep 2
+    if systemctl list-unit-files crowdsec-firewall-bouncer.service >/dev/null 2>&1; then
+      systemctl restart crowdsec-firewall-bouncer >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+EOF
+chmod 750 "${CROWDSEC_FIX_PORT_SCRIPT}"
+if [ -f /etc/crowdsec/config.yaml ] || [ -f /etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml ]; then
+  bash "${CROWDSEC_FIX_PORT_SCRIPT}" || true
+fi
+
 # Helper opcional para instalar CrowdSec 1.8.x + bouncer NATIVO nftables (Debian 12/13)
 cat > /usr/local/bin/fw-install-crowdsec.sh <<'EOF'
 #!/usr/bin/env bash
@@ -289,8 +329,11 @@ apt-get update -qq
 apt-get install -y --no-install-recommends curl gnupg ca-certificates nftables
 curl -fsSL https://install.crowdsec.net | sh
 apt-get install -y --no-install-recommends crowdsec crowdsec-firewall-bouncer-nftables
-systemctl enable --now crowdsec crowdsec-firewall-bouncer || true
-echo "[FW] CrowdSec (bouncer nftables) pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel."
+bash /usr/local/bin/fw-fix-crowdsec-port.sh
+systemctl enable --now crowdsec || true
+sleep 2
+systemctl enable --now crowdsec-firewall-bouncer || true
+echo "[FW] CrowdSec (LAPI 127.0.0.1:8088 + bouncer nftables) pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel."
 EOF
 chmod 750 /usr/local/bin/fw-install-crowdsec.sh
 
