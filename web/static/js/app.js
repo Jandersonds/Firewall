@@ -5081,6 +5081,8 @@
           <div class="cc-card-header"><h3>Firewall, IPS &amp; Suricata</h3><button class="btn btn-ghost btn-xs" data-goto="ids">Abrir Suricata</button></div>
           <div class="cc-stat-list">
             <div class="cc-stat-row"><span>eBPF / XDP (Borda)</span><strong style="cursor:pointer" data-goto="ngfw">${data.xdp?.active ? `${data.xdp.total_drops || 0} drops (${data.xdp.drop_pps || 0} pps)` : "INATIVO"}</strong></div>
+            <div class="cc-stat-row"><span>SOAR Autônomo</span><strong style="cursor:pointer" data-goto="ngfw">${data.soar?.enabled ? `${data.soar.quarantined_count || 0} quarent. · ${data.soar.incidents_total || 0} inc.` : "INATIVO"}</strong></div>
+            <div class="cc-stat-row"><span>DPI L7 (nDPI)</span><strong style="cursor:pointer" data-goto="ngfw">${data.ndpi?.enabled ? `${data.ndpi.policies_count || 0} pol. · ${data.ndpi.detected_count || 0} protos` : (data.ndpi?.installed ? "PRONTO" : "AUSENTE")}</strong></div>
             <div class="cc-stat-row"><span>IPs Banidos</span><strong>${ips.banned_count || 0}</strong></div>
             <div class="cc-stat-row"><span>Entradas em Feeds/GeoIP</span><strong>${ips.feed_entries || 0}</strong></div>
             <div class="cc-stat-row"><span>Alertas Suricata (SIEM)</span><strong style="cursor:pointer" data-goto="ids">${idsEng.alerts_total || 0} (${idsEng.alerts_critical || 0} crít.)</strong></div>
@@ -6233,16 +6235,18 @@
   // --- FW v7.0: NGFW 4-Layer Architecture (App-ID L7, DNSBL, CrowdSec, Zeek, SIEM) ---
 
   function switchNgfwTab(tab) {
-    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem", "xdp"].includes(tab) ? tab : "l7";
+    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi"].includes(tab) ? tab : "l7";
     document.querySelectorAll("#ngfw-tabs .ids-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.ngfwTab === state.ngfwTab);
     });
-    ["l7", "crowdsec", "zeek", "siem", "xdp"].forEach((t) => {
+    ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi"].forEach((t) => {
       const pane = $(`ngfw-pane-${t}`);
       if (pane) pane.classList.toggle("hidden", t !== state.ngfwTab);
     });
     if (state.ngfwTab === "zeek") loadZeekLogs();
     if (state.ngfwTab === "xdp") loadXdpStatus();
+    if (state.ngfwTab === "soar") loadSoarStatus();
+    if (state.ngfwTab === "ndpi") loadNdpiStatus();
   }
 
   function renderNgfwLayersBar(data) {
@@ -6927,6 +6931,277 @@
     });
   }
 
+  // --- FW v8.0 Phase 4: Autonomous Local SOAR & nDPI Layer-7 DPI ---
+
+  function renderSoarPane(data) {
+    if (!data) return;
+    const cfg = data.config || {};
+    const st = data.stats || {};
+    const srcs = data.sources || {};
+    state.soarCfg = cfg;
+
+    if ($("soar-kpi-state")) $("soar-kpi-state").textContent = st.enabled ? (st.dry_run ? "DRY-RUN" : "ATIVO") : "INATIVO";
+    if ($("soar-kpi-mode")) $("soar-kpi-mode").textContent = st.dry_run ? "Modo: Simulação (não bloqueia)" : "Modo: Contenção Ativa";
+    if ($("soar-kpi-events")) $("soar-kpi-events").textContent = Number(st.events_processed || 0).toLocaleString("pt-BR");
+    if ($("soar-kpi-sources")) $("soar-kpi-sources").textContent = `EVE: ${srcs.eve_exists ? "OK" : "—"} · Zeek: ${srcs.zeek_dir_exists ? "OK" : "—"}`;
+    if ($("soar-kpi-incidents")) $("soar-kpi-incidents").textContent = Number(st.incidents_total || 0).toLocaleString("pt-BR");
+    if ($("soar-kpi-quarantine")) $("soar-kpi-quarantine").textContent = Number(st.quarantined_count || 0);
+    if ($("soar-kpi-bans")) $("soar-kpi-bans").textContent = `${st.quarantined_count || 0} quarentenas · ${st.xdp_bans_count || 0} bans XDP`;
+
+    if ($("soar-enabled")) $("soar-enabled").checked = Boolean(cfg.enabled);
+    if ($("soar-dry-run")) $("soar-dry-run").checked = cfg.dry_run !== false;
+    if ($("soar-pb-dns")) $("soar-pb-dns").checked = cfg.pb_dns_tunnel_enabled !== false;
+    if ($("soar-pb-beacon")) $("soar-pb-beacon").checked = cfg.pb_c2_beacon_enabled !== false;
+    if ($("soar-pb-exploit")) $("soar-pb-exploit").checked = cfg.pb_exploit_xdp_enabled !== false;
+    if ($("soar-pb-exfil")) $("soar-pb-exfil").checked = cfg.pb_exfil_enabled !== false;
+    if ($("soar-quarantine-ttl")) $("soar-quarantine-ttl").value = String(cfg.quarantine_ttl_minutes || 60);
+    if ($("soar-exfil-mb")) $("soar-exfil-mb").value = String(cfg.exfil_mb_threshold || 250);
+    if ($("soar-business-hours")) $("soar-business-hours").value = cfg.business_hours || "08:00-19:00";
+    if ($("soar-auto-quarantine-exfil")) $("soar-auto-quarantine-exfil").checked = Boolean(cfg.auto_quarantine_exfil);
+
+    const qBody = $("soar-quarantine-tbody");
+    const qList = data.quarantined || [];
+    if (qBody) {
+      qBody.innerHTML = qList.length
+        ? qList
+            .map(
+              (q) =>
+                `<tr><td class="mono"><strong>${escapeHtml(q.ip)}</strong></td><td>${escapeHtml(q.playbook || "")}</td><td class="mono">${escapeHtml(q.ttl || "—")}</td><td><button type="button" class="btn btn-secondary btn-xs" data-soar-release-q="${escapeHtml(q.ip)}">Liberar</button></td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-cell">Nenhum host em quarentena.</td></tr>`;
+    }
+
+    const bBody = $("soar-bans-tbody");
+    const bList = data.xdp_bans || [];
+    if (bBody) {
+      bBody.innerHTML = bList.length
+        ? bList
+            .map(
+              (b) =>
+                `<tr><td class="mono"><strong>${escapeHtml(b.ip)}</strong></td><td class="mono">${b.hits || 1}x</td><td class="mono">${escapeHtml(b.ttl || "—")}</td><td><button type="button" class="btn btn-secondary btn-xs" data-soar-release-ban="${escapeHtml(b.ip)}">Desbanir</button></td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-cell">Nenhum ban progressivo ativo.</td></tr>`;
+    }
+
+    const iBody = $("soar-incidents-tbody");
+    const iList = data.incidents || [];
+    if (iBody) {
+      iBody.innerHTML = iList.length
+        ? iList
+            .map((inc) => {
+              const t = String(inc.timestamp || "").slice(11, 19) || "—";
+              const tag = inc.simulated ? " (SIM)" : inc.dry_run ? " (DRY)" : "";
+              return `<tr><td class="mono">${escapeHtml(t)}</td><td>${escapeHtml(inc.playbook || "")}</td><td class="mono">${escapeHtml(inc.target_ip || "")}</td><td><span class="badge ${inc.severity === "critical" ? "badge-drop" : "badge-neutral"}">${escapeHtml((inc.action || "") + tag)}</span></td><td>${escapeHtml(inc.detail || "")}</td></tr>`;
+            })
+            .join("")
+        : `<tr><td colspan="5" class="empty-cell">Nenhum incidente registrado ainda.</td></tr>`;
+    }
+  }
+
+  async function loadSoarStatus() {
+    try {
+      const data = await api("/api/soar");
+      renderSoarPane(data);
+    } catch (err) {
+      toast(err.message || "Falha ao carregar SOAR.", "error");
+    }
+  }
+
+  function bindSoarEvents() {
+    $("soar-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const cur = state.soarCfg || {};
+        const body = {
+          ...cur,
+          enabled: Boolean($("soar-enabled")?.checked),
+          dry_run: Boolean($("soar-dry-run")?.checked),
+          pb_dns_tunnel_enabled: Boolean($("soar-pb-dns")?.checked),
+          pb_c2_beacon_enabled: Boolean($("soar-pb-beacon")?.checked),
+          pb_exploit_xdp_enabled: Boolean($("soar-pb-exploit")?.checked),
+          pb_exfil_enabled: Boolean($("soar-pb-exfil")?.checked),
+          quarantine_ttl_minutes: Number($("soar-quarantine-ttl")?.value || 60),
+          exfil_mb_threshold: Number($("soar-exfil-mb")?.value || 250),
+          business_hours: ($("soar-business-hours")?.value || "08:00-19:00").trim(),
+          auto_quarantine_exfil: Boolean($("soar-auto-quarantine-exfil")?.checked),
+        };
+        const res = await api("/api/soar/settings", { method: "PUT", body: JSON.stringify(body) });
+        renderSoarPane(res);
+        toast("Playbooks SOAR salvos!", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao salvar SOAR.", "error");
+      }
+    });
+
+    $("btn-soar-sim-ssh")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/soar/simulate", { method: "POST", body: JSON.stringify({ playbook: "exploit_ssh_xdp", target_ip: "198.51.100.77" }) });
+        renderSoarPane(res.status);
+        toast("Simulação Exploit/SSH registrada!", "info");
+      } catch (err) {
+        toast(err.message || "Erro na simulação.", "error");
+      }
+    });
+
+    $("btn-soar-sim-dns")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/soar/simulate", { method: "POST", body: JSON.stringify({ playbook: "dns_tunneling", target_ip: "10.10.20.99" }) });
+        renderSoarPane(res.status);
+        toast("Simulação DNS Tunneling registrada!", "info");
+      } catch (err) {
+        toast(err.message || "Erro na simulação.", "error");
+      }
+    });
+
+    $("btn-soar-clear")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/soar/incidents/clear", { method: "POST" });
+        renderSoarPane(res);
+        toast("Histórico de incidentes limpo.", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao limpar incidentes.", "error");
+      }
+    });
+
+    $("ngfw-pane-soar")?.addEventListener("click", async (e) => {
+      const rq = e.target.closest("[data-soar-release-q]");
+      if (rq) {
+        try {
+          const res = await api(`/api/soar/quarantine/${encodeURIComponent(rq.dataset.soarReleaseQ)}`, { method: "DELETE" });
+          renderSoarPane(res.status);
+          toast(`Host ${rq.dataset.soarReleaseQ} liberado da quarentena.`, "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      const rb = e.target.closest("[data-soar-release-ban]");
+      if (rb) {
+        try {
+          const res = await api(`/api/soar/bans/${encodeURIComponent(rb.dataset.soarReleaseBan)}`, { method: "DELETE" });
+          renderSoarPane(res.status);
+          toast(`IP ${rb.dataset.soarReleaseBan} removido do ban SOAR/XDP.`, "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+  }
+
+  function renderNdpiPane(data) {
+    if (!data) return;
+    const cfg = data.config || {};
+    const sys = data.system || {};
+    const scan = data.last_scan || {};
+    const catalog = data.catalog || [];
+    const polMap = {};
+    (cfg.policies || []).forEach((p) => {
+      polMap[String(p.protocol || "").toLowerCase()] = p;
+    });
+
+    if ($("ndpi-kpi-state")) $("ndpi-kpi-state").textContent = cfg.enabled ? "ATIVO" : "INATIVO";
+    if ($("ndpi-kpi-bin")) $("ndpi-kpi-bin").textContent = sys.installed ? "ndpiReader instalado" : "Instale libndpi-bin";
+    if ($("ndpi-kpi-protos")) $("ndpi-kpi-protos").textContent = String(scan.detected_count || 0);
+    if ($("ndpi-kpi-flows")) $("ndpi-kpi-flows").textContent = `${scan.total_flows || 0} fluxos na última varredura`;
+    if ($("ndpi-kpi-policies")) $("ndpi-kpi-policies").textContent = String((cfg.policies || []).length);
+    if ($("ndpi-kpi-iface")) $("ndpi-kpi-iface").textContent = cfg.interface || data.resolved_interface || "—";
+    if ($("ndpi-kpi-last")) $("ndpi-kpi-last").textContent = cfg.last_scan_at ? String(cfg.last_scan_at).slice(11, 19) : "Sem varredura recente";
+
+    if ($("ndpi-enabled")) $("ndpi-enabled").checked = Boolean(cfg.enabled);
+    if ($("ndpi-interface")) $("ndpi-interface").value = cfg.interface || "";
+    if ($("ndpi-scan-sec")) $("ndpi-scan-sec").value = String(cfg.scan_seconds || 5);
+
+    const catEl = $("ndpi-catalog-list");
+    if (catEl) {
+      catEl.innerHTML = catalog
+        .map((item) => {
+          const cur = polMap[item.id.toLowerCase()];
+          const act = cur ? cur.action : "";
+          return `
+            <div class="cc-stat-row" style="gap:10px;align-items:center">
+              <div style="flex:1">
+                <strong>${escapeHtml(item.label)}</strong>
+                <div class="panel-subtitle">${escapeHtml(item.category)}</div>
+              </div>
+              <select class="ndpi-policy-select" data-proto="${escapeHtml(item.id)}" style="width:auto;min-width:140px">
+                <option value="" ${act === "" ? "selected" : ""}>Sem política</option>
+                <option value="alert" ${act === "alert" ? "selected" : ""}>Monitorar</option>
+                <option value="drop" ${act === "drop" ? "selected" : ""}>Bloquear (DROP)</option>
+                <option value="qos_high" ${act === "qos_high" ? "selected" : ""}>QoS Prioritário</option>
+                <option value="qos_low" ${act === "qos_low" ? "selected" : ""}>QoS Baixo</option>
+              </select>
+            </div>`;
+        })
+        .join("");
+    }
+
+    const tbody = $("ndpi-protocols-tbody");
+    const protos = scan.protocols || [];
+    if (tbody) {
+      tbody.innerHTML = protos.length
+        ? protos
+            .map(
+              (p) =>
+                `<tr><td><strong>${escapeHtml(p.full_name || p.protocol)}</strong></td><td class="mono">${Number(p.flows || 0)}</td><td class="mono">${formatBytes(Number(p.bytes || 0))}</td><td>${p.encrypted ? '<span class="badge badge-neutral">TLS/Enc</span>' : "—"}</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-cell">Execute uma varredura para listar os protocolos reais da rede.</td></tr>`;
+    }
+  }
+
+  async function loadNdpiStatus() {
+    try {
+      const data = await api("/api/ndpi");
+      renderNdpiPane(data);
+    } catch (err) {
+      toast(err.message || "Falha ao carregar nDPI.", "error");
+    }
+  }
+
+  function bindNdpiEvents() {
+    $("ndpi-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const policies = [];
+        document.querySelectorAll(".ndpi-policy-select").forEach((sel) => {
+          if (sel.value) {
+            policies.push({ protocol: sel.dataset.proto, action: sel.value, enabled: true });
+          }
+        });
+        const body = {
+          enabled: Boolean($("ndpi-enabled")?.checked),
+          interface: ($("ndpi-interface")?.value || "").trim(),
+          scan_seconds: Number($("ndpi-scan-sec")?.value || 5),
+          policies,
+        };
+        const res = await api("/api/ndpi/settings", { method: "PUT", body: JSON.stringify(body) });
+        renderNdpiPane(res.status);
+        toast("Políticas nDPI salvas e aplicadas no nftables!", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao salvar políticas nDPI.", "error");
+      }
+    });
+
+    $("btn-ndpi-scan")?.addEventListener("click", async () => {
+      try {
+        toast("Executando captura DPI ao vivo via ndpiReader…", "info");
+        const res = await api("/api/ndpi/scan", {
+          method: "POST",
+          body: JSON.stringify({
+            interface: ($("ndpi-interface")?.value || "").trim(),
+            duration_sec: Number($("ndpi-scan-sec")?.value || 5),
+          }),
+        });
+        renderNdpiPane(res.status);
+        toast(`Varredura nDPI concluída (${res.scan?.detected_count || 0} protocolos).`, "success");
+      } catch (err) {
+        toast(err.message || "Falha ao executar varredura nDPI.", "error");
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
@@ -6935,6 +7210,8 @@
     bindV51Events();
     bindV7Events();
     bindXdpEvents();
+    bindSoarEvents();
+    bindNdpiEvents();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

@@ -36,6 +36,8 @@ from .packages_manager import FIREWALL_PACKAGES, detect_cpu_sse42, parse_dpkg_qu
 from .packet_capture import run_packet_capture as exec_tcpdump_capture
 from .models import PacketCaptureRequest, StaticRouteCreate
 from .traffic_monitor import parse_proc_net_dev
+from .ndpi_manager import _run_ndpi_scan_direct
+from .soar_engine import SoarEngine
 from .xdp_manager import (
     XDP_PROG_PIN,
     apply_xdp_direct,
@@ -518,6 +520,7 @@ class EngineDaemon:
         self.net = NetworkManager(self.settings)
         self.nft = NftablesManager(self.settings, self.net)
         self.telemetry = TelemetryRingBuffer(self.settings, self.nft)
+        self.soar = SoarEngine(self.settings, self.nft)
         self.enable_background_loops = enable_background_loops
 
         if allowed_uids is not None and allowed_gids is not None:
@@ -595,6 +598,12 @@ class EngineDaemon:
             "xdp_sync_maps": self._h_xdp_sync_maps,
             "xdp_update_entry": self._h_xdp_update_entry,
             "xdp_read_stats": self._h_xdp_read_stats,
+            "soar_status": self._h_soar_status,
+            "soar_release_quarantine": self._h_soar_release_quarantine,
+            "soar_release_ban": self._h_soar_release_ban,
+            "soar_clear_incidents": self._h_soar_clear_incidents,
+            "soar_simulate": self._h_soar_simulate,
+            "ndpi_scan": self._h_ndpi_scan,
             "get_telemetry_snapshot": self._h_telemetry_snapshot,
             "get_telemetry_history": self._h_telemetry_history,
             "reset_traffic_history": self._h_reset_traffic_history,
@@ -1210,8 +1219,30 @@ class EngineDaemon:
     def _h_xdp_read_stats(self, _p: Any, _actor: str) -> dict[str, Any]:
         return read_xdp_stats_direct()
 
+    def _h_soar_status(self, _p: Any, _actor: str) -> dict[str, Any]:
+        return self.soar.get_status()
+
+    def _h_soar_release_quarantine(self, p: Any, actor: str) -> dict[str, Any]:
+        return self.soar.release_quarantine(str(p.ip), actor=actor)
+
+    def _h_soar_release_ban(self, p: Any, actor: str) -> dict[str, Any]:
+        return self.soar.release_xdp_ban(str(p.ip), actor=actor)
+
+    def _h_soar_clear_incidents(self, _p: Any, actor: str) -> dict[str, Any]:
+        return self.soar.clear_incidents(actor=actor)
+
+    def _h_soar_simulate(self, p: Any, _actor: str) -> dict[str, Any]:
+        return self.soar.simulate_playbook(str(p.playbook), str(p.target_ip))
+
+    def _h_ndpi_scan(self, p: Any, actor: str) -> dict[str, Any]:
+        res = _run_ndpi_scan_direct(str(p.interface), int(p.duration_sec))
+        self._audit(actor, "ndpi_scan", f"iface={p.interface} ok={res.get('ok')} flows={res.get('total_flows', 0)}")
+        return res
+
     def _h_telemetry_snapshot(self, p: Any, _actor: str) -> dict[str, Any]:
-        return self.telemetry.get_snapshot(window_seconds=int(p.window_seconds))
+        snap = self.telemetry.get_snapshot(window_seconds=int(p.window_seconds))
+        snap["soar"] = self.soar.get_status().get("stats", {})
+        return snap
 
     def _h_telemetry_history(self, p: Any, _actor: str) -> dict[str, Any]:
         return self.telemetry.get_history(hours=int(p.hours))
@@ -1360,6 +1391,7 @@ class EngineDaemon:
         if self.enable_background_loops:
             tasks.append(asyncio.create_task(self._telemetry_loop(stop_evt)))
             tasks.append(asyncio.create_task(self._watchdog_loop(stop_evt)))
+            tasks.append(asyncio.create_task(self.soar.run_forever(stop_evt)))
 
         LOG.info("fw-engine daemon listening on %s (allowed_uids=%s allowed_gids=%s)", self.socket_path, self.allowed_uids, self.allowed_gids)
         try:

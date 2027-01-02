@@ -2186,6 +2186,8 @@
               <button type="button" class="ids-tab" data-ngfw-tab="zeek">Zeek (Forense Passiva)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="siem">SIEM (Graylog / Wazuh)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="xdp">eBPF / XDP (Borda)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="soar">SOAR (Resposta)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="ndpi">DPI L7 (nDPI)</button>
             </div>
             <div class="action-row">
               <button type="button" id="btn-ngfw-refresh" class="btn btn-ghost btn-sm">Atualizar</button>
@@ -2682,6 +2684,189 @@
                   </table>
                 </div>
                 <div id="xdp-counters-list" class="cc-stat-list"></div>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 6: SOAR Local (FW v8.0 Fase 4) -->
+          <div id="ngfw-pane-soar" class="ids-pane form-stack hidden">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">Status SOAR</span>
+                <strong id="soar-kpi-state" class="metric-value mono">INATIVO</strong>
+                <span id="soar-kpi-mode" class="metric-sub">Modo: Dry-Run (Simulação)</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Eventos Analisados</span>
+                <strong id="soar-kpi-events" class="metric-value mono">0</strong>
+                <span id="soar-kpi-sources" class="metric-sub">Suricata + Zeek</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Incidentes</span>
+                <strong id="soar-kpi-incidents" class="metric-value mono">0</strong>
+                <span class="metric-sub">Correlações comportamentais</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Contenções Ativas</span>
+                <strong id="soar-kpi-quarantine" class="metric-value mono">0</strong>
+                <span id="soar-kpi-bans" class="metric-sub">0 quarentenas · 0 bans XDP</span>
+              </article>
+            </div>
+
+            <div class="split-grid">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Playbooks de Resposta Autônoma</h2>
+                    <p class="panel-subtitle">Motor <code>asyncio</code> no <code>fw-engine</code> correlacionando <code>eve.json</code> (Suricata) e logs JSON do Zeek.</p>
+                  </div>
+                </div>
+                <form id="soar-settings-form" class="form-stack">
+                  <div class="suri-eve-toggles">
+                    <label class="toggle-inline"><input type="checkbox" id="soar-enabled" /><span>Ativar Motor SOAR</span></label>
+                    <label class="toggle-inline"><input type="checkbox" id="soar-dry-run" checked /><span>Modo Dry-Run (não bloqueia)</span></label>
+                  </div>
+                  <div class="form-group">
+                    <label>Playbooks Comportamentais</label>
+                    <div class="suri-eve-toggles">
+                      <label class="checkbox-inline"><input type="checkbox" id="soar-pb-dns" checked /><span>DNS Tunneling → Quarentena</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="soar-pb-beacon" checked /><span>C2 Beaconing → Quarentena</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="soar-pb-exploit" checked /><span>Exploit/SSH → XDP TTL Progressivo</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="soar-pb-exfil" checked /><span>Anomalia de Upload / Exfiltração</span></label>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="soar-quarantine-ttl">TTL Quarentena (min)</label>
+                      <input type="number" id="soar-quarantine-ttl" min="5" max="10080" value="60" class="mono" />
+                    </div>
+                    <div class="form-group">
+                      <label for="soar-exfil-mb">Limiar Exfiltração (MB/5m)</label>
+                      <input type="number" id="soar-exfil-mb" min="10" max="100000" value="250" class="mono" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="soar-business-hours">Horário Comercial</label>
+                      <input type="text" id="soar-business-hours" value="08:00-19:00" class="mono" />
+                    </div>
+                    <div class="form-group" style="display:flex;align-items:flex-end">
+                      <label class="checkbox-inline"><input type="checkbox" id="soar-auto-quarantine-exfil" /><span>Auto-quarentenar exfiltração</span></label>
+                    </div>
+                  </div>
+                  <div class="action-row" style="flex-wrap:wrap">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Playbooks SOAR</button>
+                    <button type="button" id="btn-soar-sim-ssh" class="btn btn-secondary btn-sm">Simular Exploit/SSH</button>
+                    <button type="button" id="btn-soar-sim-dns" class="btn btn-secondary btn-sm">Simular DNS Tunnel</button>
+                    <button type="button" id="btn-soar-clear" class="btn btn-ghost btn-sm">Limpar Incidentes</button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Hosts em Quarentena &amp; Bans XDP Progressivos</h2>
+                    <p class="panel-subtitle">Libere manualmente hosts isolados em <code>quarantine_v4</code> ou atacantes no BPF Map.</p>
+                  </div>
+                </div>
+                <div class="table-wrap" style="margin-bottom:12px">
+                  <table class="data-table">
+                    <thead><tr><th>Host Isolado</th><th>Playbook</th><th>TTL</th><th>Ação</th></tr></thead>
+                    <tbody id="soar-quarantine-tbody"><tr><td colspan="4" class="empty-cell">Nenhum host em quarentena.</td></tr></tbody>
+                  </table>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead><tr><th>IP Atacante (XDP/nft)</th><th>Reincid.</th><th>TTL</th><th>Ação</th></tr></thead>
+                    <tbody id="soar-bans-tbody"><tr><td colspan="4" class="empty-cell">Nenhum ban progressivo ativo.</td></tr></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Timeline de Incidentes SOAR</h2>
+                  <p class="panel-subtitle">Correlações recentes entre Suricata, Zeek e respostas automatizadas.</p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>Hora</th><th>Playbook</th><th>Alvo</th><th>Ação</th><th>Detalhes</th></tr></thead>
+                  <tbody id="soar-incidents-tbody"><tr><td colspan="5" class="empty-cell">Nenhum incidente registrado ainda.</td></tr></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          <!-- TAB 7: DPI Real Camada 7 com nDPI (FW v8.0 Fase 4) -->
+          <div id="ngfw-pane-ndpi" class="ids-pane form-stack hidden">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">Status nDPI</span>
+                <strong id="ndpi-kpi-state" class="metric-value mono">INATIVO</strong>
+                <span id="ndpi-kpi-bin" class="metric-sub">Verificando libndpi-bin…</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Protocolos Detectados</span>
+                <strong id="ndpi-kpi-protos" class="metric-value mono">0</strong>
+                <span id="ndpi-kpi-flows" class="metric-sub">0 fluxos na última varredura</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Políticas Ativas</span>
+                <strong id="ndpi-kpi-policies" class="metric-value mono">0</strong>
+                <span class="metric-sub">DROP / QoS DSCP / Alerta</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Interface DPI</span>
+                <strong id="ndpi-kpi-iface" class="metric-value mono">—</strong>
+                <span id="ndpi-kpi-last" class="metric-sub">Sem varredura recente</span>
+              </article>
+            </div>
+
+            <div class="split-grid">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Políticas por Protocolo Real (App-ID nDPI)</h2>
+                    <p class="panel-subtitle">Bloqueie evasões (QUIC/HTTP3, Tor, AnyDesk, TeamViewer, BitTorrent) ou priorize VoIP/Teams/Zoom (DSCP).</p>
+                  </div>
+                </div>
+                <form id="ndpi-settings-form" class="form-stack">
+                  <label class="toggle-inline"><input type="checkbox" id="ndpi-enabled" /><span>Aplicar Políticas nDPI no nftables</span></label>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ndpi-interface">Interface (vazio = auto LAN/WAN)</label>
+                      <input type="text" id="ndpi-interface" class="mono" placeholder="ens6" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ndpi-scan-sec">Janela de Varredura (s)</label>
+                      <input type="number" id="ndpi-scan-sec" min="2" max="20" value="5" class="mono" />
+                    </div>
+                  </div>
+                  <div id="ndpi-catalog-list" class="form-stack" style="max-height:280px;overflow-y:auto;gap:8px"></div>
+                  <div class="action-row" style="flex-wrap:wrap">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar &amp; Aplicar Políticas</button>
+                    <button type="button" id="btn-ndpi-scan" class="btn btn-secondary btn-sm">Executar Varredura Ao Vivo</button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Protocolos Reais Identificados</h2>
+                    <p class="panel-subtitle">Saída estruturada do <code>ndpiReader -K json</code> (inclui tráfego criptografado/encapsulado).</p>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead><tr><th>Protocolo</th><th>Fluxos</th><th>Bytes</th><th>Criptogr.</th></tr></thead>
+                    <tbody id="ndpi-protocols-tbody"><tr><td colspan="4" class="empty-cell">Execute uma varredura para listar os protocolos reais da rede.</td></tr></tbody>
+                  </table>
+                </div>
               </section>
             </div>
           </div>

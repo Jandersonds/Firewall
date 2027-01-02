@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 MAX_RPC_MESSAGE_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap per NDJSON frame
 DEFAULT_ENGINE_SOCKET = "/run/fw/engine.sock"
 
-# Immutable allowlist of the exact 33 packages catalogued in packages_manager.py.
+# Immutable allowlist of the exact 34 packages catalogued in packages_manager.py.
 # Independently enforced inside fw-engine so a compromised fw-web can never pass
 # arbitrary package names or apt-get flags.
 ALLOWED_PACKAGES: frozenset[str] = frozenset({
@@ -48,6 +48,7 @@ ALLOWED_PACKAGES: frozenset[str] = frozenset({
     "llvm",
     "bpftool",
     "libbpf-dev",
+    "libndpi-bin",
 })
 
 ESSENTIAL_PACKAGES: frozenset[str] = frozenset({
@@ -95,6 +96,7 @@ ALLOWED_NFT_SETS: frozenset[str] = frozenset({
     "crowdsec_ban_v4",
     "crowdsec_ban_v6",
     "quarantine_v4",
+    "ndpi_blocked_v4",
     "net_objects_v4",
     "fw_syn_in",
     "fw_icmp_in",
@@ -619,6 +621,39 @@ class XdpUpdateEntryParams(StrictModel):
         return _validate_ip_or_cidr(v)
 
 
+# --- SOAR Local & nDPI Layer-7 DPI (Phase 4) ---
+
+class SoarTargetIpParams(StrictModel):
+    ip: str
+
+    @field_validator("ip")
+    @classmethod
+    def _chk_ip(cls, v: str) -> str:
+        return str(ipaddress.ip_address((v or "").strip()))
+
+
+class SoarSimulateParams(StrictModel):
+    playbook: Literal["dns_tunneling", "c2_beaconing", "exploit_ssh_xdp", "exfiltration_anomaly"] = "exploit_ssh_xdp"
+    target_ip: str = "198.51.100.77"
+
+    @field_validator("target_ip")
+    @classmethod
+    def _chk_tip(cls, v: str) -> str:
+        return str(ipaddress.ip_address((v or "").strip()))
+
+
+class NdpiScanParams(StrictModel):
+    interface: str
+    duration_sec: int = Field(default=5, ge=2, le=20)
+
+    @field_validator("interface")
+    @classmethod
+    def _chk_if(cls, v: str) -> str:
+        if not _IFACE_RE.match(v):
+            raise ValueError(f"Interface inválida: {v!r}")
+        return v
+
+
 # --- Telemetry Ring-Buffer ---
 
 class TelemetrySnapshotParams(StrictModel):
@@ -683,6 +718,12 @@ ACTION_SCHEMAS: dict[str, type[StrictModel]] = {
     "xdp_sync_maps": XdpSyncMapsParams,
     "xdp_update_entry": XdpUpdateEntryParams,
     "xdp_read_stats": EmptyParams,
+    "soar_status": EmptyParams,
+    "soar_release_quarantine": SoarTargetIpParams,
+    "soar_release_ban": SoarTargetIpParams,
+    "soar_clear_incidents": EmptyParams,
+    "soar_simulate": SoarSimulateParams,
+    "ndpi_scan": NdpiScanParams,
     "get_telemetry_snapshot": TelemetrySnapshotParams,
     "get_telemetry_history": TelemetryHistoryParams,
     "reset_traffic_history": EmptyParams,

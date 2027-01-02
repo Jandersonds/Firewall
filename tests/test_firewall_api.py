@@ -2235,7 +2235,7 @@ def test_v7_ngfw_4layers_api_and_parsers(tmp_path: Path):
     # Central de Pacotes lists all 30 packages including NGFW & SIEM
     pkgs = client.get("/api/packages", headers=headers).json()["packages"]
     names = {p["name"] for p in pkgs}
-    assert len(pkgs) == 33
+    assert len(pkgs) == 34
     assert {"nftables", "crowdsec", "crowdsec-firewall-bouncer-nftables", "zeek-lts", "wazuh-agent"}.issubset(names)
 
 
@@ -2342,8 +2342,8 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
     from app.engine_daemon import EngineDaemon, is_peer_authorized
     from app.engine_protocol import ALLOWED_PACKAGES, ESSENTIAL_PACKAGES, validate_rpc_request
 
-    # 1. Immutable 33-package allowlist & zero arbitrary shell actions
-    assert len(ALLOWED_PACKAGES) == 33
+    # 1. Immutable 34-package allowlist & zero arbitrary shell actions
+    assert len(ALLOWED_PACKAGES) == 34
     assert "nftables" in ESSENTIAL_PACKAGES
     for forbidden_action in ("exec_cmd", "run_shell", "bash", "apt_exec"):
         with pytest.raises(ValueError):
@@ -2415,7 +2415,7 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
         ping = client.ping()
         assert ping["status"] == "ok"
         assert ping["phase"] == 2
-        assert ping["allowed_packages_count"] == 33
+        assert ping["allowed_packages_count"] == 34
 
         snap = client.call("get_telemetry_snapshot", {"window_seconds": 300})
         assert snap["max_samples"] == 900
@@ -2669,3 +2669,144 @@ def test_v8_phase3_xdp_helpers_rpc_metrics_and_api(tmp_path: Path):
     ):
         assert d in web_unit, f"Missing {d} in fw-web.service"
     assert (root / "web" / "app" / "ebpf" / "fw_xdp.c").exists()
+
+
+def test_v8_phase4_soar_ndpi_rpc_metrics_and_api(tmp_path: Path):
+    import json as _json
+    from datetime import datetime as _dt, timezone as _tz
+    from app.engine_protocol import ALLOWED_NFT_SETS, ALLOWED_PACKAGES, validate_rpc_request
+    from app.metrics_exporter import render_prometheus_metrics
+    from app.ndpi_manager import parse_ndpi_reader_output
+    from app.nftables_manager import BASE_FILTER_SETS
+    from app.packages_manager import FIREWALL_PACKAGES
+    from app.soar_engine import (
+        SoarEngine,
+        is_business_hours,
+        progressive_ttl_minutes,
+        shannon_entropy,
+    )
+
+    # 1. Package & nft set allowlist parity (34 packages incl. libndpi-bin + ndpi_blocked_v4)
+    assert ALLOWED_PACKAGES == {p["name"] for p in FIREWALL_PACKAGES}
+    assert len(ALLOWED_PACKAGES) == 34
+    assert "libndpi-bin" in ALLOWED_PACKAGES
+    assert "ndpi_blocked_v4" in ALLOWED_NFT_SETS
+    assert any(s["name"] == "ndpi_blocked_v4" for s in BASE_FILTER_SETS)
+
+    # 2. Pure SOAR helper math
+    assert shannon_entropy("aaaaaaaaaa") == 0.0
+    assert shannon_entropy("a9f8c7d6e5b4a3f2e1d0c9b8a7f6e5d4") > 3.6
+    assert progressive_ttl_minutes(1) == (30, "30m")
+    assert progressive_ttl_minutes(2) == (120, "2h")
+    assert progressive_ttl_minutes(3) == (1440, "24h")
+    assert progressive_ttl_minutes(4) == (10080, "7d")
+    assert is_business_hours(_dt(2027, 1, 4, 10, 0, tzinfo=_tz.utc), "08:00-19:00") is True  # Monday
+    assert is_business_hours(_dt(2027, 1, 4, 22, 0, tzinfo=_tz.utc), "08:00-19:00") is False
+    assert is_business_hours(_dt(2027, 1, 2, 10, 0, tzinfo=_tz.utc), "08:00-19:00") is False  # Saturday
+
+    # 3. SOAR Engine real correlation playbooks (DNS Tunnel, C2 Beacon, SSH/Exploit, Off-hours Exfil)
+    client, app, settings, fw = _make_v3_client(tmp_path)
+    soar = SoarEngine(settings, fw)
+    cfg = soar.load_config()
+    cfg["enabled"] = True
+    cfg["dry_run"] = False
+    cfg["dns_hits_threshold"] = 2
+    cfg["beacon_min_hits"] = 6
+    cfg["ssh_bruteforce_hits"] = 2
+    cfg["exfil_mb_threshold"] = 200
+    cfg["exfil_offhours_multiplier"] = 0.5  # 100 MB off-hours
+    soar.save_config(cfg)
+
+    # DNS Tunneling -> quarantine_v4
+    dns_ev = {"source": "zeek", "event_type": "dns", "src_ip": "10.10.20.42", "dst_ip": "8.8.8.8", "dst_port": 53, "query": "a9f8c7d6e5b4a3f2e1d0c9b8a7f6e5d4c3b2a1908f7e6d5c.evil.example"}
+    assert soar.process_event(dns_ev, cfg=cfg, now_ts=1000.0) == []
+    res_dns = soar.process_event(dns_ev, cfg=cfg, now_ts=1005.0)
+    assert len(res_dns) == 1 and res_dns[0]["playbook"] == "dns_tunneling" and res_dns[0]["action"] == "quarantine_v4"
+    assert "10.10.20.42" in soar.get_status()["quarantined"][0]["ip"]
+
+    # C2 Beaconing (every 10s exactly -> CV = 0.0 <= 0.18) -> quarantine_v4
+    c2_hits = []
+    for i in range(6):
+        c2_hits.extend(soar.process_event(
+            {"source": "zeek", "event_type": "conn", "src_ip": "10.10.20.55", "dst_ip": "203.0.113.88", "dst_port": 443, "ts": 2000.0 + i * 10.0},
+            cfg=cfg, now_ts=2000.0 + i * 10.0,
+        ))
+    assert any(h["playbook"] == "c2_beaconing" for h in c2_hits)
+
+    # Suricata SSH Brute-Force -> progressive TTL ban (30m -> 2h)
+    ssh_ev = {"source": "suricata", "event_type": "alert", "src_ip": "198.51.100.44", "dst_ip": "10.10.20.1", "dst_port": 22, "severity": 2, "sid": 9000002, "signature": "SSH Brute Force"}
+    soar.process_event(ssh_ev, cfg=cfg, now_ts=3000.0)
+    b1 = soar.process_event(ssh_ev, cfg=cfg, now_ts=3010.0)
+    assert len(b1) == 1 and b1[0]["ttl"] == "30m"
+    soar.process_event(ssh_ev, cfg=cfg, now_ts=3020.0)
+    b2 = soar.process_event(ssh_ev, cfg=cfg, now_ts=3030.0)
+    assert len(b2) == 1 and b2[0]["ttl"] == "2h"
+
+    # Off-hours Exfiltration (120 MB >= 100 MB off-hours threshold)
+    exfil_dt = _dt(2027, 1, 4, 23, 0, tzinfo=_tz.utc)
+    ex = soar.process_event(
+        {"source": "zeek", "event_type": "conn", "src_ip": "10.10.20.66", "dst_ip": "203.0.113.10", "dst_port": 443, "orig_bytes": 120 * 1024 * 1024},
+        cfg=cfg, now_ts=4000.0, now_dt=exfil_dt,
+    )
+    assert len(ex) == 1 and ex[0]["playbook"] == "exfiltration_anomaly"
+
+    # Release quarantine & ban
+    assert soar.release_quarantine("10.10.20.42", "admin")["ok"] is True
+    assert soar.release_xdp_ban("198.51.100.44", "admin")["ok"] is True
+
+    # 4. nDPI JSON + text fallback parser
+    ndpi_json = "\n".join([
+        _json.dumps({"ndpi": {"proto": "QUIC.YouTube", "category": "Streaming", "encrypted": True}, "src_ip": "10.10.20.10", "dest_ip": "142.250.0.1", "dest_port": 443, "src2dst_packets": 10, "dst2src_packets": 50, "src2dst_bytes": 1200, "dst2src_bytes": 64000}),
+        _json.dumps({"ndpi": {"proto": "AnyDesk", "category": "RemoteAccess", "encrypted": True}, "src_ip": "10.10.20.12", "dest_ip": "198.51.100.9", "dest_port": 443, "src2dst_packets": 20, "dst2src_packets": 20, "src2dst_bytes": 5000, "dst2src_bytes": 5000}),
+    ])
+    parsed = parse_ndpi_reader_output("", ndpi_json)
+    assert parsed["total_flows"] == 2 and parsed["detected_count"] == 2
+    assert {p["protocol"] for p in parsed["protocols"]} == {"YouTube", "AnyDesk"}
+
+    parsed_txt = parse_ndpi_reader_output("    QUIC                 packets: 120 bytes: 98000 flows: 4\n")
+    assert parsed_txt["detected_count"] == 1 and parsed_txt["protocols"][0]["protocol"] == "QUIC"
+
+    # 5. Strict Pydantic RPC validation for Phase 4 actions
+    r1, p1 = validate_rpc_request({"id": "s1", "action": "soar_simulate", "params": {"playbook": "dns_tunneling", "target_ip": "10.10.20.99"}})
+    assert r1.action == "soar_simulate" and p1.target_ip == "10.10.20.99"
+    r2, p2 = validate_rpc_request({"id": "n1", "action": "ndpi_scan", "params": {"interface": "ens6", "duration_sec": 5}})
+    assert r2.action == "ndpi_scan" and p2.duration_sec == 5
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "n2", "action": "ndpi_scan", "params": {"interface": "ens6;id"}})
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "s2", "action": "soar_release_quarantine", "params": {"ip": "bad"}})
+
+    # 6. Prometheus metrics include fw_soar_* and fw_ndpi_*
+    prom = render_prometheus_metrics({
+        "health": {"cpu_pct": 5.0, "memory": {"pct": 25.0}, "conntrack": {"count": 12, "max": 1000}},
+        "soar": {"enabled": True, "events_processed": 42, "incidents_total": 3, "quarantined_count": 1, "xdp_bans_total": 2},
+        "ndpi": {"enabled": True, "total_flows": 18, "detected_count": 6},
+    })
+    assert "fw_soar_enabled 1" in prom
+    assert "fw_soar_incidents_total 3" in prom
+    assert "fw_soar_quarantined_hosts 1" in prom
+    assert "fw_soar_xdp_bans_total 2" in prom
+    assert "fw_ndpi_enabled 1" in prom
+    assert "fw_ndpi_detected_protocols 6" in prom
+
+    # 7. REST APIs, Control Center, and /metrics integration
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.get("/api/soar", headers=headers).status_code == 200
+    assert client.put("/api/soar/settings", json={"enabled": True, "dry_run": True, "business_hours": "08:00-18:00"}, headers=headers).status_code == 200
+    sim = client.post("/api/soar/simulate", json={"playbook": "exploit_ssh_xdp", "target_ip": "198.51.100.77"}, headers=headers)
+    assert sim.status_code == 200 and len(sim.json()["result"]["triggered"]) == 1
+
+    assert client.get("/api/ndpi", headers=headers).status_code == 200
+    nupd = client.put("/api/ndpi/settings", json={"enabled": True, "interface": "ens6", "scan_seconds": 5, "policies": [{"protocol": "QUIC", "action": "drop", "enabled": True}]}, headers=headers)
+    assert nupd.status_code == 200 and len(nupd.json()["status"]["config"]["policies"]) == 1
+
+    cc = client.get("/api/control-center", headers=headers).json()
+    assert "soar" in cc and "ndpi" in cc
+    assert "soar" in cc["ngfw_layers"] and "ndpi_dpi" in cc["ngfw_layers"]
+
+    metrics = client.get("/metrics", headers=headers)
+    assert metrics.status_code == 200
+    assert "fw_soar_enabled" in metrics.text and "fw_ndpi_enabled" in metrics.text
+

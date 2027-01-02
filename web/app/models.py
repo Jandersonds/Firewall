@@ -1590,3 +1590,67 @@ class XdpSettingsUpdate(BaseModel):
 
 class XdpDetachRequest(BaseModel):
     interfaces: list[str] = Field(default_factory=list)
+
+
+# --- v8.0 Phase 4: Local SOAR & nDPI Layer-7 DPI ---
+
+
+class SoarSettingsUpdate(BaseModel):
+    enabled: bool = False
+    dry_run: bool = True
+    eve_path: str = Field(default="/var/log/suricata/eve.json", max_length=200)
+    zeek_logs_dir: str = Field(default="/opt/zeek/logs/current", max_length=200)
+    whitelist_cidrs: list[str] = Field(default_factory=lambda: ["127.0.0.0/8", "10.10.20.1/32", "10.10.30.1/32"])
+    pb_dns_tunnel_enabled: bool = True
+    dns_query_len_threshold: int = Field(default=75, ge=30, le=250)
+    dns_entropy_threshold: float = Field(default=3.6, ge=2.0, le=6.0)
+    dns_hits_threshold: int = Field(default=5, ge=1, le=100)
+    pb_c2_beacon_enabled: bool = True
+    beacon_min_hits: int = Field(default=8, ge=4, le=50)
+    pb_exploit_xdp_enabled: bool = True
+    exploit_min_severity: int = Field(default=1, ge=1, le=3)
+    ssh_bruteforce_hits: int = Field(default=3, ge=1, le=50)
+    pb_exfil_enabled: bool = True
+    exfil_mb_threshold: int = Field(default=250, ge=10, le=100000)
+    exfil_offhours_multiplier: float = Field(default=0.4, ge=0.1, le=1.0)
+    business_hours: str = Field(default="08:00-19:00", max_length=16)
+    quarantine_ttl_minutes: int = Field(default=60, ge=5, le=10080)
+    auto_quarantine_exfil: bool = False
+
+    @field_validator("business_hours")
+    @classmethod
+    def check_bh(cls, v: str) -> str:
+        s = (v or "08:00-19:00").strip()
+        if not TIME_WINDOW_RE.match(s):
+            raise ValueError("Horário comercial inválido (use HH:MM-HH:MM).")
+        return s
+
+
+class SoarSimulateRequest(BaseModel):
+    playbook: Literal["dns_tunneling", "c2_beaconing", "exploit_ssh_xdp", "exfiltration_anomaly"] = "exploit_ssh_xdp"
+    target_ip: str = Field(default="198.51.100.77", max_length=45)
+
+    @field_validator("target_ip")
+    @classmethod
+    def check_tip(cls, v: str) -> str:
+        return str(ipaddress.ip_address((v or "").strip()))
+
+
+class NdpiPolicyItem(BaseModel):
+    protocol: str = Field(..., min_length=2, max_length=32)
+    action: Literal["drop", "qos_high", "qos_low", "alert"] = "alert"
+    enabled: bool = True
+    note: str = Field(default="", max_length=80)
+
+
+class NdpiSettingsUpdate(BaseModel):
+    enabled: bool = False
+    interface: str = Field(default="", max_length=15)
+    scan_seconds: int = Field(default=5, ge=2, le=20)
+    policies: list[NdpiPolicyItem] = Field(default_factory=list, max_length=64)
+
+
+class NdpiScanRequest(BaseModel):
+    interface: str = Field(default="", max_length=15)
+    duration_sec: int = Field(default=5, ge=2, le=20)
+

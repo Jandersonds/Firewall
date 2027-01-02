@@ -315,6 +315,17 @@ FIREWALL_PACKAGES: list[dict[str, Any]] = [
         "requires_sse42": False,
         "optional_repo": False,
     },
+    # DPI Camada 7 (Fase 4 nDPI)
+    {
+        "name": "libndpi-bin",
+        "aliases": [],
+        "label": "nDPI Reader (DPI L7)",
+        "category": "DPI Camada 7",
+        "description": "Inspeção profunda de pacotes (ntop nDPI) para detectar QUIC, AnyDesk, TeamViewer, Tor, BitTorrent, VPNs e VoIP.",
+        "essential": False,
+        "requires_sse42": False,
+        "optional_repo": False,
+    },
     # Base Web
     {
         "name": "python3",

@@ -100,9 +100,9 @@ else
   echo "              Dica KVM/QEMU: mude o tipo de CPU da VM para 'host' (host-passthrough), reinicie e rode install.sh novamente."
 fi
 
-# Toolchain eBPF / XDP (Fase 3 Fast-Path & Anti-DDoS — Debian 12/13 main)
-if ! apt-get install -y --no-install-recommends clang llvm bpftool libbpf-dev; then
-  echo "      [AVISO] Pacotes eBPF/XDP (clang/llvm/bpftool/libbpf-dev) não disponíveis neste espelho — XDP ficará opcional via painel."
+# Toolchain eBPF / XDP (Fase 3) + DPI nDPI (Fase 4 — Debian 12/13 main)
+if ! apt-get install -y --no-install-recommends clang llvm bpftool libbpf-dev libndpi-bin; then
+  echo "      [AVISO] Pacotes eBPF/XDP/nDPI não disponíveis neste espelho — ficarão opcionais via painel."
 fi
 
 # 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard/suricata
@@ -497,11 +497,12 @@ fi
 
 echo ""
 echo "============================================================"
-echo "  Instalação FW v8.0 (Fase 3 — Split-Privilege + eBPF/XDP) concluída!"
+echo "  Instalação FW v8.0 Completo (Fases 1–4) concluída!"
 echo "============================================================"
-echo "  Engine  : systemctl status fw-engine   (root, /run/fw/engine.sock 0660 root:fw-ui)"
-echo "  Web UI  : systemctl status fw-web      (fw-ui, ProtectSystem=strict, 0 caps)"
-echo "  XDP     : bpftool net list             (NGFW -> eBPF / XDP)"
+echo "  Engine  : systemctl status fw-engine     (root, SOAR, eBPF/XDP, RPC)"
+echo "  Web UI  : systemctl status fw-web        (fw-ui, ProtectSystem=strict)"
+echo "  XDP     : /usr/sbin/bpftool net list     (NGFW -> eBPF / XDP)"
+echo "  DPI L7  : which ndpiReader               (NGFW -> DPI L7 nDPI)"
 echo "  Logs    : journalctl -u fw-engine -u fw-web -f"
 echo "  Config  : ${ENV_FILE} (0640 root:fw-ui, sem senha em texto plano)"
 echo "  Auth    : ${DATA_DIR}/admin_auth.json (PBKDF2-SHA256, 0640 root:fw-ui)"

@@ -63,12 +63,16 @@ from .models import (
     ProxyGroupCreate,
     ProxySettingsUpdate,
     ProxyUserCreate,
+    NdpiScanRequest,
+    NdpiSettingsUpdate,
     QosRuleCreate,
     QosSettingsUpdate,
     RawRestoreRequest,
     RuleCreate,
     RuleMoveRequest,
     SnapshotCreate,
+    SoarSettingsUpdate,
+    SoarSimulateRequest,
     StaticRouteCreate,
     VlanCreate,
     VpnPeerCreate,
@@ -82,6 +86,7 @@ from .crowdsec_manager import CrowdSecError, CrowdSecManager
 from .engine_client import EngineClient
 from .ids_engine_manager import IdsEngineError, IdsEngineManager, export_alerts_csv
 from .metrics_exporter import PROMETHEUS_CONTENT_TYPE, is_metrics_authorized, render_prometheus_metrics
+from .ndpi_manager import NdpiManager
 from .network_manager import NetworkError, NetworkManager
 from .ngfw_l7_manager import NgfwL7Error, NgfwL7Manager
 from .objects_manager import ObjectsError, ObjectsManager
@@ -90,6 +95,7 @@ from .packet_capture import run_packet_capture
 from .proxy_manager import ProxyError, ProxyManager
 from .qos_manager import QosError, QosManager
 from .security_score import compute_security_posture
+from .soar_engine import SoarEngine
 from .system_monitor import SystemMonitor
 from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
@@ -151,6 +157,8 @@ def create_app(
     crowdsec_mgr = CrowdSecManager(cfg, fw)
     zeek_siem = ZeekSiemManager(cfg, fw, zones_manager=zones)
     xdp_mgr = XdpManager(cfg, fw, zones_manager=zones, ips_manager=ips, crowdsec_manager=crowdsec_mgr)
+    soar_mgr = SoarEngine(cfg, fw)
+    ndpi_mgr = NdpiManager(cfg, fw, zones_manager=zones)
     ips.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
     crowdsec_mgr.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
     qos = qos_manager or QosManager(cfg, fw, zones)
@@ -168,7 +176,7 @@ def create_app(
     app = FastAPI(
         title="FW",
         version="8.0.0",
-        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Fase 3: nftables inet + Split-Privilege + eBPF/XDP Fast-Path + Prometheus /metrics).",
+        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Completo: nftables + Split-Privilege + eBPF/XDP + SOAR + nDPI DPI).",
     )
 
     app.state.settings = cfg
@@ -180,6 +188,8 @@ def create_app(
     app.state.ngfw_l7 = ngfw_l7
     app.state.crowdsec = crowdsec_mgr
     app.state.xdp = xdp_mgr
+    app.state.soar = soar_mgr
+    app.state.ndpi = ndpi_mgr
     app.state.zeek_siem = zeek_siem
     app.state.network = net
     app.state.firewall = fw
@@ -1277,6 +1287,11 @@ def create_app(
         xdp_st = xdp_mgr.get_status()
         xdp_cfg = xdp_st.get("config") or {}
         xdp_stats = xdp_st.get("stats") or {}
+        soar_st = (eng.call("soar_status", {}, timeout=3.0) if eng is not None else soar_mgr.get_status())
+        soar_stats = (soar_st or {}).get("stats") or {}
+        ndpi_st = ndpi_mgr.get_status()
+        ndpi_cfg = ndpi_st.get("config") or {}
+        ndpi_scan = ndpi_st.get("last_scan") or {}
 
         return {
             "firewall": fw_ov,
@@ -1301,6 +1316,20 @@ def create_app(
                 "total_drops": int(xdp_stats.get("total_drops") or 0),
                 "drop_pps": int(xdp_stats.get("drop_pps") or 0),
                 "map_entries": xdp_stats.get("map_entries") or {},
+            },
+            "soar": {
+                "enabled": bool(soar_stats.get("enabled", False)),
+                "dry_run": bool(soar_stats.get("dry_run", True)),
+                "incidents_total": int(soar_stats.get("incidents_total") or 0),
+                "quarantined_count": int(soar_stats.get("quarantined_count") or 0),
+                "xdp_bans_total": int(soar_stats.get("xdp_bans_total") or 0),
+            },
+            "ndpi": {
+                "enabled": bool(ndpi_cfg.get("enabled", False)),
+                "installed": bool((ndpi_st.get("system") or {}).get("installed", False)),
+                "policies_count": len(ndpi_cfg.get("policies") or []),
+                "detected_count": int(ndpi_scan.get("detected_count") or 0),
+                "total_flows": int(ndpi_scan.get("total_flows") or 0),
             },
             "ids_engines": {
                 "suricata_enabled": bool(ids_cfg.get("suricata_enabled", False)),
@@ -1341,6 +1370,16 @@ def create_app(
                     "active": bool(xdp_st.get("active", False)),
                     "attached_count": len(xdp_stats.get("attached") or {}),
                     "total_drops": int(xdp_stats.get("total_drops") or 0),
+                },
+                "soar": {
+                    "enabled": bool(soar_stats.get("enabled", False)),
+                    "incidents_total": int(soar_stats.get("incidents_total") or 0),
+                    "quarantined_count": int(soar_stats.get("quarantined_count") or 0),
+                },
+                "ndpi_dpi": {
+                    "enabled": bool(ndpi_cfg.get("enabled", False)),
+                    "installed": bool((ndpi_st.get("system") or {}).get("installed", False)),
+                    "detected_count": int(ndpi_scan.get("detected_count") or 0),
                 },
                 "wan_suricata": {
                     "enabled": bool(ids_cfg.get("suricata_enabled", False)),
@@ -1713,9 +1752,25 @@ def create_app(
                     ],
                     "services": h.get("services") or [],
                     "xdp": xdp_mgr.get_stats_only(),
+                    "soar": soar_mgr.get_status().get("stats") or {},
                 }
             except Exception:
                 snapshot = {}
+
+        if "soar" not in snapshot:
+            try:
+                snapshot["soar"] = soar_mgr.get_status().get("stats") or {}
+            except Exception:
+                pass
+        try:
+            nst = ndpi_mgr.get_status()
+            snapshot["ndpi"] = {
+                "enabled": bool((nst.get("config") or {}).get("enabled", False)),
+                "total_flows": int((nst.get("last_scan") or {}).get("total_flows") or 0),
+                "detected_count": int((nst.get("last_scan") or {}).get("detected_count") or 0),
+            }
+        except Exception:
+            pass
 
         body = render_prometheus_metrics(snapshot, engine_up=engine_up)
         return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
@@ -1759,6 +1814,89 @@ def create_app(
         try:
             return xdp_mgr.detach(actor=user, interfaces=(body.interfaces if body else None))
         except XdpError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    # --- v8.0 Phase 4: Local SOAR Correlation Engine ---
+
+    @app.get("/api/soar")
+    def get_soar_status(user: str = require_user):
+        if eng is not None:
+            try:
+                return dict(eng.call("soar_status", {}, timeout=5.0))
+            except Exception:
+                pass
+        return soar_mgr.get_status()
+
+    @app.put("/api/soar/settings")
+    def update_soar_settings(body: SoarSettingsUpdate, user: str = require_user):
+        soar_mgr.save_config(body.model_dump())
+        fw.log_audit(user, "soar_settings", f"enabled={body.enabled} dry_run={body.dry_run}")
+        return get_soar_status(user=user)
+
+    @app.post("/api/soar/simulate")
+    def simulate_soar(body: SoarSimulateRequest, user: str = require_user):
+        if eng is not None:
+            try:
+                res = dict(eng.call("soar_simulate", body.model_dump(), timeout=8.0))
+                return {"result": res, "status": get_soar_status(user=user)}
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        res = soar_mgr.simulate_playbook(body.playbook, body.target_ip)
+        return {"result": res, "status": soar_mgr.get_status()}
+
+    @app.delete("/api/soar/quarantine/{ip:path}")
+    def release_soar_quarantine(ip: str, user: str = require_user):
+        try:
+            if eng is not None:
+                res = dict(eng.call("soar_release_quarantine", {"ip": ip}, timeout=6.0))
+            else:
+                res = soar_mgr.release_quarantine(ip, actor=user)
+            return {"result": res, "status": get_soar_status(user=user)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/soar/bans/{ip:path}")
+    def release_soar_ban(ip: str, user: str = require_user):
+        try:
+            if eng is not None:
+                res = dict(eng.call("soar_release_ban", {"ip": ip}, timeout=6.0))
+            else:
+                res = soar_mgr.release_xdp_ban(ip, actor=user)
+            return {"result": res, "status": get_soar_status(user=user)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/soar/incidents/clear")
+    def clear_soar_incidents(user: str = require_user):
+        if eng is not None:
+            eng.call("soar_clear_incidents", {}, timeout=5.0)
+        else:
+            soar_mgr.clear_incidents(actor=user)
+        return get_soar_status(user=user)
+
+    # --- v8.0 Phase 4: nDPI Layer-7 DPI ---
+
+    @app.get("/api/ndpi")
+    def get_ndpi_status(user: str = require_user):
+        return ndpi_mgr.get_status()
+
+    @app.put("/api/ndpi/settings")
+    def update_ndpi_settings(body: NdpiSettingsUpdate, user: str = require_user):
+        try:
+            return ndpi_mgr.update_settings(body.model_dump(), actor=user)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/ndpi/scan")
+    def scan_ndpi(body: Optional[NdpiScanRequest] = None, user: str = require_user):
+        try:
+            iface = body.interface if body else ""
+            dur = body.duration_sec if body else 5
+            res = ndpi_mgr.run_scan(actor=user, interface=iface, duration_sec=dur)
+            if not res.get("scan", {}).get("ok"):
+                raise HTTPException(status_code=400, detail=res.get("scan", {}).get("error") or "Falha ao executar varredura nDPI.")
+            return res
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     return app

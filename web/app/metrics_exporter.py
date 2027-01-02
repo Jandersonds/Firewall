@@ -195,4 +195,39 @@ def render_prometheus_metrics(snapshot: dict[str, Any], engine_up: bool = True) 
         for mname, count in map_entries.items():
             lines.append(f'fw_xdp_map_entries{{map="{_escape_label(mname)}"}} {int(count or 0)}')
 
+    # Local SOAR correlation engine metrics (Phase 4)
+    soar = snapshot.get("soar") or {}
+    lines.extend([
+        "# HELP fw_soar_enabled Whether the autonomous local SOAR engine is enabled (1=on, 0=off).",
+        "# TYPE fw_soar_enabled gauge",
+        f"fw_soar_enabled {1 if soar.get('enabled') else 0}",
+        "# HELP fw_soar_events_processed_total Total Suricata/Zeek events analyzed by SOAR.",
+        "# TYPE fw_soar_events_processed_total counter",
+        f"fw_soar_events_processed_total {int(soar.get('events_processed') or 0)}",
+        "# HELP fw_soar_incidents_total Total correlated SOAR incidents recorded.",
+        "# TYPE fw_soar_incidents_total counter",
+        f"fw_soar_incidents_total {int(soar.get('incidents_total') or 0)}",
+        "# HELP fw_soar_quarantined_hosts Current internal hosts isolated in quarantine_v4.",
+        "# TYPE fw_soar_quarantined_hosts gauge",
+        f"fw_soar_quarantined_hosts {int(soar.get('quarantined_count') or 0)}",
+        "# HELP fw_soar_xdp_bans_total Total progressive attacker bans issued by SOAR.",
+        "# TYPE fw_soar_xdp_bans_total counter",
+        f"fw_soar_xdp_bans_total {int(soar.get('xdp_bans_total') or 0)}",
+    ])
+
+    # Layer-7 nDPI metrics (Phase 4)
+    ndpi = snapshot.get("ndpi") or {}
+    if ndpi:
+        lines.extend([
+            "# HELP fw_ndpi_enabled Whether nDPI Layer-7 policy enforcement is enabled (1=on, 0=off).",
+            "# TYPE fw_ndpi_enabled gauge",
+            f"fw_ndpi_enabled {1 if ndpi.get('enabled') else 0}",
+            "# HELP fw_ndpi_flows_total Total flows observed in the latest nDPI scan.",
+            "# TYPE fw_ndpi_flows_total gauge",
+            f"fw_ndpi_flows_total {int(ndpi.get('total_flows') or 0)}",
+            "# HELP fw_ndpi_detected_protocols Number of distinct L7 protocols identified in the latest nDPI scan.",
+            "# TYPE fw_ndpi_detected_protocols gauge",
+            f"fw_ndpi_detected_protocols {int(ndpi.get('detected_count') or 0)}",
+        ])
+
     return "\n".join(lines) + "\n"

@@ -44,6 +44,7 @@ BASE_FILTER_SETS: list[dict[str, Any]] = [
     {"name": "crowdsec_ban_v4", "type": "ipv4_addr", "flags": ("interval", "timeout"), "auto_merge": False},
     {"name": "crowdsec_ban_v6", "type": "ipv6_addr", "flags": ("interval", "timeout"), "auto_merge": False},
     {"name": "quarantine_v4", "type": "ipv4_addr", "flags": ("interval", "timeout"), "auto_merge": False},
+    {"name": "ndpi_blocked_v4", "type": "ipv4_addr", "flags": ("interval", "timeout"), "auto_merge": False},
     {"name": "net_objects_v4", "type": "ipv4_addr", "flags": ("interval",), "auto_merge": True},
     {"name": "fw_syn_in", "type": "ipv4_addr", "flags": ("dynamic", "timeout"), "auto_merge": False, "size": 65535, "timeout": "1m"},
     {"name": "fw_icmp_in", "type": "ipv4_addr", "flags": ("dynamic", "timeout"), "auto_merge": False, "size": 65535, "timeout": "1m"},
