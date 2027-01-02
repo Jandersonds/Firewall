@@ -303,15 +303,48 @@ fi
 # Substitui localhost por 127.0.0.1 de forma segura sem backreference adjacente a dígito
 if [ "${CHANGED}" -eq 1 ]; then
   sed -i -E "s#localhost:${CS_PORT}#127.0.0.1:${CS_PORT}#g" /etc/crowdsec/config.yaml /etc/crowdsec/local_api_credentials.yaml "${BOUNCER_CFG}" 2>/dev/null || true
-fi
-if [ "${CHANGED}" -eq 1 ]; then
   echo "      [FW] CrowdSec LAPI movida de :8080 para 127.0.0.1:${CS_PORT} (evita conflito com o painel FW)."
   if [ -d /run/systemd/system ]; then
     systemctl restart crowdsec >/dev/null 2>&1 || true
     sleep 2
-    if systemctl list-unit-files crowdsec-firewall-bouncer.service >/dev/null 2>&1; then
-      systemctl restart crowdsec-firewall-bouncer >/dev/null 2>&1 || true
+  fi
+fi
+
+# Registra automaticamente o bouncer nftables na LAPI caso nenhum bouncer exista (corrige erro 'access forbidden')
+KEY_UPDATED=0
+if command -v cscli >/dev/null 2>&1 && [ -f "${BOUNCER_CFG}" ]; then
+  BOUNCER_COUNT="$(cscli bouncers list -o json 2>/dev/null | grep -c '"name"' || true)"
+  if [ "${BOUNCER_COUNT}" -eq 0 ]; then
+    NEW_KEY="$(cscli bouncers add fw-nftables-bouncer -o raw 2>/dev/null || true)"
+    if [ -n "${NEW_KEY}" ]; then
+      python3 - "${BOUNCER_CFG}" "${NEW_KEY}" <<'PYKEY'
+import sys
+from pathlib import Path
+cfg = Path(sys.argv[1])
+key = sys.argv[2].strip()
+lines = cfg.read_text(encoding="utf-8").splitlines()
+replaced = False
+out = []
+for ln in lines:
+    if ln.lstrip().startswith("api_key:"):
+        out.append(f"api_key: {key}")
+        replaced = True
+    else:
+        out.append(ln)
+if not replaced:
+    out.append(f"api_key: {key}")
+cfg.write_text("\n".join(out) + "\n", encoding="utf-8")
+PYKEY
+      chmod 600 "${BOUNCER_CFG}"
+      echo "      [FW] Bouncer 'fw-nftables-bouncer' registrado na LAPI e api_key atualizada."
+      KEY_UPDATED=1
     fi
+  fi
+fi
+
+if { [ "${CHANGED}" -eq 1 ] || [ "${KEY_UPDATED}" -eq 1 ]; } && [ -d /run/systemd/system ]; then
+  if systemctl list-unit-files crowdsec-firewall-bouncer.service >/dev/null 2>&1; then
+    systemctl enable --now crowdsec-firewall-bouncer >/dev/null 2>&1 || systemctl restart crowdsec-firewall-bouncer >/dev/null 2>&1 || true
   fi
 fi
 EOF
