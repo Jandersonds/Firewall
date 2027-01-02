@@ -10,7 +10,7 @@ from typing import Any
 from .config import Settings
 from .iptables_manager import IptablesError, IptablesManager
 
-BACKUP_SCHEMA = "fw-backup/v4"
+BACKUP_SCHEMA = "fw-backup/v5"
 BACKUP_HISTORY_RE = __import__("re").compile(r"^[A-Za-z0-9._\-]{1,72}\.json$")
 MAX_ROLLING_BACKUPS = 20
 
@@ -21,6 +21,7 @@ ALLOWED_CONFIG_FILES = (
     "proxy.json",
     "access_control.json",
     "ips.json",
+    "ids_engines.json",
     "qos.json",
     "vpn.json",
     "alerts.json",

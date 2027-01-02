@@ -49,6 +49,9 @@ apt-get install -y --no-install-recommends \
   squid-openssl \
   wireguard-tools \
   qrencode \
+  suricata \
+  suricata-update \
+  fwsnort \
   openssl \
   apache2-utils \
   procps \
@@ -62,8 +65,15 @@ apt-get install -y --no-install-recommends \
   python3-venv \
   python3-pip
 
-# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard
-echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid/ipset/wireguard..."
+# Pacote 'snort' não existe nos repositórios estáveis do Debian 12/13; instala somente se disponível no apt
+if apt-cache show snort >/dev/null 2>&1; then
+  apt-get install -y --no-install-recommends snort || echo "      [AVISO] Não foi possível instalar 'snort' via apt; regras Snort serão executadas via Suricata."
+else
+  echo "      [INFO] Pacote 'snort' indisponível neste repositório Debian — Suricata + fwsnort executarão assinaturas Snort (.rules) nativamente."
+fi
+
+# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard/suricata
+echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid/ipset/wireguard/suricata..."
 if [ -d /run/systemd/system ]; then
   for svc in ufw firewalld; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
@@ -82,9 +92,14 @@ if [ -d /run/systemd/system ]; then
     systemctl disable squid >/dev/null 2>&1 || true
     echo "      squid-openssl instalado (será ativado ao habilitar o Proxy/Inspeção no painel)."
   fi
+  if [ ! -f /etc/fw/ids_engines.json ]; then
+    systemctl stop suricata >/dev/null 2>&1 || true
+    systemctl disable suricata >/dev/null 2>&1 || true
+    echo "      suricata instalado (será ativado ao habilitar o motor IDS/IPS no painel)."
+  fi
 fi
-mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/wireguard
-chmod 755 /etc/fw /etc/fw/proxy_lists /etc/fw/ips_feeds
+mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /etc/wireguard /var/log/suricata /var/log/snort
+chmod 755 /etc/fw /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /var/log/suricata /var/log/snort
 chmod 700 /etc/wireguard
 
 # Certificado local descartável exigido pelo squid-openssl para inspecionar SNI (peek/splice) sem precisar instalar CA nos clientes
@@ -199,6 +214,20 @@ fi
 exec /opt/fw/.venv/bin/uvicorn app.main:app --host "${HOST}" --port "${PORT}" "${EXTRA_ARGS[@]}"
 EOF
 chmod +x /usr/local/bin/fw-start.sh
+
+# Helper opcional para compilar Snort 3 nativo em Debian 12/13 (não é executado automaticamente)
+cat > /usr/local/bin/fw-install-snort3.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "[FW] Instalando dependências de compilação do Snort 3 (opcional)..."
+apt-get update -qq
+apt-get install -y --no-install-recommends \
+  build-essential cmake libpcap-dev libpcre2-dev libdumbnet-dev \
+  bison flex zlib1g-dev liblzma-dev openssl libssl-dev \
+  pkg-config libhwloc-dev libluajit-5.1-dev libunwind-dev git
+echo "[FW] Para concluir, clone https://github.com/snort3/libdaq e https://github.com/snort3/snort3 e compile em /usr/local."
+EOF
+chmod +x /usr/local/bin/fw-install-snort3.sh
 
 # Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true

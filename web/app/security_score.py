@@ -16,6 +16,7 @@ def compute_security_posture(
     proxy_status: dict[str, Any],
     alerts_cfg: dict[str, Any],
     vpn_status: dict[str, Any],
+    ids_engines_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
@@ -64,15 +65,24 @@ def compute_security_posture(
 
     ips_cfg = ips_status.get("config", {})
     ips_on = bool(ips_cfg.get("enabled"))
+    ids_cfg = (ids_engines_status or {}).get("config", {})
+    suri_on = bool(ids_cfg.get("suricata_enabled"))
+    snort_on = bool(ids_cfg.get("snort_enabled"))
+    any_ids_on = ips_on or suri_on or snort_on
 
-    # 3. IPS engine active
+    # 3. IPS / IDS engine active
+    ids_label = (
+        "Proteção em tempo real ativa (ipset / Suricata / Snort)."
+        if (suri_on or snort_on)
+        else "Proteção em tempo real via ipset, Suricata ou Snort."
+    )
     add(
         "ips_enabled",
-        "Motor IPS ativo",
-        "Proteção em tempo real contra intrusões, scans e abusos via ipset.",
-        ips_on,
+        "Motor IPS / IDS ativo",
+        ids_label,
+        any_ids_on,
         15,
-        "ips",
+        "ids" if (not ips_on and (suri_on or snort_on)) else "ips",
         "IPS",
     )
 
@@ -185,5 +195,8 @@ def compute_security_posture(
         "passed_count": sum(1 for c in checks if c["passed"]),
         "total_checks": len(checks),
         "vpn_active": bool(vpn_status.get("config", {}).get("enabled")),
+        "suricata_active": suri_on,
+        "snort_active": snort_on,
+        "ids_engines_active": suri_on or snort_on,
         "checks": checks,
     }

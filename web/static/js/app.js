@@ -17,6 +17,7 @@
     capture: "Captura de Pacotes",
     qos: "QoS & Controle de Banda",
     ips: "Segurança & IPS",
+    ids: "IDS/IPS · Suricata & Snort",
     access: "Proxy, Portal Cativo & Filtro Web",
     proxy: "Proxy, Portal Cativo & Filtro Web",
     vpn: "VPN WireGuard",
@@ -58,6 +59,10 @@
     rollbackExpiresAt: null,
     pbrRules: [],
     ipsData: null,
+    idsData: null,
+    idsTab: "engines",
+    idsAlertsTimer: null,
+    idsAlertFilter: { engine: "all", severity: 0 },
     qosData: null,
     vpnData: null,
     currentVpnConf: { name: "peer", text: "" },
@@ -174,6 +179,10 @@
       clearInterval(state.proxyLogsTimer);
       state.proxyLogsTimer = null;
     }
+    if (state.idsAlertsTimer) {
+      clearInterval(state.idsAlertsTimer);
+      state.idsAlertsTimer = null;
+    }
   }
 
   function syncHostsPolling() {
@@ -206,6 +215,16 @@
       state.proxyLogsTimer = setInterval(() => {
         if (state.authenticated && state.currentView === "proxy" && state.webTab === "logs" && !document.hidden) {
           loadProxyLogs(true).catch(() => {});
+        }
+      }, 5000);
+    } else if (
+      state.currentView === "ids" &&
+      state.idsTab === "alerts" &&
+      $("ids-alerts-live")?.checked
+    ) {
+      state.idsAlertsTimer = setInterval(() => {
+        if (state.authenticated && state.currentView === "ids" && state.idsTab === "alerts" && !document.hidden) {
+          loadIdsAlerts().catch(() => {});
         }
       }, 5000);
     }
@@ -336,6 +355,7 @@
       else if (viewName === "capture") await renderCaptureView();
       else if (viewName === "qos") await renderQosView();
       else if (viewName === "ips") await renderIpsView();
+      else if (viewName === "ids") await renderIdsView();
       else if (viewName === "access" || viewName === "proxy") await renderProxyView();
       else if (viewName === "vpn") await renderVpnView();
       else if (viewName === "objects") await renderObjectsView();
@@ -4346,6 +4366,8 @@
       { label: "Ação: Alternar Tema Claro / Escuro", hint: "Aparência", run: toggleTheme },
       { label: "Ação: Exportar Backup Completo (.json)", hint: "Backup", run: () => downloadFullBackup() },
       { label: "Ação: Executar Watchdog de Serviços", hint: "Sistema", run: () => runWatchdogNow() },
+      { label: "Ação: Validar Motores Suricata & Snort (-T)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("config"); runIdsTest(); } },
+      { label: "Ação: Ver Alertas SIEM (Suricata/Snort)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("alerts"); } },
       { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
     );
     return items;
@@ -4861,6 +4883,7 @@
     const health = data.health || {};
     const posture = data.posture || { score: 0, grade: "—", label: "—", checks: [] };
     const ips = data.ips || {};
+    const idsEng = data.ids_engines || {};
     const ac = data.access || {};
     const vpn = data.vpn || {};
     const qos = data.qos || {};
@@ -4938,13 +4961,15 @@
         .join("");
       fpEl.innerHTML = `
         <div class="faceplate-brand">
-          <strong>FW APPLIANCE v4.0</strong>
+          <strong>FW APPLIANCE v5.0</strong>
           <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
         </div>
         <div class="faceplate-ports">${portsHtml}</div>
         <div class="faceplate-extras">
           <span class="fp-pill ${data.vlan_count ? "on" : ""}" data-goto="vlans">VLANs: ${data.vlan_count || 0}</span>
           <span class="fp-pill ${ips.enabled ? "on" : ""}" data-goto="ips">IPS: ${ips.enabled ? "ON" : "OFF"}</span>
+          <span class="fp-pill ${idsEng.suricata_enabled ? "on" : ""}" data-goto="ids">Suricata: ${idsEng.suricata_enabled ? escapeHtml(String(idsEng.suricata_mode || "ids").toUpperCase()) : "OFF"}</span>
+          <span class="fp-pill ${idsEng.snort_enabled ? "on" : ""}" data-goto="ids">Snort: ${idsEng.snort_enabled ? "ON" : "OFF"}</span>
           <span class="fp-pill ${vpn.enabled ? "on" : ""}" data-goto="vpn">VPN: ${vpn.connected_peers || 0}/${vpn.total_peers || 0}</span>
           <span class="fp-pill ${qos.enabled ? "on" : ""}" data-goto="qos">QoS: ${qos.enabled ? "ON" : "OFF"}</span>
         </div>
@@ -5000,10 +5025,11 @@
         </article>
 
         <article class="cc-card">
-          <div class="cc-card-header"><h3>Firewall &amp; Ameaças (IPS)</h3><button class="btn btn-ghost btn-xs" data-goto="ips">Abrir IPS</button></div>
+          <div class="cc-card-header"><h3>Firewall, IPS &amp; IDS (SIEM)</h3><button class="btn btn-ghost btn-xs" data-goto="ids">Abrir IDS/IPS</button></div>
           <div class="cc-stat-list">
             <div class="cc-stat-row"><span>IPs Banidos</span><strong>${ips.banned_count || 0}</strong></div>
             <div class="cc-stat-row"><span>Entradas em Feeds/GeoIP</span><strong>${ips.feed_entries || 0}</strong></div>
+            <div class="cc-stat-row"><span>Alertas Suricata/Snort</span><strong style="cursor:pointer" data-goto="ids">${idsEng.alerts_total || 0} (${idsEng.alerts_critical || 0} crít.)</strong></div>
             <div class="cc-stat-row"><span>Pacotes Bloqueados</span><strong>${drops.total || 0}</strong></div>
             <div class="threat-bar">
               ${seg(drops.ban, "threat-seg-ban")}
@@ -5352,10 +5378,427 @@
     });
   }
 
+  // --- FW v5.0: Suricata & Snort IDS/IPS Engines ---
+
+  function switchIdsTab(tab) {
+    state.idsTab = tab || "engines";
+    document.querySelectorAll("#ids-tabs [data-ids-tab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.idsTab === state.idsTab);
+    });
+    document.querySelectorAll("#view-ids .ids-pane").forEach((pane) => {
+      pane.classList.toggle("hidden", pane.id !== `ids-pane-${state.idsTab}`);
+    });
+    if (state.idsTab === "alerts") {
+      loadIdsAlerts().catch(() => {});
+    }
+    syncHostsPolling();
+  }
+
+  function renderIdsAlertsTable(data) {
+    const alerts = data?.alerts || [];
+    const sum = data?.summary || {};
+    $("ids-kpi-alerts").textContent = String(sum.total || 0);
+    $("ids-kpi-critical").textContent = `${sum.critical || 0} críticos · ${sum.blocked || 0} bloqueados`;
+
+    const topEl = $("ids-top-sigs");
+    if (topEl) {
+      const tops = sum.top_signatures || [];
+      const maxC = Math.max(1, ...tops.map((t) => Number(t.count || 0)));
+      topEl.innerHTML = tops.length
+        ? tops
+            .map(
+              (t) => `
+          <div class="ids-sig-stat">
+            <div class="cc-stat-row"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.signature)}</span><strong>${t.count}</strong></div>
+            <div class="rule-hit-bar"><div class="rule-hit-fill" style="width:${Math.round((t.count / maxC) * 100)}%"></div></div>
+          </div>`
+            )
+            .join("")
+        : `<p class="panel-subtitle" style="grid-column:1/-1">Nenhum alerta registrado nos arquivos EVE JSON / alert do Snort ainda.</p>`;
+    }
+
+    const tbody = $("ids-alerts-tbody");
+    if (!tbody) return;
+    const sevLabel = (s) => (s === 1 ? "Crítico" : s === 2 ? "Alto" : "Médio");
+    tbody.innerHTML = alerts.length
+      ? alerts
+          .map((a) => {
+            const ts = String(a.timestamp || "").replace("T", " ").slice(0, 19);
+            const srcPort = a.src_port ? `:${a.src_port}` : "";
+            const dstPort = a.dst_port ? `:${a.dst_port}` : "";
+            return `
+          <tr>
+            <td class="mono" style="white-space:nowrap">${escapeHtml(ts || "—")}</td>
+            <td><span class="ids-engine-pill ${escapeHtml(a.engine)}">${escapeHtml(a.engine)}</span></td>
+            <td><span class="sev-badge sev-${Number(a.severity) || 3}">${sevLabel(Number(a.severity))}</span></td>
+            <td>
+              <strong style="font-size:12.5px">${escapeHtml(a.signature)}</strong>
+              <div class="panel-subtitle mono">SID ${a.sid} · ${escapeHtml(a.category)}${a.detail ? ` · ${escapeHtml(a.detail)}` : ""}</div>
+            </td>
+            <td class="mono" style="font-size:11.5px">${escapeHtml(a.src_ip)}${srcPort} → ${escapeHtml(a.dst_ip)}${dstPort}</td>
+            <td>
+              <span class="proto-tag">${escapeHtml(a.proto)}</span>
+              <span class="badge ${String(a.action).includes("block") || String(a.action).includes("drop") ? "badge-drop" : "badge-neutral"}" style="font-size:10px">${escapeHtml(a.action)}</span>
+            </td>
+            <td class="action-row">
+              ${a.src_ip ? `<button type="button" class="btn btn-danger btn-xs" data-ids-ban="${escapeHtml(a.src_ip)}" data-ids-reason="${escapeHtml(`${a.engine.toUpperCase()} SID ${a.sid}: ${a.signature}`)}">Banir IP</button>` : ""}
+              ${a.sid ? `<button type="button" class="btn btn-ghost btn-xs" data-ids-suppress="${a.sid}">Silenciar SID</button>` : ""}
+            </td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px">Sem alertas para os filtros atuais.</td></tr>`;
+  }
+
+  async function loadIdsAlerts() {
+    const engine = $("ids-filter-engine")?.value || "all";
+    const severity = Number($("ids-filter-sev")?.value || 0);
+    const data = await api(`/api/ids/alerts?limit=120&engine=${encodeURIComponent(engine)}&severity=${severity}`);
+    renderIdsAlertsTable(data);
+  }
+
+  function fillIdsUi(data) {
+    state.idsData = data;
+    const cfg = data.config || {};
+    const bins = data.binaries || {};
+    const sum = data.alerts_summary || {};
+    const builtins = data.builtin_signatures || [];
+    const suppressed = new Set((cfg.suppressed_sids || []).map((x) => Number(x)));
+    const enabledBuiltins = new Set((cfg.enabled_builtin_sids || []).map((x) => Number(x)));
+
+    // KPIs
+    const suriState = cfg.suricata_enabled ? String(cfg.suricata_mode || "ids").toUpperCase() : "OFF";
+    $("ids-kpi-suri").textContent = suriState;
+    $("ids-kpi-suri-sub").textContent = bins.suricata_installed
+      ? `${bins.suricata_version || "Instalado"} (${bins.suricata_service_state})`
+      : "Não instalado (rode install.sh)";
+
+    $("ids-kpi-snort").textContent = cfg.snort_enabled ? "ATIVO" : "OFF";
+    $("ids-kpi-snort-sub").textContent = bins.snort_installed
+      ? `Snort v${bins.snort_major} (${bins.snort_service_state})`
+      : bins.fwsnort_installed
+      ? "Modo compatível: Suricata + fwsnort"
+      : "Regras via Suricata";
+
+    $("ids-kpi-alerts").textContent = String(sum.total || 0);
+    $("ids-kpi-critical").textContent = `${sum.critical || 0} críticos · ${sum.blocked || 0} bloqueados`;
+
+    const activeRules = enabledBuiltins.size + (cfg.custom_rules || []).length;
+    $("ids-kpi-rules").textContent = String(activeRules);
+    $("ids-kpi-community").textContent = `${data.snort_community_rules_count || 0} Snort Community`;
+
+    // Engine cards visual state & chips
+    $("ids-card-suricata")?.classList.toggle("active-card", Boolean(cfg.suricata_enabled));
+    $("ids-card-snort")?.classList.toggle("active-card", Boolean(cfg.snort_enabled));
+
+    const chip = (txt, cls) => `<span class="ids-meta-chip ${cls}">${escapeHtml(txt)}</span>`;
+    $("ids-suri-chips").innerHTML = [
+      chip(bins.suricata_installed ? "Binário instalado" : "Binário ausente", bins.suricata_installed ? "ok" : "warn"),
+      chip(`Serviço: ${bins.suricata_service_state || "unavailable"}`, bins.suricata_service_state === "active" ? "ok" : "off"),
+      chip(bins.suricata_update_installed ? "suricata-update OK" : "suricata-update ausente", bins.suricata_update_installed ? "ok" : "off"),
+    ].join("");
+
+    $("ids-snort-chips").innerHTML = [
+      chip(bins.snort_installed ? `Snort v${bins.snort_major}` : "Execução via Suricata", bins.snort_installed ? "ok" : "warn"),
+      chip(bins.fwsnort_installed ? "fwsnort OK" : "fwsnort ausente", bins.fwsnort_installed ? "ok" : "off"),
+      chip(`${data.snort_community_rules_count || 0} regras Community`, data.snort_community_rules_count ? "ok" : "off"),
+    ].join("");
+
+    // Form fields
+    $("ids-suri-enabled").checked = Boolean(cfg.suricata_enabled);
+    $("ids-suri-mode").value = cfg.suricata_mode || "ids";
+    $("ids-suri-nfq").value = String(cfg.suricata_nfq_num ?? 0);
+    $("ids-suri-bypass").checked = cfg.suricata_nfq_bypass !== false;
+    $("ids-suri-ifaces").value = (cfg.suricata_interfaces || []).join(", ");
+
+    $("ids-snort-enabled").checked = Boolean(cfg.snort_enabled);
+    $("ids-snort-mode").value = cfg.snort_mode || "ids";
+    $("ids-snort-iface").value = cfg.snort_interface || "";
+    $("ids-snort-url").value = cfg.snort_community_url || "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz";
+
+    $("ids-home-net").value = cfg.home_net || "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+    $("ids-autoban-enabled").checked = Boolean(cfg.auto_block_enabled);
+    $("ids-autoban-sev").value = String(cfg.auto_block_min_severity ?? 1);
+    $("ids-autoban-ttl").value = String(cfg.auto_block_ttl_minutes ?? 120);
+
+    // Feeds & Sources
+    const activeSources = new Set(cfg.suricata_sources || []);
+    $("ids-sources-grid").innerHTML = (data.available_sources || [])
+      .map(
+        (s) => `
+      <label class="ids-source-item">
+        <input type="checkbox" class="ids-src-chk" value="${escapeHtml(s.id)}" ${activeSources.has(s.id) ? "checked" : ""} />
+        <div>
+          <strong style="font-size:12.5px">${escapeHtml(s.label)}</strong>
+          <div class="panel-subtitle mono" style="font-size:10.5px">${escapeHtml(s.id)}</div>
+          <div class="panel-subtitle">${escapeHtml(s.description)}</div>
+        </div>
+      </label>`
+      )
+      .join("");
+    $("ids-suri-last-upd").textContent = `Última sincronização: ${cfg.suricata_last_update ? new Date(cfg.suricata_last_update).toLocaleString("pt-BR") : "nunca"}`;
+    $("ids-snort-count").textContent = String(data.snort_community_rules_count || 0);
+    $("ids-snort-last-upd").textContent = `Último download: ${cfg.snort_last_update ? new Date(cfg.snort_last_update).toLocaleString("pt-BR") : "nunca"}`;
+
+    // Suppressed SIDs
+    const supList = cfg.suppressed_sids || [];
+    $("ids-suppressed-list").innerHTML = supList.length
+      ? supList
+          .map(
+            (sid) => `<span class="ids-meta-chip warn mono">SID ${sid} <button type="button" class="btn btn-ghost btn-xs" style="padding:0 4px" data-ids-unsuppress="${sid}">×</button></span>`
+          )
+          .join("")
+      : `<span class="panel-subtitle">Nenhum SID silenciado.</span>`;
+
+    // Built-in signatures table
+    $("ids-builtins-tbody").innerHTML = builtins
+      .map(
+        (b) => `
+      <tr>
+        <td><input type="checkbox" class="ids-builtin-chk" value="${b.sid}" ${enabledBuiltins.has(Number(b.sid)) ? "checked" : ""} /></td>
+        <td class="mono">${b.sid}${suppressed.has(Number(b.sid)) ? ' <span class="badge badge-neutral" style="font-size:9px">SILENCIADA</span>' : ""}</td>
+        <td><span class="sev-badge sev-${b.severity}">${b.severity === 1 ? "Crítico" : b.severity === 2 ? "Alto" : "Médio"}</span></td>
+        <td><span class="badge badge-neutral">${escapeHtml(b.category)}</span></td>
+        <td>
+          <strong>${escapeHtml(b.name)}</strong>
+          <div class="panel-subtitle">${escapeHtml(b.description)}</div>
+        </td>
+      </tr>`
+      )
+      .join("");
+
+    // Rule templates
+    $("ids-rule-templates").innerHTML = (data.rule_templates || [])
+      .map(
+        (t) => `<button type="button" class="btn btn-secondary btn-xs" data-ids-tpl="${escapeHtml(t.rule)}">${escapeHtml(t.label)}</button>`
+      )
+      .join("");
+
+    // Custom rules table
+    const cr = cfg.custom_rules || [];
+    $("ids-custom-rules-tbody").innerHTML = cr.length
+      ? cr
+          .map(
+            (r) => `
+        <tr>
+          <td class="mono">${r.sid}</td>
+          <td><span class="badge ${r.action === "drop" || r.action === "reject" ? "badge-drop" : "badge-neutral"}">${escapeHtml(String(r.action || "alert").toUpperCase())}</span></td>
+          <td>${escapeHtml(r.msg || "—")}</td>
+          <td class="mono" style="font-size:11px;word-break:break-all">${escapeHtml(r.rule)}</td>
+          <td><button type="button" class="btn btn-danger btn-xs" data-ids-del-rule="${r.sid}">Remover</button></td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px">Nenhuma regra customizada adicionada.</td></tr>`;
+
+    // Config previews
+    const prev = data.previews || {};
+    $("ids-prev-suri").textContent = prev.suricata_yaml || "";
+    $("ids-prev-snort").textContent = prev.snort_config || "";
+    $("ids-prev-rules").textContent = prev.custom_rules || "";
+  }
+
+  function collectIdsSettingsPayload() {
+    const ifaces = $("ids-suri-ifaces")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const sources = [...document.querySelectorAll(".ids-src-chk:checked")].map((el) => el.value);
+    const builtins = [...document.querySelectorAll(".ids-builtin-chk:checked")].map((el) => Number(el.value));
+    return {
+      suricata_enabled: $("ids-suri-enabled").checked,
+      suricata_mode: $("ids-suri-mode").value,
+      suricata_interfaces: ifaces,
+      suricata_nfq_num: Number($("ids-suri-nfq").value || 0),
+      suricata_nfq_bypass: $("ids-suri-bypass").checked,
+      suricata_sources: sources.length ? sources : ["et/open"],
+      snort_enabled: $("ids-snort-enabled").checked,
+      snort_mode: $("ids-snort-mode").value,
+      snort_interface: $("ids-snort-iface").value.trim() || null,
+      snort_community_url: $("ids-snort-url").value.trim(),
+      home_net: $("ids-home-net").value.trim(),
+      auto_block_enabled: $("ids-autoban-enabled").checked,
+      auto_block_min_severity: Number($("ids-autoban-sev").value || 1),
+      auto_block_ttl_minutes: Number($("ids-autoban-ttl").value || 120),
+      enabled_builtin_sids: builtins,
+    };
+  }
+
+  async function renderIdsView() {
+    const data = await api("/api/ids");
+    fillIdsUi(data);
+    switchIdsTab(state.idsTab || "engines");
+    if (state.idsTab === "alerts") {
+      await loadIdsAlerts();
+    }
+  }
+
+  async function runIdsTest() {
+    const outEl = $("ids-test-output");
+    if (outEl) outEl.innerHTML = `<div class="ids-engine-card"><strong>Validando configurações…</strong></div>`;
+    try {
+      const res = await api("/api/ids/test", { method: "POST" });
+      if (outEl) {
+        outEl.innerHTML = ["suricata", "snort"]
+          .map((k) => {
+            const item = res[k] || {};
+            return `
+          <article class="ids-engine-card ${item.ok ? "active-card" : ""}">
+            <div class="ids-engine-head">
+              <h3>${k.toUpperCase()} <span class="badge ${item.ok ? "badge-accept" : "badge-drop"}">${item.ok ? "OK" : "AVISO"}</span></h3>
+            </div>
+            <pre class="ids-code-preview" style="min-height:90px">${escapeHtml(item.output || "Sem saída.")}</pre>
+          </article>`;
+          })
+          .join("");
+      }
+      toast("Validação Suricata & Snort concluída!", "info");
+    } catch (err) {
+      toast(err.message || "Falha ao validar motores.", "error");
+    }
+  }
+
+  function bindV5Events() {
+    $("ids-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ids-tab]");
+      if (btn) switchIdsTab(btn.dataset.idsTab);
+    });
+    $("btn-ids-refresh")?.addEventListener("click", () => renderIdsView().catch((err) => toast(err.message, "error")));
+    $("btn-ids-quick-test")?.addEventListener("click", () => {
+      switchIdsTab("config");
+      runIdsTest();
+    });
+    $("btn-ids-run-test")?.addEventListener("click", runIdsTest);
+
+    const saveSettings = async () => {
+      try {
+        const res = await api("/api/ids/settings", {
+          method: "PUT",
+          body: JSON.stringify(collectIdsSettingsPayload()),
+        });
+        fillIdsUi(res.status);
+        const notes = (res.notes || []).join(" · ");
+        if ($("ids-apply-notes")) $("ids-apply-notes").textContent = notes ? `Status: ${notes}` : "";
+        toast(notes || "Configurações Suricata & Snort salvas!", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao salvar motores IDS/IPS.", "error");
+      }
+    };
+
+    $("ids-settings-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      saveSettings();
+    });
+    $("btn-ids-save-builtins")?.addEventListener("click", saveSettings);
+
+    $("ids-filter-engine")?.addEventListener("change", () => loadIdsAlerts().catch(() => {}));
+    $("ids-filter-sev")?.addEventListener("change", () => loadIdsAlerts().catch(() => {}));
+    $("ids-alerts-live")?.addEventListener("change", syncHostsPolling);
+    $("btn-ids-reload-alerts")?.addEventListener("click", () => loadIdsAlerts().catch((err) => toast(err.message, "error")));
+
+    $("btn-ids-update-suri")?.addEventListener("click", async () => {
+      toast("Executando suricata-update…", "info");
+      try {
+        const res = await api("/api/ids/suricata/update", { method: "POST" });
+        toast(res.ok ? "Feeds Suricata atualizados!" : res.output || "suricata-update indisponível neste host.", res.ok ? "success" : "warning");
+        await renderIdsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("btn-ids-dl-snort")?.addEventListener("click", async () => {
+      toast("Baixando Snort Community Rules…", "info");
+      try {
+        const res = await api("/api/ids/snort/download", { method: "POST" });
+        toast(res.ok ? `${res.rules_count} regras Snort Community carregadas!` : `Falha no download: ${res.error}`, res.ok ? "success" : "error");
+        await renderIdsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("ids-rule-templates")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ids-tpl]");
+      if (btn) $("ids-rule-input").value = btn.dataset.idsTpl;
+    });
+
+    $("ids-rule-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/ids/rules", {
+          method: "POST",
+          body: JSON.stringify({ rule: $("ids-rule-input").value.trim() }),
+        });
+        $("ids-rule-input").value = "";
+        fillIdsUi(res.status);
+        toast(`Regra SID ${res.rule.sid} adicionada!`, "success");
+      } catch (err) {
+        toast(err.message || "Regra inválida.", "error");
+      }
+    });
+
+    $("ids-custom-rules-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ids-del-rule]");
+      if (!btn) return;
+      const sid = Number(btn.dataset.idsDelRule);
+      if (!confirm(`Remover regra customizada SID ${sid}?`)) return;
+      try {
+        const res = await api(`/api/ids/rules/${sid}`, { method: "DELETE" });
+        fillIdsUi(res.status);
+        toast(`Regra SID ${sid} removida.`, "info");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("ids-alerts-tbody")?.addEventListener("click", async (e) => {
+      const ban = e.target.closest("[data-ids-ban]");
+      if (ban) {
+        const ip = ban.dataset.idsBan;
+        try {
+          await api("/api/ips/bans", {
+            method: "POST",
+            body: JSON.stringify({ ip, reason: ban.dataset.idsReason || "IDS Alert", ttl_minutes: 120 }),
+          });
+          toast(`IP ${ip} banido via IPS!`, "success");
+        } catch (err) {
+          toast(err.message || "Falha ao banir IP.", "error");
+        }
+        return;
+      }
+      const sup = e.target.closest("[data-ids-suppress]");
+      if (sup) {
+        const sid = Number(sup.dataset.idsSuppress);
+        try {
+          await api(`/api/ids/suppress/${sid}`, { method: "POST" });
+          toast(`SID ${sid} silenciado.`, "info");
+          await renderIdsView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+
+    $("ids-suppressed-list")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ids-unsuppress]");
+      if (!btn) return;
+      const sid = Number(btn.dataset.idsUnsuppress);
+      try {
+        await api(`/api/ids/suppress/${sid}`, { method: "DELETE" });
+        toast(`SID ${sid} reativado.`, "success");
+        await renderIdsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
     bindV4Events();
+    bindV5Events();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

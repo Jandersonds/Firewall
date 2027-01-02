@@ -66,9 +66,10 @@ http://<IP_DO_SERVIDOR>:8080
 
 ---
 
-## Funcionalidades Completas (FW v4.0)
+## Funcionalidades Completas (FW v5.0)
 
-- **Control Center Enterprise**: dashboard unificado com **5 medidores circulares SVG** (**Nota de Postura de Segurança A–F**, CPU, RAM, Disco e Conntrack), **faceplate virtual das 4 portas físicas** (`WAN1`, `WAN2`, `LAN`, `LAN_BACKUP` com LEDs de status e pills de VLAN/IPS/VPN/QoS) e matriz de cards (Serviços, Ameaças IPS, Usuários/Portal/SNI, VPN WireGuard, Top 5 Hosts e Checklist de Hardening com botão `Corrigir →`).
+- **Suricata & Snort IDS/IPS + EVE JSON SIEM (v5.0)**: gerenciamento unificado de **Suricata** (modo IDS passivo `af-packet` ou IPS inline `NFQUEUE --queue-bypass`) e **Snort** (detecção automática v2 `alert_fast` ou v3 `Lua/JSON`), feeds `suricata-update` (`et/open`, `oisf/trafficid`, `sslbl/ssl-fp-blacklist`, `sslbl/ja3-fingerprints`, `tgreen/hunting`, `ptresearch/attackdetection`), download de **Snort Community Rules**, 10 assinaturas embutidas (`SID 9000001–9000010`), editor seguro de regras customizadas com templates, supressão de falso-positivo por SID, validação `suricata -T` / `snort -T`, alertas consolidados com **banimento de IP em 1 clique** e integração automática de auto-ban via `ipset` IPS. *(Nota Debian 12/13: como o pacote `snort` não está nos repositórios estáveis, o `install.sh` instala `suricata`, `suricata-update` e `fwsnort` — executando assinaturas Snort `.rules` nativamente — e detecta/controla automaticamente o binário `snort` se instalado, além de deixar o helper opcional `/usr/local/bin/fw-install-snort3.sh`.)*
+- **Control Center Enterprise**: dashboard unificado com **5 medidores circulares SVG** (**Nota de Postura de Segurança A–F**, CPU, RAM, Disco e Conntrack), **faceplate virtual das 4 portas físicas** (`WAN1`, `WAN2`, `LAN`, `LAN_BACKUP` com LEDs de status e pills de VLAN/IPS/Suricata/Snort/VPN/QoS) e matriz de cards (Serviços, Ameaças IPS/IDS SIEM, Usuários/Portal/SNI, VPN WireGuard, Top 5 Hosts e Checklist de Hardening com botão `Corrigir →`).
 - **Tema Enterprise Claro (padrão) + Modo SOC Escuro + Menu Lateral Recolhível**: rail lateral azul-marinho executivo com opção de recolher para ícones e alternador instantâneo de tema.
 - **Captura de Pacotes ao Vivo (`tcpdump` Web Analyzer)**: capture tráfego filtrado por interface, protocolo (`TCP/UDP/ICMP/DNS/HTTP/HTTPS/ARP`), host ou porta com resumo de protocolos, *top talkers*, download `.txt` e **bloqueio de IP em 1 clique no IPS**.
 - **Objetos de Rede & Aliases de Serviço**: cadastre Hosts, Sub-redes, Grupos de IPs e Serviços reutilizáveis e carregue-os diretamente na criação de regras.
@@ -78,9 +79,9 @@ http://<IP_DO_SERVIDOR>:8080
 - **Segurança & IPS (Threat Defense)**: motor baseado em `ipset` + `iptables` com descarte de `INVALID`, Anti Port-Scan (`NULL/XMAS/FIN/SYN+FIN`), Anti SYN/ICMP Flood (`hashlimit`), **Threat Intelligence Feeds** (Spamhaus DROP, Feodo Tracker, Emerging Threats, FireHOL L1 + URLs customizadas), **Bloqueio GeoIP por país** (IPDeny), **whitelist protegida** e **Auto-Ban** com TTL (integrado à proteção contra força bruta no login).
 - **QoS & Controle de Banda (`tc HTB`)**: controle real de banda de Upload (WAN) e Download (LAN) com **`fq_codel`** e **`CAKE`** (anti-bufferbloat), prioridade automática para **VoIP** (DSCP EF / SIP `5060`) e regras por IP/CIDR com taxa garantida, teto e prioridade (1 a 4).
 - **VPN WireGuard**: servidor `wg0` completo com geração de chaves Curve25519, gestão de Peers (Full Tunnel ou Split Tunnel), regras `iptables` automáticas, exportação `.conf`, **QR Code SVG** (`qrencode`) e telemetria ao vivo (`handshake`, `endpoint`, `RX/TX`).
-- **Sistema, SQLite, Watchdog, Alertas & Diagnóstico**: painel de saúde (CPU, RAM, Disco, Conntrack, temperatura, serviços), histórico persistente em **SQLite (7 dias)**, **Watchdog** auto-cura para `squid` e `dnsmasq`, central de alertas via **Webhook**, **Telegram** e **SMTP** (com teste instantâneo e cooldown), além de caixa de diagnóstico segura (`ping`, `traceroute`, `dig`, teste TCP).
+- **Sistema, SQLite, Watchdog, Alertas & Diagnóstico**: painel de saúde (CPU, RAM, Disco, Conntrack, temperatura, serviços), histórico persistente em **SQLite (7 dias)**, **Watchdog** auto-cura para `squid`, `dnsmasq`, `suricata` e `snort`, central de alertas via **Webhook**, **Telegram** e **SMTP** (com teste instantâneo e cooldown), além de caixa de diagnóstico segura (`ping`, `traceroute`, `dig`, teste TCP).
 - **Hardening do Painel**: troca de senha/usuário direto na interface (hash PBKDF2-HMAC-SHA256 com revogação imediata de sessões antigas), rate limiting / lockout contra força bruta (HTTP `429`), validação CSRF de origem, cabeçalhos de segurança HTTP e **HTTPS opcional (`FIREWALL_TLS=1`)**.
-- **Backup Completo do Appliance & Histórico de Revisões**: exporte/importe um único bundle `.json` (`fw-backup/v4`, incluindo `objects.json` e `rules.v4`) e mantenha até **20 revisões completas** com restauração em 1 clique e snapshot pré-restore automático.
+- **Backup Completo do Appliance & Histórico de Revisões**: exporte/importe um único bundle `.json` (`fw-backup/v5`, incluindo `objects.json`, `ids_engines.json` e `rules.v4`) e mantenha até **20 revisões completas** com restauração em 1 clique e snapshot pré-restore automático.
 - **UX Moderna (`Ctrl+K`)**: **Command Palette global (`Ctrl+K`)** para navegação e ações rápidas em qualquer tela.
 - **VLANs (802.1Q)**: crie múltiplas subinterfaces VLAN sobre a mesma porta Trunk (ex.: `ens5.10`, `ens5.20`, `ens5.30`) direto pelo painel web — sem precisar de novas placas físicas — com persistência em `/etc/network/interfaces.d/99-fw-vlans`, módulo `8021q` no boot, liberação automática de Internet e opção de isolamento entre redes internas (Visitantes/IoT/DMZ).
 - **Servidor DHCP (`dnsmasq`)**: pools DHCP independentes para `LAN`, `LAN_BACKUP` e cada **VLAN** (com faixa sugerida automaticamente, DNS, gateway, lease time e reservas estáticas MAC → IP fixo), validado com `dnsmasq --test` e bloqueado automaticamente nas portas WAN.
@@ -126,8 +127,8 @@ fw/
 │   └── fw.service             # Serviço systemd (fw-restore.sh + fw-start.sh)
 ├── web/
 │   ├── requirements.txt
-│   ├── app/                   # FastAPI, IPTables, Dual-WAN/PBR, IPS, QoS, VPN, Proxy/SNI, Watchdog
-│   └── static/                # Interface Web v3.0 (HTML/CSS/JS, Dark/Light, Ctrl+K)
+│   ├── app/                   # FastAPI, IPTables, Suricata/Snort, Dual-WAN/PBR, IPS, QoS, VPN, Proxy/SNI
+│   └── static/                # Interface Web v5.0 (HTML/CSS/JS, Enterprise Light/SOC Dark, Ctrl+K)
 └── tests/
     └── test_firewall_api.py   # Testes automatizados (pytest)
 ```

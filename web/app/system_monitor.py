@@ -294,6 +294,8 @@ class SystemMonitor:
             ("fw", "Painel FW (API/Web)"),
             ("squid", "Proxy / Inspeção SNI (Squid)"),
             ("dnsmasq", "DHCP / Filtro DNS (dnsmasq)"),
+            ("suricata", "IDS/IPS Suricata"),
+            ("snort", "IDS/IPS Snort"),
             (f"wg-quick@{wg_if}", f"VPN WireGuard ({wg_if})"),
         ]
         out = []
@@ -521,6 +523,17 @@ class SystemMonitor:
                 a_cfg = self.access_control.load_config()
                 any_pool = any(p.get("enabled") for p in d_cfg.get("pools", []))
                 checks.append(("dnsmasq", bool(any_pool or a_cfg.get("dns_filter_enabled"))))
+            except Exception:
+                pass
+
+        if getattr(self, "ids_engines", None):
+            try:
+                ic = self.ids_engines.load_config()
+                bins = self.ids_engines.detect_binaries()
+                if bins.get("suricata_installed"):
+                    checks.append(("suricata", bool(ic.get("suricata_enabled"))))
+                if bins.get("snort_installed"):
+                    checks.append(("snort", bool(ic.get("snort_enabled"))))
             except Exception:
                 pass
 

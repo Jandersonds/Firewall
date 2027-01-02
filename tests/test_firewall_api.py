@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -1591,7 +1592,7 @@ def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
 
     # Full backup export redacts secrets by default & ignores disallowed filenames on import
     bundle = client.get("/api/backup/export-full", headers=headers).json()
-    assert bundle["schema"] == "fw-backup/v4"
+    assert bundle["schema"] == "fw-backup/v5"
     assert bundle["configs"]["alerts.json"]["telegram_bot_token"] is None
 
     bundle["configs"]["../evil.json"] = {"hack": True}
@@ -1688,6 +1689,213 @@ def test_v4_rolling_backup_history(tmp_path: Path):
     rst = client.post(f"/api/backup/history/{fname}/restore?apply_firewall=false", headers=headers)
     assert rst.status_code == 200
     assert client.delete(f"/api/backup/history/{fname}", headers=headers).status_code == 200
+
+
+# ============================================================
+# v5.0 Tests: Suricata & Snort IDS/IPS Engines + EVE JSON SIEM
+# ============================================================
+
+
+def test_v5_ids_parsers_and_validation():
+    from app.ids_engine_manager import (
+        IdsEngineError,
+        parse_snort_alert_lines,
+        parse_suricata_eve_lines,
+        validate_ids_rule,
+    )
+
+    good = validate_ids_rule('alert tcp $EXTERNAL_NET any -> $HOME_NET 22 (msg:"SSH Probe"; flags:S; sid:9100099; rev:1;)')
+    assert good["sid"] == 9100099
+    assert good["msg"] == "SSH Probe"
+    assert good["action"] == "alert"
+
+    for bad_rule in (
+        "",
+        "# commented rule",
+        "rm -rf /",
+        'alert tcp any any -> any 80 (msg:"No SID";)',
+        'alert tcp any any -> any 80 (msg:"Bad parens"; sid:9100001;',
+        "alert tcp any any -> any 80\nalert tcp any any -> any 443 (sid:9100002;)",
+    ):
+        with pytest.raises(IdsEngineError):
+            validate_ids_rule(bad_rule)
+
+    eve_lines = [
+        json.dumps({"event_type": "dns", "dns": {"rrname": "example.com"}}),
+        json.dumps({
+            "event_type": "alert",
+            "timestamp": "2027-01-02T10:00:00.000000+0000",
+            "proto": "TCP",
+            "src_ip": "198.51.100.42",
+            "src_port": 54321,
+            "dest_ip": "10.10.20.1",
+            "dest_port": 80,
+            "http": {"hostname": "app.local"},
+            "alert": {
+                "severity": 1,
+                "signature_id": 9000003,
+                "signature": "FW-IDS Tentativa SQL Injection HTTP",
+                "category": "Web Application Attack",
+                "action": "blocked",
+            },
+        }),
+    ]
+    suri_alerts = parse_suricata_eve_lines(eve_lines)
+    assert len(suri_alerts) == 1
+    assert suri_alerts[0]["engine"] == "suricata"
+    assert suri_alerts[0]["severity"] == 1
+    assert suri_alerts[0]["src_ip"] == "198.51.100.42"
+    assert suri_alerts[0]["action"] == "blocked"
+    assert suri_alerts[0]["detail"] == "app.local"
+
+    snort_lines = [
+        '01/02-10:01:02.123456  [**] [1:9000002:1] FW-IDS Possivel Forca Bruta SSH [**] [Classification: Attempted Administrator Privilege Gain] [Priority: 2] {TCP} 203.0.113.9:44123 -> 10.10.20.1:22',
+        json.dumps({
+            "timestamp": "01/02-10:02:00",
+            "priority": 1,
+            "sid": 9000005,
+            "msg": "FW-IDS Log4Shell JNDI Exploit",
+            "class": "attempted-admin",
+            "action": "drop",
+            "proto": "TCP",
+            "src_addr": "198.51.100.77",
+            "src_port": 39111,
+            "dst_addr": "10.10.20.10",
+            "dst_port": 8080,
+            "service": "http",
+        }),
+    ]
+    snort_alerts = parse_snort_alert_lines(snort_lines)
+    assert len(snort_alerts) == 2
+    assert snort_alerts[0]["sid"] == 9000005
+    assert snort_alerts[0]["severity"] == 1
+    assert snort_alerts[1]["sid"] == 9000002
+    assert snort_alerts[1]["src_ip"] == "203.0.113.9"
+    assert snort_alerts[1]["dst_port"] == 22
+
+
+def test_v5_ids_engines_api_and_control_center(tmp_path: Path):
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Initial status exposes binaries, templates, built-in signatures, and previews
+    st = client.get("/api/ids", headers=headers)
+    assert st.status_code == 200
+    body = st.json()
+    assert len(body["builtin_signatures"]) == 10
+    assert len(body["rule_templates"]) >= 4
+    assert "af-packet:" in body["previews"]["suricata_yaml"]
+    assert "HOME_NET" in body["previews"]["snort_config"]
+
+    # Enable Suricata in inline IPS mode + Snort rules + custom HOME_NET
+    upd = client.put(
+        "/api/ids/settings",
+        json={
+            "suricata_enabled": True,
+            "suricata_mode": "ips",
+            "suricata_interfaces": ["ens4", "ens6"],
+            "suricata_nfq_num": 0,
+            "suricata_nfq_bypass": True,
+            "suricata_sources": ["et/open", "sslbl/ja3-fingerprints"],
+            "snort_enabled": True,
+            "snort_mode": "ips",
+            "home_net": "10.10.20.0/24,192.168.1.0/24",
+            "auto_block_enabled": True,
+            "auto_block_min_severity": 1,
+            "auto_block_ttl_minutes": 90,
+            "enabled_builtin_sids": [9000001, 9000003, 9000005],
+        },
+        headers=headers,
+    )
+    assert upd.status_code == 200
+    custom_rules_txt = upd.json()["status"]["previews"]["custom_rules"]
+    # Severity-1 rules automatically promoted to drop in IPS mode!
+    assert "drop http any any -> any any" in custom_rules_txt
+    assert "sid:9000003;" in custom_rules_txt
+    assert "sid:9000005;" in custom_rules_txt
+    assert "sid:9000001;" in custom_rules_txt
+    # Disabled builtin excluded
+    assert "sid:9000002;" not in custom_rules_txt
+
+    # Security posture credits active IDS engine
+    sc = client.get("/api/system/security-score", headers=headers).json()
+    assert sc["max_score"] == 100
+    assert sc["ids_engines_active"] is True
+    assert sc["suricata_active"] is True
+    assert sc["snort_active"] is True
+    assert next(c for c in sc["checks"] if c["id"] == "ips_enabled")["passed"] is True
+
+    # Invalid HOME_NET rejected
+    bad_cfg = client.put("/api/ids/settings", json={"home_net": "not-a-cidr;id"}, headers=headers)
+    assert bad_cfg.status_code == 422
+
+    # Custom rule CRUD + SID suppression
+    bad_rule = client.post("/api/ids/rules", json={"rule": "invalid rule syntax here"}, headers=headers)
+    assert bad_rule.status_code == 400
+
+    add_r = client.post(
+        "/api/ids/rules",
+        json={"rule": 'drop tcp any any -> any 23 (msg:"FW-CUSTOM Bloqueio Telnet"; flags:S; sid:9100001; rev:1;)'},
+        headers=headers,
+    )
+    assert add_r.status_code == 201
+    assert "sid:9100001;" in add_r.json()["status"]["previews"]["custom_rules"]
+
+    sup = client.post("/api/ids/suppress/9100001", headers=headers)
+    assert sup.status_code == 200
+    assert 9100001 in sup.json()["suppressed_sids"]
+    assert "sid:9100001;" not in client.get("/api/ids", headers=headers).json()["previews"]["custom_rules"]
+
+    unsup = client.delete("/api/ids/suppress/9100001", headers=headers)
+    assert unsup.status_code == 200
+    assert 9100001 not in unsup.json()["suppressed_sids"]
+
+    del_r = client.delete("/api/ids/rules/9100001", headers=headers)
+    assert del_r.status_code == 200
+    assert client.delete("/api/ids/rules/9999999", headers=headers).status_code == 404
+
+    # Test endpoint works cleanly even when binaries are absent
+    tst = client.post("/api/ids/test", headers=headers)
+    assert tst.status_code == 200
+    assert "suricata" in tst.json() and "snort" in tst.json()
+
+    # Consolidated alerts endpoint reads EVE JSON & Snort alert logs written to configured paths
+    eve_file = tmp_path / "eve.json"
+    eve_file.write_text(
+        json.dumps({
+            "event_type": "alert",
+            "timestamp": "2027-01-02T11:00:00Z",
+            "proto": "TCP",
+            "src_ip": "198.51.100.55",
+            "src_port": 44444,
+            "dest_ip": "10.10.20.1",
+            "dest_port": 80,
+            "alert": {"severity": 1, "signature_id": 9000003, "signature": "SQLi Test", "category": "exploit", "action": "blocked"},
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    ids_cfg = app.state.ids_engines.load_config()
+    ids_cfg["suricata_eve_path"] = str(eve_file)
+    app.state.ids_engines.save_config(ids_cfg)
+
+    alerts = client.get("/api/ids/alerts?engine=suricata&severity=1", headers=headers)
+    assert alerts.status_code == 200
+    assert alerts.json()["summary"]["total"] == 1
+    assert alerts.json()["summary"]["critical"] == 1
+    assert alerts.json()["summary"]["blocked"] == 1
+
+    # Control Center aggregates v5.0 ids_engines metrics
+    cc = client.get("/api/control-center", headers=headers)
+    assert cc.status_code == 200
+    ids_cc = cc.json()["ids_engines"]
+    assert ids_cc["suricata_enabled"] is True
+    assert ids_cc["suricata_mode"] == "ips"
+    assert ids_cc["snort_enabled"] is True
+    assert ids_cc["alerts_total"] == 1
+    assert ids_cc["alerts_critical"] == 1
+
 
 
 

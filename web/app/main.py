@@ -41,6 +41,8 @@ from .models import (
     FlushRequest,
     FullBackupImportRequest,
     HostBlockRequest,
+    IdsCustomRuleCreate,
+    IdsEngineSettingsUpdate,
     IpForwardUpdate,
     IpsBanCreate,
     IpsSettingsUpdate,
@@ -69,6 +71,7 @@ from .models import (
     VpnSettingsUpdate,
     ZonesApplyRequest,
 )
+from .ids_engine_manager import IdsEngineError, IdsEngineManager
 from .network_manager import NetworkError, NetworkManager
 from .objects_manager import ObjectsError, ObjectsManager
 from .packet_capture import run_packet_capture
@@ -120,6 +123,8 @@ def create_app(
         traffic_monitor=traffic,
     )
     ips = ips_manager or IpsManager(cfg, net, fw, zones, alert_callback=sys_mon.dispatch_alert)
+    ids_engines = IdsEngineManager(cfg, fw, zones_manager=zones, ips_manager=ips, alert_callback=sys_mon.dispatch_alert)
+    sys_mon.ids_engines = ids_engines  # type: ignore[attr-defined]
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
     objects_mgr = ObjectsManager(cfg, fw)
@@ -133,12 +138,13 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="4.0.0",
-        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos & Packet Capture).",
+        version="5.0.0",
+        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata, Snort, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos & Packet Capture).",
     )
 
     app.state.settings = cfg
     app.state.objects = objects_mgr
+    app.state.ids_engines = ids_engines
     app.state.network = net
     app.state.firewall = fw
     app.state.zones = zones
@@ -1183,7 +1189,8 @@ def create_app(
         px_st = proxy.get_status()
         al_cfg = sys_mon.load_config()
         vpn_st = vpn.get_status()
-        return compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st)
+        ids_st = ids_engines.get_status()
+        return compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st, ids_st)
 
     @app.get("/api/control-center")
     def get_control_center(user: str = require_user):
@@ -1196,7 +1203,8 @@ def create_app(
         px_st = proxy.get_status()
         vpn_st = vpn.get_status()
         al_cfg = sys_mon.load_config()
-        posture = compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st)
+        ids_st = ids_engines.get_status()
+        posture = compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st, ids_st)
 
         try:
             top_hosts = (dhcp.list_hosts().get("hosts") or [])
@@ -1218,6 +1226,10 @@ def create_app(
         except Exception:
             vlan_count = 0
 
+        ids_cfg = ids_st.get("config", {})
+        ids_bins = ids_st.get("binaries", {})
+        ids_sum = ids_st.get("alerts_summary", {})
+
         return {
             "firewall": fw_ov,
             "system": sys_info,
@@ -1232,6 +1244,21 @@ def create_app(
                 "banned_count": ips_st["totals"]["banned_count"],
                 "feed_entries": ips_st["totals"]["feed_entries"] + ips_st["totals"]["geoip_entries"],
                 "drops": ips_st["totals"]["drops"],
+            },
+            "ids_engines": {
+                "suricata_enabled": bool(ids_cfg.get("suricata_enabled", False)),
+                "suricata_mode": ids_cfg.get("suricata_mode", "ids"),
+                "suricata_installed": bool(ids_bins.get("suricata_installed", False)),
+                "suricata_service_state": ids_bins.get("suricata_service_state", "unavailable"),
+                "snort_enabled": bool(ids_cfg.get("snort_enabled", False)),
+                "snort_mode": ids_cfg.get("snort_mode", "ids"),
+                "snort_installed": bool(ids_bins.get("snort_installed", False)),
+                "snort_service_state": ids_bins.get("snort_service_state", "unavailable"),
+                "fwsnort_installed": bool(ids_bins.get("fwsnort_installed", False)),
+                "alerts_total": int(ids_sum.get("total", 0)),
+                "alerts_critical": int(ids_sum.get("critical", 0)),
+                "alerts_blocked": int(ids_sum.get("blocked", 0)),
+                "custom_rules_count": len(ids_cfg.get("custom_rules") or []),
             },
             "access": {
                 "portal_enabled": bool(ac_st.get("enabled", False)),
@@ -1257,6 +1284,75 @@ def create_app(
             "top_hosts": top_hosts,
             "recent_audit": fw.get_audit_log(limit=10),
         }
+
+    # --- v5.0: Suricata & Snort IDS/IPS Engines ---
+
+    @app.get("/api/ids")
+    def get_ids_engines(user: str = require_user):
+        return ids_engines.get_status()
+
+    @app.put("/api/ids/settings")
+    def update_ids_engines_settings(body: IdsEngineSettingsUpdate, user: str = require_user):
+        try:
+            return ids_engines.update_settings(body, actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ids/test")
+    def test_ids_engines(user: str = require_user):
+        fw.log_audit(user, "ids_test", "Validação de configuração Suricata & Snort")
+        return ids_engines.test_configs()
+
+    @app.post("/api/ids/suricata/update")
+    def update_suricata_feeds(user: str = require_user):
+        try:
+            return ids_engines.update_suricata_rules(actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ids/snort/download")
+    def download_snort_rules(user: str = require_user):
+        try:
+            return ids_engines.download_snort_community_rules(actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ids/alerts")
+    def get_ids_alerts(
+        limit: int = Query(default=120, ge=1, le=500),
+        engine: str = Query(default="all", pattern="^(all|suricata|snort)$"),
+        severity: int = Query(default=0, ge=0, le=3),
+        user: str = require_user,
+    ):
+        return ids_engines.get_alerts(limit=limit, engine=engine, severity=severity)
+
+    @app.post("/api/ids/rules", status_code=status.HTTP_201_CREATED)
+    def add_ids_custom_rule(body: IdsCustomRuleCreate, user: str = require_user):
+        try:
+            return ids_engines.add_custom_rule(body.rule, actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/ids/rules/{sid}")
+    def delete_ids_custom_rule(sid: int, user: str = require_user):
+        try:
+            return ids_engines.delete_custom_rule(sid, actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/ids/suppress/{sid}")
+    def suppress_ids_sid(sid: int, user: str = require_user):
+        try:
+            return ids_engines.suppress_sid(sid, actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/ids/suppress/{sid}")
+    def unsuppress_ids_sid(sid: int, user: str = require_user):
+        try:
+            return ids_engines.unsuppress_sid(sid, actor=user)
+        except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app
 
