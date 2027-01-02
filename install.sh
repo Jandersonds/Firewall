@@ -36,6 +36,21 @@ echo "============================================================"
 
 # 1. Instalar pacotes necessários via apt
 echo "[1/6] Atualizando índices e instalando pacotes via apt-get..."
+
+ARCH="$(uname -m)"
+HAS_SSE42=1
+if [ "${ARCH}" = "x86_64" ] && ! grep -qw sse4_2 /proc/cpuinfo 2>/dev/null; then
+  HAS_SSE42=0
+  # Recupera automaticamente caso uma execução anterior tenha sido abortada por sse4.2-support (comum em VMs QEMU/KVM com CPU genérica)
+  for broken_pkg in suricata libhyperscan5 sse4.2-support; do
+    if dpkg-query -W -f='${Status}\n' "${broken_pkg}" 2>/dev/null | grep -vq "not-installed"; then
+      echo "      [AVISO] Removendo pacote incompatível sem SSE4.2: ${broken_pkg}..."
+      dpkg --purge --force-depends --force-remove-reinstreq "${broken_pkg}" >/dev/null 2>&1 || true
+    fi
+  done
+  dpkg --configure -a >/dev/null 2>&1 || true
+fi
+
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   iptables \
@@ -49,8 +64,6 @@ apt-get install -y --no-install-recommends \
   squid-openssl \
   wireguard-tools \
   qrencode \
-  suricata \
-  suricata-update \
   fwsnort \
   openssl \
   apache2-utils \
@@ -65,11 +78,25 @@ apt-get install -y --no-install-recommends \
   python3-venv \
   python3-pip
 
+# Suricata no Debian 13 (amd64) exige libhyperscan5 (instrução de CPU SSE4.2)
+if [ "${HAS_SSE42}" -eq 1 ]; then
+  if ! apt-get install -y --no-install-recommends suricata suricata-update; then
+    echo "      [AVISO] Falha ao instalar 'suricata'; limpando estado parcial e prosseguindo sem Suricata..."
+    dpkg --purge --force-depends --force-remove-reinstreq suricata libhyperscan5 sse4.2-support >/dev/null 2>&1 || true
+    dpkg --configure -a >/dev/null 2>&1 || true
+  fi
+else
+  echo "      [AVISO] CPU sem instrução SSE4.2 detectada (${ARCH})."
+  echo "              No Debian 13, 'suricata' depende de libhyperscan5 (SSE4.2)."
+  echo "              Pulando 'suricata' para não interromper a instalação (fwsnort instalado normalmente)."
+  echo "              Dica KVM/QEMU: mude o tipo de CPU da VM para 'host' (host-passthrough), reinicie e rode install.sh novamente."
+fi
+
 # Pacote 'snort' não existe nos repositórios estáveis do Debian 12/13; instala somente se disponível no apt
 if apt-cache show snort >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends snort || echo "      [AVISO] Não foi possível instalar 'snort' via apt; regras Snort serão executadas via Suricata."
 else
-  echo "      [INFO] Pacote 'snort' indisponível neste repositório Debian — Suricata + fwsnort executarão assinaturas Snort (.rules) nativamente."
+  echo "      [INFO] Pacote 'snort' indisponível neste repositório Debian — use Suricata (com SSE4.2) ou fwsnort para regras Snort (.rules)."
 fi
 
 # 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard/suricata
@@ -92,7 +119,7 @@ if [ -d /run/systemd/system ]; then
     systemctl disable squid >/dev/null 2>&1 || true
     echo "      squid-openssl instalado (será ativado ao habilitar o Proxy/Inspeção no painel)."
   fi
-  if [ ! -f /etc/fw/ids_engines.json ]; then
+  if [ ! -f /etc/fw/ids_engines.json ] && systemctl list-unit-files suricata.service >/dev/null 2>&1; then
     systemctl stop suricata >/dev/null 2>&1 || true
     systemctl disable suricata >/dev/null 2>&1 || true
     echo "      suricata instalado (será ativado ao habilitar o motor IDS/IPS no painel)."
