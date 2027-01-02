@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css?v=5.0.1" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=5.1.1" />
 </head>
 <body>
   <!-- Login View -->
@@ -23,7 +23,7 @@
           </svg>
         </div>
         <div>
-          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v5.0</span></h1>
+          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v5.1</span></h1>
           <p class="login-subtitle">Enterprise Control Center · Debian NGFW</p>
         </div>
       </div>
@@ -58,7 +58,7 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-name">FW 5.0</span>
+          <span class="brand-name">FW 5.1</span>
           <span id="sidebar-host" class="brand-host mono">fw</span>
         </div>
       </div>
@@ -138,6 +138,10 @@
         <button class="nav-item" data-view="system" id="nav-system" title="Sistema & Alertas">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
           <span>Sistema &amp; Alertas</span>
+        </button>
+        <button class="nav-item" data-view="packages" id="nav-packages" title="Pacotes & Módulos">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          <span>Pacotes &amp; Módulos</span>
         </button>
         <button class="nav-item" data-view="network" id="nav-network" title="Rede & Conexões">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="6" height="6" rx="1"/><rect x="16" y="4" width="6" height="6" rx="1"/><rect x="9" y="14" width="6" height="6" rx="1"/><path d="M5 10v2a2 2 0 002 2h10a2 2 0 002-2v-2"/><path d="M12 12v2"/></svg>
@@ -2559,6 +2563,96 @@
           </section>
         </section>
 
+        <!-- VIEW: PACOTES & MÓDULOS DO FIREWALL (v5.1) -->
+        <section id="view-packages" class="view hidden">
+          <div class="metrics-strip">
+            <article class="metric-card">
+              <span class="metric-label">Progresso da Instalação</span>
+              <strong id="pkg-kpi-pct" class="metric-value mono">0%</strong>
+              <div class="pkg-progress-wrap"><div id="pkg-kpi-bar" class="pkg-progress-fill" style="width:0%"></div></div>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Pacotes Instalados</span>
+              <strong id="pkg-kpi-installed" class="metric-value mono">0 / 0</strong>
+              <span id="pkg-kpi-essential" class="metric-sub">Essenciais: 0 / 0</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Pendentes (Compatíveis)</span>
+              <strong id="pkg-kpi-missing" class="metric-value mono">0</strong>
+              <span id="pkg-kpi-unavailable" class="metric-sub">0 indisponíveis no apt</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Saúde dpkg / CPU</span>
+              <strong id="pkg-kpi-health" class="metric-value mono">—</strong>
+              <span id="pkg-kpi-cpu" class="metric-sub">Detectando arquitetura…</span>
+            </article>
+          </div>
+
+          <div id="pkg-broken-banner" class="pkg-broken-banner hidden">
+            <div>
+              <strong>Atenção — Pacotes pendentes/quebrados no dpkg:</strong>
+              <span id="pkg-broken-list" class="mono"></span>
+            </div>
+            <button type="button" id="btn-pkg-repair-banner" class="btn btn-danger btn-sm">Reparar dpkg Agora</button>
+          </div>
+
+          <section id="pkg-apt-unavailable" class="ids-notice hidden">
+            <div>
+              <strong>Modo somente consulta:</strong> Utilitários <code>apt-get</code>/<code>dpkg-query</code> não estão disponíveis neste ambiente. Em um servidor Debian real, esta tela permite instalar, remover e reparar cada módulo diretamente pelo painel com log ao vivo.
+            </div>
+          </section>
+
+          <section id="pkg-job-panel" class="panel hidden">
+            <div class="panel-header">
+              <div>
+                <h2 id="pkg-job-title">Operação de Pacotes</h2>
+                <p id="pkg-job-msg" class="panel-subtitle">Aguardando…</p>
+              </div>
+              <span id="pkg-job-badge" class="badge badge-neutral">Ocioso</span>
+            </div>
+            <div class="pkg-progress-wrap" style="margin-bottom:10px">
+              <div id="pkg-job-bar" class="pkg-progress-fill" style="width:0%"></div>
+            </div>
+            <pre id="pkg-job-logs" class="pkg-console"></pre>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Central de Pacotes &amp; Módulos do Firewall</h2>
+                <p class="panel-subtitle">Acompanhe o status real no <code>dpkg</code>/<code>apt</code>, instale módulos pendentes ou remova pacotes opcionais com segurança (catálogo restrito).</p>
+              </div>
+              <div class="action-row">
+                <button type="button" id="btn-pkg-refresh" class="btn btn-ghost btn-sm">Atualizar Lista</button>
+                <button type="button" id="btn-pkg-update-index" class="btn btn-secondary btn-sm">apt-get update</button>
+                <button type="button" id="btn-pkg-repair" class="btn btn-secondary btn-sm">Reparar dpkg</button>
+                <button type="button" id="btn-pkg-install-missing" class="btn btn-primary btn-sm">Instalar Faltantes</button>
+              </div>
+            </div>
+
+            <div class="pkg-filter-bar" style="margin-bottom:12px">
+              <div id="pkg-category-chips" class="pkg-chips"></div>
+              <input id="pkg-search-input" type="text" class="pkg-search" placeholder="Filtrar pacote ou descrição…" />
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Pacote / Módulo</th>
+                    <th>Categoria</th>
+                    <th>Status</th>
+                    <th>Versão</th>
+                    <th>Descrição</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="pkg-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
         <!-- VIEW: AUDIT -->
         <section id="view-audit" class="view hidden">
           <section class="panel">
@@ -2826,6 +2920,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/app.js?v=5.0.0"></script>
+  <script src="/static/js/app.js?v=5.1.1"></script>
 </body>
 </html>

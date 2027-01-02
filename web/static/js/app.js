@@ -26,6 +26,7 @@
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
     system: "Sistema & Alertas",
+    packages: "Pacotes & Módulos",
     network: "Rede & Conexões",
     backup: "Backup & Snapshots",
     audit: "Auditoria",
@@ -63,6 +64,10 @@
     idsTab: "engines",
     idsAlertsTimer: null,
     idsAlertFilter: { engine: "all", severity: 0 },
+    packagesData: null,
+    pkgCategory: "ALL",
+    pkgSearch: "",
+    pkgJobTimer: null,
     qosData: null,
     vpnData: null,
     currentVpnConf: { name: "peer", text: "" },
@@ -182,6 +187,10 @@
     if (state.idsAlertsTimer) {
       clearInterval(state.idsAlertsTimer);
       state.idsAlertsTimer = null;
+    }
+    if (state.pkgJobTimer) {
+      clearInterval(state.pkgJobTimer);
+      state.pkgJobTimer = null;
     }
   }
 
@@ -363,6 +372,7 @@
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
       else if (viewName === "system") await renderSystemView();
+      else if (viewName === "packages") await renderPackagesView();
       else if (viewName === "network") await renderNetworkView();
       else if (viewName === "backup") await renderBackupView();
       else if (viewName === "audit") await renderAuditView();
@@ -4368,6 +4378,7 @@
       { label: "Ação: Executar Watchdog de Serviços", hint: "Sistema", run: () => runWatchdogNow() },
       { label: "Ação: Validar Motores Suricata & Snort (-T)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("config"); runIdsTest(); } },
       { label: "Ação: Ver Alertas SIEM (Suricata/Snort)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("alerts"); } },
+      { label: "Ação: Ver / Instalar Pacotes do Firewall", hint: "Sistema", run: () => switchView("packages") },
       { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
     );
     return items;
@@ -4961,7 +4972,7 @@
         .join("");
       fpEl.innerHTML = `
         <div class="faceplate-brand">
-          <strong>FW APPLIANCE v5.0</strong>
+          <strong>FW APPLIANCE v5.1</strong>
           <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
         </div>
         <div class="faceplate-ports">${portsHtml}</div>
@@ -5794,11 +5805,259 @@
     });
   }
 
+  // --- FW v5.1: Firewall Packages & Modules Manager ---
+
+  function pkgStateLabel(st) {
+    if (st === "installed") return "Instalado";
+    if (st === "broken") return "Quebrado / Parcial";
+    if (st === "incompatible_cpu") return "Requer SSE4.2";
+    if (st === "unavailable_repo") return "Fora do apt";
+    return "Não instalado";
+  }
+
+  function renderPkgJob(job) {
+    const panel = $("pkg-job-panel");
+    if (!panel) return;
+    if (!job || (!job.running && (!job.logs || !job.logs.length) && job.exit_code === null)) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const actionMap = {
+      install: "Instalação de Pacote",
+      remove: "Remoção de Pacote",
+      install_missing: "Instalação em Lote",
+      update_index: "Atualização de Índices (apt-get update)",
+      repair: "Reparo dpkg / apt",
+    };
+    $("pkg-job-title").textContent = `${actionMap[job.action] || "Operação"}${job.targets?.length ? ` · ${job.targets.slice(0, 4).join(", ")}${job.targets.length > 4 ? "…" : ""}` : ""}`;
+    $("pkg-job-msg").textContent = job.message || "—";
+
+    const badge = $("pkg-job-badge");
+    const bar = $("pkg-job-bar");
+    bar.style.width = `${Math.max(0, Math.min(100, Number(job.progress_pct || 0)))}%`;
+    bar.classList.remove("warn", "err");
+
+    if (job.running) {
+      badge.className = "badge badge-neutral";
+      badge.textContent = `Executando (${job.progress_pct || 0}%)`;
+    } else if (job.exit_code === 0) {
+      badge.className = "badge badge-accept";
+      badge.textContent = "Concluído";
+    } else {
+      badge.className = "badge badge-drop";
+      badge.textContent = `Erro (${job.exit_code})`;
+      bar.classList.add("err");
+    }
+
+    const consoleEl = $("pkg-job-logs");
+    consoleEl.textContent = (job.logs || []).join("\n") || "Aguardando saída do comando…";
+    consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function startPkgJobPolling() {
+    if (state.pkgJobTimer) {
+      clearInterval(state.pkgJobTimer);
+      state.pkgJobTimer = null;
+    }
+    state.pkgJobTimer = setInterval(async () => {
+      if (!state.authenticated || state.currentView !== "packages") {
+        clearInterval(state.pkgJobTimer);
+        state.pkgJobTimer = null;
+        return;
+      }
+      try {
+        const job = await api("/api/packages/job");
+        renderPkgJob(job);
+        if (!job.running) {
+          clearInterval(state.pkgJobTimer);
+          state.pkgJobTimer = null;
+          toast(job.exit_code === 0 ? "Operação de pacotes concluída!" : `Operação finalizada com código ${job.exit_code}.`, job.exit_code === 0 ? "success" : "warning");
+          await renderPackagesView(false);
+        }
+      } catch {
+        clearInterval(state.pkgJobTimer);
+        state.pkgJobTimer = null;
+      }
+    }, 1500);
+  }
+
+  function renderPackagesTable() {
+    const data = state.packagesData;
+    const tbody = $("pkg-tbody");
+    if (!data || !tbody) return;
+    const q = (state.pkgSearch || "").trim().toLowerCase();
+    const jobRunning = Boolean(data.job?.running);
+
+    const filtered = (data.packages || []).filter((p) => {
+      if (state.pkgCategory === "PENDING") {
+        if (p.state === "installed") return false;
+      } else if (state.pkgCategory !== "ALL" && p.category !== state.pkgCategory) {
+        return false;
+      }
+      if (q) {
+        const hay = `${p.name} ${p.label} ${p.category} ${p.description} ${p.note || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    tbody.innerHTML = filtered.length
+      ? filtered
+          .map((p) => {
+            const essTag = p.essential ? ' <span class="badge badge-neutral" style="font-size:9px">ESSENCIAL</span>' : "";
+            const noteHtml = p.note ? `<div class="pkg-note">${escapeHtml(p.note)}</div>` : "";
+            const aliasHtml =
+              p.matched_package && p.matched_package !== p.name
+                ? ` <span class="panel-subtitle mono" style="font-size:10px">(via ${escapeHtml(p.matched_package)})</span>`
+                : "";
+            const installBtn = p.state === "installed"
+              ? ""
+              : `<button type="button" class="btn btn-primary btn-xs" data-pkg-install="${escapeHtml(p.name)}" ${!p.can_install || jobRunning ? "disabled" : ""}>${p.state === "broken" ? "Reinstalar" : "Instalar"}</button>`;
+            const removeBtn = p.can_remove
+              ? `<button type="button" class="btn btn-danger btn-xs" data-pkg-remove="${escapeHtml(p.name)}" ${jobRunning ? "disabled" : ""}>Remover</button>`
+              : p.essential && p.state === "installed"
+              ? `<span class="panel-subtitle" style="font-size:10.5px">Protegido</span>`
+              : "";
+            return `
+          <tr>
+            <td>
+              <strong>${escapeHtml(p.label)}</strong>${essTag}
+              <div class="panel-subtitle mono" style="font-size:11px">${escapeHtml(p.name)}${aliasHtml}</div>
+            </td>
+            <td><span class="pkg-cat-badge">${escapeHtml(p.category)}</span></td>
+            <td><span class="pkg-state ${escapeHtml(p.state)}">${escapeHtml(pkgStateLabel(p.state))}</span></td>
+            <td class="mono" style="font-size:11px">${escapeHtml(p.version || "—")}</td>
+            <td>
+              <span style="font-size:12px">${escapeHtml(p.description)}</span>
+              ${noteHtml}
+            </td>
+            <td class="action-row">${installBtn}${removeBtn || (installBtn ? "" : `<span class="panel-subtitle">—</span>`)}</td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px">Nenhum pacote encontrado para este filtro.</td></tr>`;
+  }
+
+  async function renderPackagesView(refreshApt = false) {
+    const data = await api(`/api/packages${refreshApt ? "?refresh=true" : ""}`);
+    state.packagesData = data;
+    const c = data.counts || {};
+
+    $("pkg-kpi-pct").textContent = `${data.progress_pct || 0}%`;
+    const kpiBar = $("pkg-kpi-bar");
+    kpiBar.style.width = `${data.progress_pct || 0}%`;
+    kpiBar.classList.toggle("warn", (data.progress_pct || 0) < 80 && !data.broken_count);
+    kpiBar.classList.toggle("err", Boolean(data.broken_count));
+
+    $("pkg-kpi-installed").textContent = `${c.installed || 0} / ${c.total || 0}`;
+    $("pkg-kpi-essential").textContent = `Essenciais: ${c.essential_installed || 0} / ${c.essential || 0}`;
+
+    $("pkg-kpi-missing").textContent = String(c.missing || 0);
+    $("pkg-kpi-unavailable").textContent = `${(c.unavailable_repo || 0) + (c.incompatible || 0)} incompat./fora do apt`;
+
+    $("pkg-kpi-health").textContent = data.broken_count ? `${data.broken_count} pend.` : data.apt_available ? "SAUDÁVEL" : "CONSULTA";
+    $("pkg-kpi-cpu").textContent = `${data.arch || "—"} · ${data.has_sse42 ? "SSE4.2 OK" : "Sem SSE4.2"}`;
+
+    $("pkg-apt-unavailable")?.classList.toggle("hidden", Boolean(data.apt_available));
+    const brokenBanner = $("pkg-broken-banner");
+    if (brokenBanner) {
+      brokenBanner.classList.toggle("hidden", !data.broken_count);
+      if (data.broken_count) {
+        $("pkg-broken-list").textContent = ` ${(data.broken_packages || []).join(", ")}`;
+      }
+    }
+
+    const disableBatch = !data.apt_available || Boolean(data.job?.running);
+    const missingBtn = $("btn-pkg-install-missing");
+    if (missingBtn) {
+      missingBtn.disabled = disableBatch || !c.missing_compatible;
+      missingBtn.textContent = !data.apt_available
+        ? "Requer apt/dpkg"
+        : c.missing_compatible
+        ? `Instalar Faltantes (${c.missing_compatible})`
+        : "Tudo Instalado";
+    }
+    if ($("btn-pkg-update-index")) $("btn-pkg-update-index").disabled = disableBatch;
+    if ($("btn-pkg-repair")) $("btn-pkg-repair").disabled = disableBatch;
+
+    // Category chips
+    const chips = [
+      { id: "ALL", label: `Todos (${c.total || 0})` },
+      { id: "PENDING", label: `Pendentes (${(c.missing || 0) + (c.broken || 0) + (c.incompatible || 0) + (c.unavailable_repo || 0)})` },
+      ...(data.categories || []).map((cat) => ({ id: cat, label: cat })),
+    ];
+    $("pkg-category-chips").innerHTML = chips
+      .map(
+        (ch) => `<button type="button" class="pkg-chip ${state.pkgCategory === ch.id ? "active" : ""}" data-pkg-cat="${escapeHtml(ch.id)}">${escapeHtml(ch.label)}</button>`
+      )
+      .join("");
+
+    renderPackagesTable();
+    renderPkgJob(data.job);
+    if (data.job?.running) {
+      startPkgJobPolling();
+    }
+  }
+
+  function bindV51Events() {
+    $("btn-pkg-refresh")?.addEventListener("click", () => renderPackagesView(true).catch((err) => toast(err.message, "error")));
+    $("pkg-search-input")?.addEventListener("input", (e) => {
+      state.pkgSearch = e.target.value || "";
+      renderPackagesTable();
+    });
+    $("pkg-category-chips")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-pkg-cat]");
+      if (!chip) return;
+      state.pkgCategory = chip.dataset.pkgCat || "ALL";
+      document.querySelectorAll("#pkg-category-chips .pkg-chip").forEach((b) => b.classList.toggle("active", b === chip));
+      renderPackagesTable();
+    });
+
+    const runPkgAction = async (url, confirmMsg) => {
+      if (confirmMsg && !confirm(confirmMsg)) return;
+      try {
+        const job = await api(url, { method: "POST" });
+        renderPkgJob(job);
+        startPkgJobPolling();
+        toast("Operação iniciada! Acompanhe o log acima.", "info");
+      } catch (err) {
+        toast(err.message || "Falha ao executar ação de pacotes.", "error");
+      }
+    };
+
+    $("btn-pkg-update-index")?.addEventListener("click", () => runPkgAction("/api/packages/update-index"));
+    $("btn-pkg-install-missing")?.addEventListener("click", () =>
+      runPkgAction("/api/packages/install-missing", "Instalar todos os pacotes compatíveis pendentes do firewall?")
+    );
+    $("btn-pkg-repair")?.addEventListener("click", () =>
+      runPkgAction("/api/packages/repair", "Executar reparo automático do dpkg/apt (remove pacotes incompatíveis sem SSE4.2 se existirem)?")
+    );
+    $("btn-pkg-repair-banner")?.addEventListener("click", () =>
+      runPkgAction("/api/packages/repair", "Reparar os pacotes pendentes/quebrados no dpkg agora?")
+    );
+
+    $("pkg-tbody")?.addEventListener("click", (e) => {
+      const inst = e.target.closest("[data-pkg-install]");
+      if (inst) {
+        const pkg = inst.dataset.pkgInstall;
+        runPkgAction(`/api/packages/${encodeURIComponent(pkg)}/install`, `Instalar o pacote '${pkg}'?`);
+        return;
+      }
+      const rem = e.target.closest("[data-pkg-remove]");
+      if (rem) {
+        const pkg = rem.dataset.pkgRemove;
+        runPkgAction(`/api/packages/${encodeURIComponent(pkg)}/remove`, `Remover o pacote opcional '${pkg}'?`);
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
     bindV4Events();
     bindV5Events();
+    bindV51Events();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

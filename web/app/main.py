@@ -74,6 +74,7 @@ from .models import (
 from .ids_engine_manager import IdsEngineError, IdsEngineManager
 from .network_manager import NetworkError, NetworkManager
 from .objects_manager import ObjectsError, ObjectsManager
+from .packages_manager import PackagesError, PackagesManager
 from .packet_capture import run_packet_capture
 from .proxy_manager import ProxyError, ProxyManager
 from .qos_manager import QosError, QosManager
@@ -128,6 +129,7 @@ def create_app(
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
     objects_mgr = ObjectsManager(cfg, fw)
+    packages_mgr = PackagesManager(cfg, fw)
     zones.alert_callback = sys_mon.dispatch_alert
     login_throttle = LoginThrottle(
         max_attempts=cfg.login_max_attempts,
@@ -138,12 +140,13 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="5.0.0",
-        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata, Snort, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos & Packet Capture).",
+        version="5.1.0",
+        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata, Snort, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos, Packet Capture & Pacotes).",
     )
 
     app.state.settings = cfg
     app.state.objects = objects_mgr
+    app.state.packages = packages_mgr
     app.state.ids_engines = ids_engines
     app.state.network = net
     app.state.firewall = fw
@@ -1352,6 +1355,51 @@ def create_app(
         try:
             return ids_engines.unsuppress_sid(sid, actor=user)
         except IdsEngineError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v5.1: Firewall Packages & Modules Manager ---
+
+    @app.get("/api/packages")
+    def get_packages_status(refresh: bool = Query(default=False), user: str = require_user):
+        return packages_mgr.get_status(force_apt_check=refresh)
+
+    @app.get("/api/packages/job")
+    def get_packages_job(user: str = require_user):
+        return packages_mgr.get_job_status()
+
+    @app.post("/api/packages/update-index")
+    def update_packages_index(user: str = require_user):
+        try:
+            return packages_mgr.update_index(actor=user)
+        except PackagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/packages/install-missing")
+    def install_missing_packages(user: str = require_user):
+        try:
+            return packages_mgr.install_missing(actor=user)
+        except PackagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/packages/repair")
+    def repair_packages_dpkg(user: str = require_user):
+        try:
+            return packages_mgr.repair_dpkg(actor=user)
+        except PackagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/packages/{name}/install")
+    def install_single_package(name: str, user: str = require_user):
+        try:
+            return packages_mgr.install_package(name, actor=user)
+        except PackagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/packages/{name}/remove")
+    def remove_single_package(name: str, user: str = require_user):
+        try:
+            return packages_mgr.remove_package(name, actor=user)
+        except PackagesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

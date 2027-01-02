@@ -1897,6 +1897,73 @@ def test_v5_ids_engines_api_and_control_center(tmp_path: Path):
     assert ids_cc["alerts_critical"] == 1
 
 
+# ============================================================
+# v5.1 Tests: Firewall Packages & Modules Manager
+# ============================================================
+
+
+def test_v51_packages_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import app.packages_manager as pm_mod
+    from app.packages_manager import parse_dpkg_query_output
+
+    sample_dpkg = "\n".join([
+        "iptables\tii \t1.8.11-2",
+        "ipset\tii \t7.22-1",
+        "dnsutils\tii \t1:9.20.30",
+        "fwsnort\tiU \t1.6.8-2",
+        "librte-eal25\tiU \t24.11.8",
+        "dnsmasq\trc \t2.91-1",
+    ])
+    parsed = parse_dpkg_query_output(sample_dpkg)
+    assert parsed["iptables"]["state"] == "installed"
+    assert parsed["dnsutils"]["state"] == "installed"
+    assert parsed["fwsnort"]["state"] == "broken"
+    assert parsed["librte-eal25"]["state"] == "broken"
+    assert parsed["dnsmasq"]["state"] == "removed"
+
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    pkg_mgr = app.state.packages
+    monkeypatch.setattr(pkg_mgr, "_has_apt", lambda: True)
+    monkeypatch.setattr(pkg_mgr, "_query_dpkg", lambda: parsed)
+    monkeypatch.setattr(pkg_mgr, "_check_apt_availability", lambda force=False: {"snort": False})
+    monkeypatch.setattr(pm_mod, "detect_cpu_sse42", lambda: False)
+
+    res = client.get("/api/packages", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["has_sse42"] is False
+    assert body["broken_count"] == 2
+    by_name = {p["name"]: p for p in body["packages"]}
+    assert by_name["iptables"]["state"] == "installed"
+    assert by_name["iptables"]["can_remove"] is False
+    assert by_name["bind9-dnsutils"]["state"] == "installed"
+    assert by_name["bind9-dnsutils"]["matched_package"] == "dnsutils"
+    assert by_name["fwsnort"]["state"] == "broken"
+    assert by_name["suricata"]["state"] == "incompatible_cpu"
+    assert by_name["suricata"]["can_install"] is False
+    assert by_name["snort"]["state"] == "unavailable_repo"
+    assert by_name["snort"]["can_install"] is False
+    assert by_name["dnsmasq"]["state"] == "missing"
+    assert by_name["dnsmasq"]["can_install"] is True
+
+    # Allowlist rejects arbitrary package names
+    assert client.post("/api/packages/netcat-openbsd;id/install", headers=headers).status_code == 400
+    # Essential package cannot be removed
+    assert client.post("/api/packages/iptables/remove", headers=headers).status_code == 400
+    # SSE4.2 guard blocks Suricata on CPUs lacking SSE4.2
+    assert client.post("/api/packages/suricata/install", headers=headers).status_code == 400
+    # Unavailable repo package blocked cleanly
+    assert client.post("/api/packages/snort/install", headers=headers).status_code == 400
+    # Job endpoint always returns clean status
+    job = client.get("/api/packages/job", headers=headers)
+    assert job.status_code == 200
+    assert job.json()["running"] is False
+
+
+
 
 
 
