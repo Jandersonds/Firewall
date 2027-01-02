@@ -41,14 +41,16 @@ ARCH="$(uname -m)"
 HAS_SSE42=1
 if [ "${ARCH}" = "x86_64" ] && ! grep -qw sse4_2 /proc/cpuinfo 2>/dev/null; then
   HAS_SSE42=0
-  # Recupera automaticamente caso uma execução anterior tenha sido abortada por sse4.2-support (comum em VMs QEMU/KVM com CPU genérica)
-  for broken_pkg in suricata libhyperscan5 sse4.2-support; do
+  # Recupera automaticamente caso uma execução anterior tenha sido abortada por sse4.2-support (inclui suricata, libhyperscan5 e DPDK librte-*)
+  SSE42_DEPS="$(dpkg-query -W -f='${Package} ${Pre-Depends} ${Depends}\n' 2>/dev/null | awk '/sse4\.2-support/{print $1}' | sort -u || true)"
+  for broken_pkg in suricata libhyperscan5 ${SSE42_DEPS} sse4.2-support; do
     if dpkg-query -W -f='${Status}\n' "${broken_pkg}" 2>/dev/null | grep -vq "not-installed"; then
       echo "      [AVISO] Removendo pacote incompatível sem SSE4.2: ${broken_pkg}..."
       dpkg --purge --force-depends --force-remove-reinstreq "${broken_pkg}" >/dev/null 2>&1 || true
     fi
   done
   dpkg --configure -a >/dev/null 2>&1 || true
+  apt-get -f install -y --no-install-recommends >/dev/null 2>&1 || true
 fi
 
 apt-get update -qq
