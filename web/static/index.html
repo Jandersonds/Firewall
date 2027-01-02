@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css?v=5.1.1" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=6.0.0" />
 </head>
 <body>
   <!-- Login View -->
@@ -23,7 +23,7 @@
           </svg>
         </div>
         <div>
-          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v5.1</span></h1>
+          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v6.0</span></h1>
           <p class="login-subtitle">Enterprise Control Center · Debian NGFW</p>
         </div>
       </div>
@@ -42,7 +42,7 @@
       </form>
 
       <footer class="login-footer">
-        <span>Next-Gen Firewall · Suricata · Snort · IPS · QoS · WireGuard</span>
+        <span>Next-Gen Firewall · Suricata IDS/IPS · IPS · QoS · WireGuard</span>
       </footer>
     </section>
   </main>
@@ -58,7 +58,7 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-name">FW 5.1</span>
+          <span class="brand-name">FW 6.0</span>
           <span id="sidebar-host" class="brand-host mono">fw</span>
         </div>
       </div>
@@ -91,9 +91,9 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
           <span>Segurança &amp; IPS</span>
         </button>
-        <button class="nav-item" data-view="ids" id="nav-ids" title="IDS/IPS · Suricata & Snort">
+        <button class="nav-item" data-view="ids" id="nav-ids" title="Suricata IDS/IPS & SIEM">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 2.5"/><path d="M4.9 4.9l2.1 2.1M19.1 4.9l-2.1 2.1"/></svg>
-          <span>Suricata &amp; Snort</span>
+          <span>Suricata IDS/IPS</span>
         </button>
         <button class="nav-item" data-view="proxy" id="nav-proxy" title="Proxy, Portal & Web">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
@@ -1781,7 +1781,7 @@
           </section>
         </section>
 
-        <!-- VIEW: SURICATA & SNORT IDS/IPS (v5.0) -->
+        <!-- VIEW: SURICATA IDS/IPS & EVE JSON SIEM (v6.0) -->
         <section id="view-ids" class="view hidden">
           <div class="metrics-strip">
             <article class="metric-card">
@@ -1790,124 +1790,120 @@
               <span id="ids-kpi-suri-sub" class="metric-sub">Detectando binário…</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Motor Snort</span>
-              <strong id="ids-kpi-snort" class="metric-value mono">OFF</strong>
-              <span id="ids-kpi-snort-sub" class="metric-sub">Compatível via Suricata</span>
+              <span class="metric-label">Perfil / Drops Kernel</span>
+              <strong id="ids-kpi-profile" class="metric-value mono">balanced</strong>
+              <span id="ids-kpi-drops" class="metric-sub">Sem stats EVE ainda</span>
             </article>
             <article class="metric-card">
               <span class="metric-label">Alertas SIEM</span>
               <strong id="ids-kpi-alerts" class="metric-value mono">0</strong>
-              <span id="ids-kpi-critical" class="metric-sub">0 críticos</span>
+              <span id="ids-kpi-critical" class="metric-sub">0 críticos · 0 bloqueados</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Regras Ativas</span>
-              <strong id="ids-kpi-rules" class="metric-value mono">10</strong>
-              <span id="ids-kpi-community" class="metric-sub">0 Snort Community</span>
+              <span class="metric-label">Assinaturas Ativas</span>
+              <strong id="ids-kpi-rules" class="metric-value mono">15</strong>
+              <span id="ids-kpi-suppressed" class="metric-sub">0 silenciadas</span>
             </article>
           </div>
 
           <div class="ids-tabs-bar">
             <div class="ids-tabs" id="ids-tabs">
-              <button type="button" class="ids-tab active" data-ids-tab="engines">Motores &amp; Status</button>
-              <button type="button" class="ids-tab" data-ids-tab="alerts">Alertas ao Vivo (SIEM)</button>
+              <button type="button" class="ids-tab active" data-ids-tab="engine">Motor &amp; Perfis</button>
+              <button type="button" class="ids-tab" data-ids-tab="alerts">Alertas SIEM</button>
+              <button type="button" class="ids-tab" data-ids-tab="events">Eventos EVE (DNS/HTTP/TLS)</button>
               <button type="button" class="ids-tab" data-ids-tab="feeds">Assinaturas &amp; Feeds</button>
               <button type="button" class="ids-tab" data-ids-tab="rules">Regras Customizadas</button>
-              <button type="button" class="ids-tab" data-ids-tab="config">Testes &amp; Config</button>
+              <button type="button" class="ids-tab" data-ids-tab="diag">Diagnóstico &amp; Config</button>
             </div>
             <div class="action-row">
               <button type="button" id="btn-ids-refresh" class="btn btn-ghost btn-sm">Atualizar</button>
-              <button type="button" id="btn-ids-quick-test" class="btn btn-secondary btn-sm">Validar Motores (-T)</button>
+              <button type="button" id="btn-ids-hot-reload" class="btn btn-secondary btn-sm">Hot Reload</button>
+              <button type="button" id="btn-ids-quick-test" class="btn btn-secondary btn-sm">Validar (-T)</button>
             </div>
           </div>
 
-          <!-- TAB 1: Motores & Status -->
-          <div id="ids-pane-engines" class="ids-pane form-stack">
-            <div id="ids-debian-note" class="ids-notice">
+          <!-- TAB 1: Motor & Perfis -->
+          <div id="ids-pane-engine" class="ids-pane form-stack">
+            <div id="ids-hero-card" class="suri-hero-card">
               <div>
-                <strong>Nota Debian 12/13:</strong> O pacote oficial <code>suricata</code> (+ <code>suricata-update</code> e <code>fwsnort</code>) é instalado automaticamente pelo <code>install.sh</code> e executa nativamente assinaturas no formato Snort (<code>.rules</code>) em modo IDS (<code>af-packet</code>) ou IPS inline (<code>NFQUEUE</code>). Se o binário <code>snort</code> (v2/v3) estiver instalado, o painel também o controla diretamente.
+                <h2 style="margin:0 0 4px;display:flex;align-items:center;gap:8px">
+                  Suricata 7 IDS/IPS
+                  <span id="ids-hero-badge" class="badge badge-neutral">INATIVO</span>
+                </h2>
+                <div id="ids-suri-chips" class="ids-engine-meta"></div>
+              </div>
+              <div class="action-row">
+                <button type="button" id="btn-ids-goto-packages" class="btn btn-ghost btn-sm">Pacotes &amp; Módulos →</button>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="ids-suri-enabled" />
+                  <span>Motor Ativo</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="ids-sse42-warn" class="ids-notice hidden">
+              <div>
+                <strong>Atenção (CPU sem SSE4.2):</strong> No Debian 13 o pacote oficial <code>suricata</code> depende de <code>libhyperscan5</code> (instrução <code>SSE4.2</code>). Em VMs KVM/QEMU, troque o modelo de CPU virtual para <strong><code>host</code> (host-passthrough)</strong>, reinicie a VM e instale o Suricata pela tela <strong>Pacotes &amp; Módulos</strong>.
               </div>
             </div>
 
             <form id="ids-settings-form" class="form-stack">
-              <div class="ids-engines-grid">
-                <article id="ids-card-suricata" class="ids-engine-card">
-                  <div class="ids-engine-head">
-                    <div>
-                      <h3>Suricata IDS/IPS <span class="ids-engine-pill suricata">EVE JSON</span></h3>
-                      <p class="panel-subtitle">Inspeção multi-thread (HTTP/TLS/DNS/SSH), JA3 e bloqueio inline via <code>NFQUEUE</code>.</p>
-                    </div>
-                    <label class="toggle-inline">
-                      <input type="checkbox" id="ids-suri-enabled" />
-                      <span>Ativo</span>
-                    </label>
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Modo de Operação</h2>
+                    <p class="panel-subtitle">Escolha entre detecção passiva (sem impacto no tráfego) ou prevenção ativa inline via <code>NFQUEUE</code>.</p>
                   </div>
-                  <div id="ids-suri-chips" class="ids-engine-meta"></div>
-                  <div class="form-row-2">
-                    <div class="field">
-                      <label for="ids-suri-mode">Modo de Operação</label>
-                      <select id="ids-suri-mode">
-                        <option value="ids">IDS Passivo (af-packet — apenas alerta)</option>
-                        <option value="ips">IPS Inline (NFQUEUE — bloqueia ataques críticos)</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="ids-suri-nfq">Fila NFQUEUE (IPS)</label>
-                      <input id="ids-suri-nfq" type="number" min="0" max="65535" value="0" />
-                    </div>
+                  <button type="submit" class="btn btn-primary btn-sm">Salvar &amp; Aplicar Suricata</button>
+                </div>
+
+                <input type="hidden" id="ids-suri-mode" value="ids" />
+                <div class="suri-mode-grid">
+                  <button type="button" class="suri-mode-card active" data-suri-mode="ids" id="suri-mode-card-ids">
+                    <strong>IDS Passivo (<code>af-packet</code>)</strong>
+                    <span class="panel-subtitle">Espelha e analisa o tráfego multi-thread com zero latência e zero risco de queda. Gera alertas EVE JSON e pode banir atacantes via <code>ipset</code>.</span>
+                  </button>
+                  <button type="button" class="suri-mode-card" data-suri-mode="ips" id="suri-mode-card-ips">
+                    <strong>IPS Inline (<code>NFQUEUE</code>)</strong>
+                    <span class="panel-subtitle">Promove assinaturas críticas (Sev 1) automaticamente para <code>DROP</code> inline e inspeciona pacotes antes de liberar. Fail-open opcional protege a rede.</span>
+                  </button>
+                </div>
+
+                <div class="form-row-3" style="margin-top:14px">
+                  <div class="field">
+                    <label for="ids-suri-profile">Perfil de Desempenho</label>
+                    <select id="ids-suri-profile">
+                      <option value="low-mem">Baixa Memória (1–2 GB RAM)</option>
+                      <option value="balanced">Balanceado (2–4 GB RAM)</option>
+                      <option value="high-throughput">Alta Vazão (8 GB+ RAM)</option>
+                    </select>
                   </div>
                   <div class="field">
-                    <label for="ids-suri-ifaces">Interfaces Monitoradas (separadas por vírgula)</label>
+                    <label for="ids-suri-ifaces">Interfaces Monitoradas</label>
                     <input id="ids-suri-ifaces" type="text" class="mono" placeholder="Ex: ens4, ens6 (vazio = auto WAN1/LAN)" />
                   </div>
-                  <label class="checkbox-inline">
-                    <input type="checkbox" id="ids-suri-bypass" checked />
-                    <span>Usar <code>--queue-bypass</code> (fail-open: evita perda de rede se o daemon parar)</span>
-                  </label>
-                </article>
-
-                <article id="ids-card-snort" class="ids-engine-card snort-accent">
-                  <div class="ids-engine-head">
-                    <div>
-                      <h3>Snort IDS/IPS <span class="ids-engine-pill snort">RULES</span></h3>
-                      <p class="panel-subtitle">Suporte a Snort 2 (<code>alert_fast</code>), Snort 3 (<code>Lua/JSON</code>) e execução compatível via Suricata/fwsnort.</p>
-                    </div>
-                    <label class="toggle-inline">
-                      <input type="checkbox" id="ids-snort-enabled" />
-                      <span>Ativo</span>
-                    </label>
-                  </div>
-                  <div id="ids-snort-chips" class="ids-engine-meta"></div>
-                  <div class="form-row-2">
-                    <div class="field">
-                      <label for="ids-snort-mode">Modo de Operação</label>
-                      <select id="ids-snort-mode">
-                        <option value="ids">IDS (Detecção e Alertas)</option>
-                        <option value="ips">IPS (Drop em assinaturas críticas)</option>
-                      </select>
-                    </div>
-                    <div class="field">
-                      <label for="ids-snort-iface">Interface Snort (opcional)</label>
-                      <input id="ids-snort-iface" type="text" class="mono" placeholder="Ex: ens4" />
-                    </div>
-                  </div>
                   <div class="field">
-                    <label for="ids-snort-url">URL Regras Snort Community (.tar.gz)</label>
-                    <input id="ids-snort-url" type="url" class="mono" value="https://www.snort.org/downloads/community/snort3-community-rules.tar.gz" />
+                    <label for="ids-suri-nfq">Fila NFQUEUE (modo IPS)</label>
+                    <input id="ids-suri-nfq" type="number" min="0" max="65535" value="0" />
                   </div>
-                </article>
-              </div>
+                </div>
+
+                <label class="checkbox-inline" style="margin-top:10px">
+                  <input type="checkbox" id="ids-suri-bypass" checked />
+                  <span>Usar <code>--queue-bypass</code> (fail-open: evita perda de conectividade caso o serviço Suricata reinicie ou pare)</span>
+                </label>
+              </section>
 
               <section class="panel">
                 <div class="panel-header">
                   <div>
-                    <h2>Rede Interna &amp; Resposta Automática (Auto-Ban IPS)</h2>
-                    <p class="panel-subtitle">Define <code>HOME_NET</code> e integra alertas críticos ao bloqueio dinâmico via <code>ipset</code>.</p>
+                    <h2>Rede Interna, Módulos EVE JSON &amp; Auto-Ban IPS</h2>
+                    <p class="panel-subtitle">Configure <code>HOME_NET</code>, quais protocolos gravar no <code>eve.json</code> e o banimento automático de atacantes no <code>ipset</code>.</p>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">Salvar &amp; Aplicar Motores</button>
                 </div>
                 <div class="form-row-3">
                   <div class="field">
-                    <label for="ids-home-net">HOME_NET (CIDRs separados por vírgula)</label>
+                    <label for="ids-home-net">HOME_NET (CIDRs)</label>
                     <input id="ids-home-net" type="text" class="mono" value="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" />
                   </div>
                   <div class="field">
@@ -1923,51 +1919,70 @@
                     <input id="ids-autoban-ttl" type="number" min="5" max="43200" value="120" />
                   </div>
                 </div>
-                <label class="checkbox-inline" style="margin-top:8px">
-                  <input type="checkbox" id="ids-autoban-enabled" />
-                  <span>Banir automaticamente IPs atacantes via módulo IPS (<code>ipset</code>) quando houver alerta crítico</span>
-                </label>
+
+                <div class="suri-eve-toggles">
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-eve-http" checked /><span>Log HTTP</span></label>
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-eve-dns" checked /><span>Log DNS v2</span></label>
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-eve-tls" checked /><span>Log TLS / SNI / JA3</span></label>
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-eve-stats" checked /><span>Log Stats do Motor</span></label>
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-autoban-enabled" /><span><strong>Auto-Ban automático via IPS (<code>ipset</code>)</strong></span></label>
+                </div>
                 <div id="ids-apply-notes" class="panel-subtitle" style="margin-top:8px"></div>
               </section>
             </form>
           </div>
 
-          <!-- TAB 2: Alertas ao Vivo (SIEM) -->
+          <!-- TAB 2: Alertas SIEM -->
           <div id="ids-pane-alerts" class="ids-pane hidden form-stack">
             <section class="panel">
               <div class="panel-header">
                 <div>
-                  <h2>Alertas Consolidados (Suricata EVE JSON &amp; Snort)</h2>
-                  <p class="panel-subtitle">Telemetria em tempo real com banimento e silenciamento de falso-positivo em 1 clique.</p>
+                  <h2>Alertas Suricata (EVE JSON SIEM)</h2>
+                  <p class="panel-subtitle">Pesquise por IP, SID, domínio/SNI ou JA3 e tome ação imediata (banir IP, silenciar SID ou exportar).</p>
                 </div>
-                <div class="ids-alerts-actions">
-                  <select id="ids-filter-engine">
-                    <option value="all">Todos os motores</option>
-                    <option value="suricata">Somente Suricata</option>
-                    <option value="snort">Somente Snort</option>
-                  </select>
+                <div class="suri-toolbar-row">
+                  <input id="ids-filter-search" type="text" placeholder="Buscar IP, SID, SNI, msg…" />
                   <select id="ids-filter-sev">
                     <option value="0">Todas severidades</option>
                     <option value="1">Crítico (Sev 1)</option>
                     <option value="2">Alto (Sev 2)</option>
                     <option value="3">Médio (Sev 3)</option>
                   </select>
+                  <select id="ids-filter-action">
+                    <option value="all">Todas ações</option>
+                    <option value="blocked">Bloqueados</option>
+                    <option value="allowed">Permitidos (Alerta)</option>
+                  </select>
                   <label class="safe-toggle">
                     <input type="checkbox" id="ids-alerts-live" checked />
-                    <span>Ao Vivo (5s)</span>
+                    <span>5s</span>
                   </label>
                   <button type="button" id="btn-ids-reload-alerts" class="btn btn-secondary btn-sm">Recarregar</button>
+                  <button type="button" id="btn-ids-export-csv" class="btn btn-ghost btn-sm">CSV</button>
+                  <button type="button" id="btn-ids-export-json" class="btn btn-ghost btn-sm">JSON</button>
                 </div>
               </div>
 
-              <div id="ids-top-sigs" class="ids-top-sigs" style="margin-bottom:12px"></div>
+              <div class="suri-siem-stats">
+                <div class="suri-stat-box">
+                  <h4>Top Assinaturas</h4>
+                  <div id="ids-top-sigs" class="form-stack" style="gap:5px"></div>
+                </div>
+                <div class="suri-stat-box">
+                  <h4>Top Atacantes (IP Origem)</h4>
+                  <div id="ids-top-attackers" class="form-stack" style="gap:5px"></div>
+                </div>
+                <div class="suri-stat-box">
+                  <h4>Top Alvos (Destino:Porta)</h4>
+                  <div id="ids-top-targets" class="form-stack" style="gap:5px"></div>
+                </div>
+              </div>
 
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
                       <th>Hora</th>
-                      <th>Motor</th>
                       <th>Sev</th>
                       <th>SID / Assinatura</th>
                       <th>Origem → Destino</th>
@@ -1981,16 +1996,52 @@
             </section>
           </div>
 
-          <!-- TAB 3: Assinaturas & Feeds -->
+          <!-- TAB 3: Eventos EVE (DNS / HTTP / TLS) -->
+          <div id="ids-pane-events" class="ids-pane hidden form-stack">
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Telemetria de Protocolos (<code>eve.json</code>)</h2>
+                  <p class="panel-subtitle">Visibilidade profunda de consultas <strong>DNS</strong>, requisições <strong>HTTP</strong> e conexões <strong>TLS (SNI + JA3)</strong>.</p>
+                </div>
+                <div class="suri-toolbar-row">
+                  <input id="ids-ev-search" type="text" placeholder="Filtrar domínio, IP, URL…" />
+                  <select id="ids-ev-type">
+                    <option value="all">Todos (DNS/HTTP/TLS)</option>
+                    <option value="dns">Somente DNS</option>
+                    <option value="http">Somente HTTP</option>
+                    <option value="tls">Somente TLS / JA3</option>
+                  </select>
+                  <button type="button" id="btn-ids-reload-events" class="btn btn-secondary btn-sm">Atualizar Eventos</button>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Hora</th>
+                      <th>Tipo</th>
+                      <th>Origem → Destino</th>
+                      <th>Domínio / URL / SNI</th>
+                      <th>Detalhes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ids-events-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          <!-- TAB 4: Assinaturas & Feeds -->
           <div id="ids-pane-feeds" class="ids-pane hidden form-stack">
             <div class="ids-engines-grid">
               <section class="panel">
                 <div class="panel-header">
                   <div>
-                    <h2>Feeds <code>suricata-update</code></h2>
-                    <p class="panel-subtitle">Selecione os feeds oficiais e sincronize diretamente no appliance.</p>
+                    <h2>Feeds Oficiais (<code>suricata-update</code>)</h2>
+                    <p class="panel-subtitle">Selecione os conjuntos e sincronize diretamente com reload automático.</p>
                   </div>
-                  <button type="button" id="btn-ids-update-suri" class="btn btn-primary btn-sm">Atualizar Suricata</button>
+                  <button type="button" id="btn-ids-update-suri" class="btn btn-primary btn-sm">Atualizar Feeds</button>
                 </div>
                 <div id="ids-sources-grid" class="ids-sources-grid"></div>
                 <p id="ids-suri-last-upd" class="panel-subtitle" style="margin-top:10px">Última sincronização: nunca</p>
@@ -1999,28 +2050,26 @@
               <section class="panel">
                 <div class="panel-header">
                   <div>
-                    <h2>Snort Community Rules</h2>
-                    <p class="panel-subtitle">Baixa assinaturas oficiais Snort (<code>.rules</code>) e disponibiliza para Suricata e Snort.</p>
+                    <h2>SIDs Silenciados (Falso-Positivo)</h2>
+                    <p class="panel-subtitle">Assinaturas suprimidas não são geradas em <code>fw-custom.rules</code>.</p>
                   </div>
-                  <button type="button" id="btn-ids-dl-snort" class="btn btn-secondary btn-sm">Baixar Regras Snort</button>
                 </div>
-                <p class="panel-subtitle">Pacote configurado: <span id="ids-snort-count" class="mono">0</span> assinaturas carregadas em <code>snort-community.rules</code>.</p>
-                <p id="ids-snort-last-upd" class="panel-subtitle" style="margin-top:6px">Último download: nunca</p>
-                <hr style="border:0;border-top:1px solid var(--border-subtle);margin:14px 0" />
-                <div>
-                  <strong style="font-size:12.5px">SIDs Silenciados (Supressão de Falso-Positivo)</strong>
-                  <div id="ids-suppressed-list" class="ids-suppressed-list" style="margin-top:8px"></div>
-                </div>
+                <div id="ids-suppressed-list" class="ids-suppressed-list"></div>
+                <p class="panel-subtitle" style="margin-top:14px">Dica: use <strong>Silenciar SID</strong> direto em qualquer linha da aba <strong>Alertas SIEM</strong>.</p>
               </section>
             </div>
 
             <section class="panel">
               <div class="panel-header">
                 <div>
-                  <h2>Assinaturas Embutidas (SID 9000001–9000010)</h2>
-                  <p class="panel-subtitle">Regras compatíveis com Suricata e Snort prontas para detecção imediata (clique em "Salvar &amp; Aplicar Motores" ou use o botão abaixo).</p>
+                  <h2>15 Assinaturas Nativas FW (SID 9000001–9000015)</h2>
+                  <p class="panel-subtitle">SQLi, XSS, Log4Shell, Shellshock, Crypto-Mining Stratum, Tor, DNS Tunneling, Command Injection e mais.</p>
                 </div>
-                <button type="button" id="btn-ids-save-builtins" class="btn btn-primary btn-sm">Aplicar Assinaturas</button>
+                <div class="action-row">
+                  <button type="button" id="btn-ids-builtins-all" class="btn btn-ghost btn-sm">Marcar Todas</button>
+                  <button type="button" id="btn-ids-builtins-none" class="btn btn-ghost btn-sm">Desmarcar</button>
+                  <button type="button" id="btn-ids-save-builtins" class="btn btn-primary btn-sm">Aplicar Assinaturas</button>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -2039,13 +2088,13 @@
             </section>
           </div>
 
-          <!-- TAB 4: Regras Customizadas -->
+          <!-- TAB 5: Regras Customizadas -->
           <div id="ids-pane-rules" class="ids-pane hidden form-stack">
             <section class="panel">
               <div class="panel-header">
                 <div>
-                  <h2>Editor de Regras Customizadas (Snort / Suricata)</h2>
-                  <p class="panel-subtitle">Validação segura de sintaxe (<code>action proto src port -&gt; dst port (msg:...; sid:...;)</code>).</p>
+                  <h2>Editor de Regras Customizadas (Suricata 7)</h2>
+                  <p class="panel-subtitle">Sintaxe: <code>alert|drop|reject|pass proto src port -&gt; dst port (msg:"..."; sid:9100001; rev:1;)</code></p>
                 </div>
               </div>
               <div class="field" style="margin-bottom:10px">
@@ -2055,7 +2104,7 @@
               <form id="ids-rule-form" class="form-stack">
                 <div class="field">
                   <label for="ids-rule-input">Linha da Regra</label>
-                  <input id="ids-rule-input" type="text" class="mono" placeholder='alert tcp any any -> $HOME_NET 80 (msg:"FW-CUSTOM Exemplo"; content:"admin"; nocase; sid:9100010; rev:1;)' required />
+                  <input id="ids-rule-input" type="text" class="mono" placeholder='alert http any any -> $HOME_NET any (msg:"FW-CUSTOM Exemplo"; http.uri; content:"admin"; nocase; sid:9100010; rev:1;)' required />
                 </div>
                 <div class="action-row">
                   <button type="submit" class="btn btn-primary btn-sm">Validar &amp; Adicionar Regra</button>
@@ -2084,17 +2133,22 @@
             </section>
           </div>
 
-          <!-- TAB 5: Testes & Config -->
-          <div id="ids-pane-config" class="ids-pane hidden form-stack">
+          <!-- TAB 6: Diagnóstico & Config -->
+          <div id="ids-pane-diag" class="ids-pane hidden form-stack">
             <section class="panel">
               <div class="panel-header">
                 <div>
-                  <h2>Validação de Sintaxe &amp; Arquivos Gerados</h2>
-                  <p class="panel-subtitle">Executa <code>suricata -T</code> e <code>snort -T</code> (quando disponíveis) e exibe as configurações geradas pelo FW.</p>
+                  <h2>Estatísticas do Motor &amp; Offloads de Placa (<code>ethtool</code>)</h2>
+                  <p class="panel-subtitle">Acompanhe perda de pacotes no kernel (<code>kernel_drops</code>), consumo de memória e recursos GRO/LRO/TSO.</p>
                 </div>
-                <button type="button" id="btn-ids-run-test" class="btn btn-primary btn-sm">Executar Teste (-T)</button>
+                <div class="action-row">
+                  <button type="button" id="btn-ids-refresh-stats" class="btn btn-secondary btn-sm">Atualizar Stats</button>
+                  <button type="button" id="btn-ids-run-test" class="btn btn-primary btn-sm">Validar Config (suricata -T)</button>
+                </div>
               </div>
-              <div id="ids-test-output" class="ids-engines-grid"></div>
+              <div id="ids-stats-grid" class="metrics-strip" style="margin-bottom:12px"></div>
+              <div id="ids-offloads-grid" class="suri-offload-grid"></div>
+              <div id="ids-test-output" style="margin-top:12px"></div>
             </section>
 
             <div class="ids-engines-grid">
@@ -2103,14 +2157,10 @@
                 <pre id="ids-prev-suri" class="ids-code-preview"></pre>
               </section>
               <section class="panel">
-                <div class="panel-header"><h2><code>snort-fw.lua</code> / <code>snort-fw.conf</code></h2></div>
-                <pre id="ids-prev-snort" class="ids-code-preview"></pre>
+                <div class="panel-header"><h2><code>fw-custom.rules</code></h2></div>
+                <pre id="ids-prev-rules" class="ids-code-preview"></pre>
               </section>
             </div>
-            <section class="panel">
-              <div class="panel-header"><h2><code>fw-custom.rules</code></h2></div>
-              <pre id="ids-prev-rules" class="ids-code-preview"></pre>
-            </section>
           </div>
         </section>
 
@@ -2920,6 +2970,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/app.js?v=5.1.1"></script>
+  <script src="/static/js/app.js?v=6.0.0"></script>
 </body>
 </html>

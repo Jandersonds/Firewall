@@ -295,7 +295,6 @@ class SystemMonitor:
             ("squid", "Proxy / Inspeção SNI (Squid)"),
             ("dnsmasq", "DHCP / Filtro DNS (dnsmasq)"),
             ("suricata", "IDS/IPS Suricata"),
-            ("snort", "IDS/IPS Snort"),
             (f"wg-quick@{wg_if}", f"VPN WireGuard ({wg_if})"),
         ]
         out = []
@@ -532,8 +531,6 @@ class SystemMonitor:
                 bins = self.ids_engines.detect_binaries()
                 if bins.get("suricata_installed"):
                     checks.append(("suricata", bool(ic.get("suricata_enabled"))))
-                if bins.get("snort_installed"):
-                    checks.append(("snort", bool(ic.get("snort_enabled"))))
             except Exception:
                 pass
 

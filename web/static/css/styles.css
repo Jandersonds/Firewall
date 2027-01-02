@@ -3090,7 +3090,7 @@ html[data-theme="dark"] .login-card input {
   }
 }
 
-/* --- FW v5.0: Suricata & Snort IDS/IPS + EVE JSON SIEM --- */
+/* --- Suricata IDS/IPS + EVE JSON SIEM --- */
 
 .ids-engines-grid {
   display: grid;
@@ -3107,10 +3107,6 @@ html[data-theme="dark"] .login-card input {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.ids-engine-card.snort-accent {
-  border-top-color: #d97706;
 }
 
 .ids-engine-card.active-card {
@@ -3258,11 +3254,6 @@ html[data-theme="dark"] .login-card input {
 .ids-engine-pill.suricata {
   background: var(--accent-soft);
   color: var(--accent);
-}
-
-.ids-engine-pill.snort {
-  background: var(--amber-soft);
-  color: var(--amber);
 }
 
 .ids-sources-grid {
@@ -3570,4 +3561,140 @@ html[data-theme="dark"] .login-card input {
     flex-wrap: wrap;
   }
 }
+
+/* --- FW v6.0: Suricata-First IDS/IPS & SIEM Command Center --- */
+
+.suri-hero-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 4px solid var(--accent);
+}
+
+.suri-hero-card.active {
+  border-left-color: var(--green);
+}
+
+.suri-hero-card.warn {
+  border-left-color: var(--amber);
+}
+
+.suri-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.suri-mode-card {
+  text-align: left;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.suri-mode-card:hover {
+  border-color: var(--accent);
+}
+
+.suri-mode-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.suri-siem-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.suri-stat-box {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.suri-stat-box h4 {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.suri-toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.suri-toolbar-row select {
+  width: auto;
+  min-width: 138px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.suri-toolbar-row input[type="text"] {
+  width: 210px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.suri-ev-pill {
+  display: inline-flex;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.suri-ev-dns { background: rgba(124, 58, 237, 0.14); color: #7c3aed; }
+.suri-ev-http { background: var(--amber-soft); color: var(--amber); }
+.suri-ev-tls { background: var(--green-soft); color: var(--green); }
+
+.suri-offload-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.suri-eve-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 8px;
+}
+
+@media (max-width: 980px) {
+  .suri-mode-grid,
+  .suri-siem-stats {
+    grid-template-columns: 1fr;
+  }
+  .suri-toolbar-row input[type="text"] {
+    width: 100%;
+  }
+}
+
 

@@ -71,7 +71,7 @@ from .models import (
     VpnSettingsUpdate,
     ZonesApplyRequest,
 )
-from .ids_engine_manager import IdsEngineError, IdsEngineManager
+from .ids_engine_manager import IdsEngineError, IdsEngineManager, export_alerts_csv
 from .network_manager import NetworkError, NetworkManager
 from .objects_manager import ObjectsError, ObjectsManager
 from .packages_manager import PackagesError, PackagesManager
@@ -140,8 +140,8 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="5.1.0",
-        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata, Snort, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos, Packet Capture & Pacotes).",
+        version="6.0.0",
+        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata IDS/IPS & SIEM, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos, Packet Capture & Pacotes).",
     )
 
     app.state.settings = cfg
@@ -1251,13 +1251,10 @@ def create_app(
             "ids_engines": {
                 "suricata_enabled": bool(ids_cfg.get("suricata_enabled", False)),
                 "suricata_mode": ids_cfg.get("suricata_mode", "ids"),
+                "suricata_profile": ids_cfg.get("suricata_profile", "balanced"),
                 "suricata_installed": bool(ids_bins.get("suricata_installed", False)),
                 "suricata_service_state": ids_bins.get("suricata_service_state", "unavailable"),
-                "snort_enabled": bool(ids_cfg.get("snort_enabled", False)),
-                "snort_mode": ids_cfg.get("snort_mode", "ids"),
-                "snort_installed": bool(ids_bins.get("snort_installed", False)),
-                "snort_service_state": ids_bins.get("snort_service_state", "unavailable"),
-                "fwsnort_installed": bool(ids_bins.get("fwsnort_installed", False)),
+                "has_sse42": bool(ids_bins.get("has_sse42", True)),
                 "alerts_total": int(ids_sum.get("total", 0)),
                 "alerts_critical": int(ids_sum.get("critical", 0)),
                 "alerts_blocked": int(ids_sum.get("blocked", 0)),
@@ -1288,7 +1285,7 @@ def create_app(
             "recent_audit": fw.get_audit_log(limit=10),
         }
 
-    # --- v5.0: Suricata & Snort IDS/IPS Engines ---
+    # --- v6.0: Dedicated Suricata IDS/IPS & EVE JSON SIEM ---
 
     @app.get("/api/ids")
     def get_ids_engines(user: str = require_user):
@@ -1301,9 +1298,13 @@ def create_app(
         except IdsEngineError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/ids/reload")
+    def reload_ids_suricata(user: str = require_user):
+        return ids_engines.reload_suricata(actor=user)
+
     @app.post("/api/ids/test")
     def test_ids_engines(user: str = require_user):
-        fw.log_audit(user, "ids_test", "Validação de configuração Suricata & Snort")
+        fw.log_audit(user, "suricata_test", "Validação de configuração Suricata (-T)")
         return ids_engines.test_configs()
 
     @app.post("/api/ids/suricata/update")
@@ -1313,21 +1314,50 @@ def create_app(
         except IdsEngineError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/ids/snort/download")
-    def download_snort_rules(user: str = require_user):
-        try:
-            return ids_engines.download_snort_community_rules(actor=user)
-        except IdsEngineError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     @app.get("/api/ids/alerts")
     def get_ids_alerts(
-        limit: int = Query(default=120, ge=1, le=500),
-        engine: str = Query(default="all", pattern="^(all|suricata|snort)$"),
+        limit: int = Query(default=150, ge=1, le=500),
         severity: int = Query(default=0, ge=0, le=3),
+        action: str = Query(default="all", pattern="^(all|blocked|allowed)$"),
+        search: str = Query(default="", max_length=120),
         user: str = require_user,
     ):
-        return ids_engines.get_alerts(limit=limit, engine=engine, severity=severity)
+        return ids_engines.get_alerts(limit=limit, severity=severity, action=action, search=search)
+
+    @app.get("/api/ids/alerts/export")
+    def export_ids_alerts(
+        fmt: str = Query(default="csv", pattern="^(csv|json)$"),
+        severity: int = Query(default=0, ge=0, le=3),
+        action: str = Query(default="all", pattern="^(all|blocked|allowed)$"),
+        search: str = Query(default="", max_length=120),
+        user: str = require_user,
+    ):
+        data = ids_engines.get_alerts(limit=500, severity=severity, action=action, search=search)
+        if fmt == "csv":
+            csv_text = export_alerts_csv(data["alerts"])
+            return PlainTextResponse(
+                csv_text,
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="suricata-alerts.csv"'},
+            )
+        return Response(
+            content=__import__("json").dumps(data, indent=2, ensure_ascii=False),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="suricata-alerts.json"'},
+        )
+
+    @app.get("/api/ids/events")
+    def get_ids_events(
+        event_type: str = Query(default="all", pattern="^(all|dns|http|tls)$"),
+        limit: int = Query(default=120, ge=1, le=400),
+        search: str = Query(default="", max_length=120),
+        user: str = require_user,
+    ):
+        return ids_engines.get_events(event_type=event_type, limit=limit, search=search)
+
+    @app.get("/api/ids/stats")
+    def get_ids_stats(user: str = require_user):
+        return ids_engines.get_stats()
 
     @app.post("/api/ids/rules", status_code=status.HTTP_201_CREATED)
     def add_ids_custom_rule(body: IdsCustomRuleCreate, user: str = require_user):

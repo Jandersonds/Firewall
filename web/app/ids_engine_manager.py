@@ -1,17 +1,15 @@
-"""Unified Suricata & Snort IDS/IPS Engine Manager (EVE JSON SIEM, NFQUEUE IPS, Snort rules & feeds)."""
+"""Dedicated Suricata IDS/IPS & EVE JSON SIEM Manager (NFQUEUE IPS, profiles, feeds, stats & events)."""
 
 from __future__ import annotations
 
+import csv
+import io
 import json
-import os
+import platform
 import re
 import shutil
 import subprocess
-import tarfile
-import tempfile
 import threading
-import time
-import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,40 +17,41 @@ from typing import Any, Callable, Optional
 
 from .config import Settings
 from .iptables_manager import IptablesError, IptablesManager
-from .models import IdsEngineSettingsUpdate
+from .models import IdsEngineSettingsUpdate, IpsBanCreate
 
-IDS_RULE_ACTION_RE = re.compile(r"^(alert|drop|reject|pass|log)\s+(tcp|udp|icmp|ip|http|tls|dns|ssh|smb|ftp|smtp)\s+", re.IGNORECASE)
+IDS_RULE_ACTION_RE = re.compile(
+    r"^(alert|drop|reject|pass|log)\s+(tcp|udp|icmp|ip|http|tls|dns|ssh|smb|ftp|smtp)\s+",
+    re.IGNORECASE,
+)
 SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;", re.IGNORECASE)
 MSG_RE = re.compile(r'\bmsg\s*:\s*"([^"]+)"', re.IGNORECASE)
-SNORT_FAST_ALERT_RE = re.compile(
-    r"^(?P<ts>\d{2}/\d{2}-\d{2}:\d{2}:\d{2}\.\d+)\s+\[\*\*\]\s+\[(?P<gid>\d+):(?P<sid>\d+):(?P<rev>\d+)\]\s+(?P<msg>.+?)\s+\[\*\*\]\s+(?:\[Classification:\s*(?P<cat>[^\]]+)\]\s+)?(?:\[Priority:\s*(?P<prio>\d+)\]\s+)?\{(?P<proto>[^}]+)\}\s+(?P<src>\S+)\s+->\s+(?P<dst>\S+)"
-)
+IFACE_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,20}$")
 
 SURICATA_SOURCES: list[dict[str, str]] = [
     {
         "id": "et/open",
         "label": "Emerging Threats Open",
-        "description": "Conjunto líder comunitário para exploits, malware, C2 e scans (recomendado).",
+        "description": "Conjunto líder comunitário para exploits, malware, C2, ransomware e scans (recomendado).",
     },
     {
         "id": "oisf/trafficid",
         "label": "OISF Traffic ID",
-        "description": "Identificação de protocolos e aplicações de rede.",
+        "description": "Identificação automática de protocolos e aplicações de rede.",
     },
     {
         "id": "sslbl/ssl-fp-blacklist",
-        "label": "Abuse.ch SSLBL (JA3/Cert)",
-        "description": "Fingerprints TLS maliciosos usados por botnets e ransomware.",
+        "label": "Abuse.ch SSLBL (Certificados)",
+        "description": "Certificados TLS maliciosos usados por botnets e ransomware.",
     },
     {
         "id": "sslbl/ja3-fingerprints",
         "label": "Abuse.ch JA3 Fingerprints",
-        "description": "Assinaturas JA3 de clientes TLS comprometidos.",
+        "description": "Assinaturas JA3 de clientes TLS comprometidos e ferramentas C2.",
     },
     {
         "id": "tgreen/hunting",
         "label": "Threat Hunting Rules",
-        "description": "Regras comportamentais para detecção de movimentação lateral e C2.",
+        "description": "Regras comportamentais para detecção de movimentação lateral e exfiltração.",
     },
     {
         "id": "ptresearch/attackdetection",
@@ -61,14 +60,44 @@ SURICATA_SOURCES: list[dict[str, str]] = [
     },
 ]
 
-# Real Snort & Suricata compatible signatures (validated SID range 9000001-9000099)
+SURICATA_PROFILES: dict[str, dict[str, Any]] = {
+    "low-mem": {
+        "label": "Baixa Memória (1–2 GB RAM)",
+        "description": "Otimizado para VMs compactas e links até 500 Mbps.",
+        "max_pending_packets": 512,
+        "flow_memcap": "32mb",
+        "stream_memcap": "32mb",
+        "reassembly_memcap": "64mb",
+        "detect_profile": "low",
+    },
+    "balanced": {
+        "label": "Balanceado (2–4 GB RAM)",
+        "description": "Equilíbrio ideal entre detecção e desempenho para uso diário.",
+        "max_pending_packets": 1024,
+        "flow_memcap": "64mb",
+        "stream_memcap": "64mb",
+        "reassembly_memcap": "128mb",
+        "detect_profile": "medium",
+    },
+    "high-throughput": {
+        "label": "Alta Vazão (8 GB+ RAM)",
+        "description": "Máximo paralelismo e buffers amplos para redes Gigabit+.",
+        "max_pending_packets": 4096,
+        "flow_memcap": "256mb",
+        "stream_memcap": "256mb",
+        "reassembly_memcap": "512mb",
+        "detect_profile": "high",
+    },
+}
+
+# 15 curated Suricata 7 native signatures (SID range 9000001-9000099)
 BUILTIN_SIGNATURES: list[dict[str, Any]] = [
     {
         "sid": 9000001,
         "category": "recon",
         "severity": 3,
-        "name": "ICMP Ping Probe",
-        "description": "Detecta varredura/ping ICMP vindo da rede externa.",
+        "name": "ICMP Ping Probe Externo",
+        "description": "Detecta varredura ou ping ICMP vindo da rede externa.",
         "rule": 'alert icmp $EXTERNAL_NET any -> $HOME_NET any (msg:"FW-IDS ICMP Ping Probe Externo"; itype:8; threshold:type limit, track by_src, count 1, seconds 30; classtype:misc-activity; sid:9000001; rev:1;)',
     },
     {
@@ -84,7 +113,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "category": "exploit",
         "severity": 1,
         "name": "SQL Injection Probe (HTTP)",
-        "description": "Detecta padrões clássicos de SQLi (UNION SELECT / OR 1=1).",
+        "description": "Detecta padrões clássicos de SQLi (UNION SELECT) em URIs HTTP.",
         "rule": 'alert http any any -> any any (msg:"FW-IDS Tentativa SQL Injection HTTP"; http.uri; content:"union"; nocase; content:"select"; nocase; distance:0; classtype:web-application-attack; sid:9000003; rev:1;)',
     },
     {
@@ -92,7 +121,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "category": "exploit",
         "severity": 1,
         "name": "XSS Script Injection (HTTP)",
-        "description": "Detecta tag <script> em URIs HTTP.",
+        "description": "Detecta tags <script em requisições HTTP.",
         "rule": 'alert http any any -> any any (msg:"FW-IDS Tentativa XSS HTTP"; http.uri; content:"<script"; nocase; classtype:web-application-attack; sid:9000004; rev:1;)',
     },
     {
@@ -108,7 +137,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "category": "exploit",
         "severity": 1,
         "name": "Shellshock Bash Exploit",
-        "description": "Detecta cabeçalhos HTTP com assinatura Shellshock () { :; };.",
+        "description": "Detecta cabeçalhos HTTP com assinatura Shellshock () { :;.",
         "rule": 'alert http any any -> any any (msg:"FW-IDS Shellshock Exploit"; content:"() { :;"; classtype:attempted-admin; sid:9000006; rev:1;)',
     },
     {
@@ -131,8 +160,8 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "sid": 9000009,
         "category": "malware",
         "severity": 2,
-        "name": "Suspicious Scanner User-Agent",
-        "description": "Identifica ferramentas agressivas (sqlmap, nikto, nmap, masscan).",
+        "name": "Scanner Web User-Agent",
+        "description": "Identifica sqlmap, nikto, masscan, acunetix e dirbuster.",
         "rule": 'alert http any any -> any any (msg:"FW-IDS Scanner Web Detectado (sqlmap/nikto/masscan)"; http.user_agent; pcre:"/(sqlmap|nikto|masscan|acunetix|dirbuster)/i"; classtype:attempted-recon; sid:9000009; rev:1;)',
     },
     {
@@ -143,45 +172,92 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "description": "Tentativa de leitura de arquivos críticos do sistema Linux.",
         "rule": 'alert http any any -> any any (msg:"FW-IDS Path Traversal /etc/passwd"; http.uri; content:"/etc/passwd"; nocase; classtype:web-application-attack; sid:9000010; rev:1;)',
     },
+    {
+        "sid": 9000011,
+        "category": "malware",
+        "severity": 1,
+        "name": "Crypto-Mining Stratum Pool",
+        "description": "Conexões de saída para portas típicas de mineração (Stratum).",
+        "rule": 'alert tcp $HOME_NET any -> $EXTERNAL_NET [3333,4444,5555,14444] (msg:"FW-IDS Possivel Pool Crypto-Mining Stratum"; flow:to_server,established; content:"mining.subscribe"; nocase; classtype:trojan-activity; sid:9000011; rev:1;)',
+    },
+    {
+        "sid": 9000012,
+        "category": "policy",
+        "severity": 2,
+        "name": "Tráfego Tor / SOCKS Externo",
+        "description": "Tentativa de saída da LAN para portas Tor/SOCKS (9050/9150).",
+        "rule": 'alert tcp $HOME_NET any -> $EXTERNAL_NET [9050,9150] (msg:"FW-IDS Tentativa Saida Tor/SOCKS"; flow:to_server; flags:S; classtype:policy-violation; sid:9000012; rev:1;)',
+    },
+    {
+        "sid": 9000013,
+        "category": "exploit",
+        "severity": 1,
+        "name": "Download Executável/Script HTTP",
+        "description": "Detecta download suspeito de binários ou scripts (.ps1/.exe/.sh) via HTTP.",
+        "rule": 'alert http $EXTERNAL_NET any -> $HOME_NET any (msg:"FW-IDS Download Suspeito de Script/Executavel HTTP"; http.uri; pcre:"/\\.(ps1|bat|hta|vbs|scr)$/i"; classtype:trojan-activity; sid:9000013; rev:1;)',
+    },
+    {
+        "sid": 9000014,
+        "category": "exploit",
+        "severity": 1,
+        "name": "Possível Command Injection (HTTP)",
+        "description": "Detecta comandos encadeados (/bin/sh, wget, curl) em URIs HTTP.",
+        "rule": 'alert http any any -> any any (msg:"FW-IDS Possivel Command Injection HTTP"; http.uri; pcre:"/(\\/bin\\/sh|wget\\s+http|curl\\s+http)/i"; classtype:web-application-attack; sid:9000014; rev:1;)',
+    },
+    {
+        "sid": 9000015,
+        "category": "c2",
+        "severity": 2,
+        "name": "DNS Consulta Suspeita / Longa",
+        "description": "Detecta consultas DNS muito longas associadas a tunelamento/exfiltração.",
+        "rule": 'alert dns $HOME_NET any -> any 53 (msg:"FW-IDS Consulta DNS Anormalmente Longa"; dns.query; bsize:>85; threshold:type limit, track by_src, count 1, seconds 60; classtype:bad-unknown; sid:9000015; rev:1;)',
+    },
 ]
 
-SNORT_RULE_TEMPLATES: list[dict[str, str]] = [
+SURICATA_RULE_TEMPLATES: list[dict[str, str]] = [
     {
-        "label": "Bloquear Porta Telnet (23)",
+        "label": "Bloquear Telnet (23)",
         "rule": 'drop tcp any any -> any 23 (msg:"FW-CUSTOM Bloqueio Telnet"; flags:S; sid:9100001; rev:1;)',
     },
     {
-        "label": "Alertar SQLi / SELECT",
-        "rule": 'alert tcp any any -> $HOME_NET 80 (msg:"FW-CUSTOM SQLi Porta 80"; content:"UNION SELECT"; nocase; sid:9100002; rev:1;)',
+        "label": "Alertar SQLi HTTP",
+        "rule": 'alert http any any -> $HOME_NET any (msg:"FW-CUSTOM SQLi HTTP"; http.uri; content:"UNION SELECT"; nocase; sid:9100002; rev:1;)',
     },
     {
         "label": "Alertar SSH Externo",
         "rule": 'alert tcp $EXTERNAL_NET any -> $HOME_NET 22 (msg:"FW-CUSTOM Tentativa SSH"; flags:S; sid:9100003; rev:1;)',
     },
     {
+        "label": "Bloquear Minerador (3333)",
+        "rule": 'drop tcp $HOME_NET any -> $EXTERNAL_NET 3333 (msg:"FW-CUSTOM Bloqueio Mineracao 3333"; flags:S; sid:9100004; rev:1;)',
+    },
+    {
         "label": "Alertar Ping ICMP",
-        "rule": 'alert icmp any any -> $HOME_NET any (msg:"FW-CUSTOM ICMP Echo"; itype:8; sid:9100004; rev:1;)',
+        "rule": 'alert icmp any any -> $HOME_NET any (msg:"FW-CUSTOM ICMP Echo"; itype:8; sid:9100005; rev:1;)',
+    },
+    {
+        "label": "Liberar Rede Confiável",
+        "rule": 'pass ip 10.10.20.0/24 any -> any any (msg:"FW-CUSTOM Bypass LAN Admin"; sid:9100006; rev:1;)',
     },
 ]
 
 DEFAULT_IDS_ENGINES_CONFIG: dict[str, Any] = {
     "suricata_enabled": False,
     "suricata_mode": "ids",  # "ids" (af-packet passive) | "ips" (nfqueue inline)
+    "suricata_profile": "balanced",  # "low-mem" | "balanced" | "high-throughput"
     "suricata_interfaces": [],
     "suricata_nfq_num": 0,
     "suricata_nfq_bypass": True,
-    "suricata_sources": ["et/open"],
+    "suricata_sources": ["et/open", "oisf/trafficid"],
     "suricata_eve_path": "/var/log/suricata/eve.json",
     "suricata_last_update": None,
-    "snort_enabled": False,
-    "snort_mode": "ids",  # "ids" | "ips"
-    "snort_interface": None,
-    "snort_alert_path": "/var/log/snort/alert",
-    "snort_community_url": "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz",
-    "snort_last_update": None,
+    "eve_log_dns": True,
+    "eve_log_http": True,
+    "eve_log_tls": True,
+    "eve_log_stats": True,
     "home_net": "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
     "auto_block_enabled": False,
-    "auto_block_min_severity": 1,  # 1 = critical only, 2 = critical + high
+    "auto_block_min_severity": 1,  # 1 = critical only, 2 = critical + high, 3 = all
     "auto_block_ttl_minutes": 120,
     "enabled_builtin_sids": [s["sid"] for s in BUILTIN_SIGNATURES],
     "suppressed_sids": [],
@@ -190,20 +266,36 @@ DEFAULT_IDS_ENGINES_CONFIG: dict[str, Any] = {
 
 
 class IdsEngineError(RuntimeError):
-    """Raised when a Suricata or Snort operation fails."""
+    """Raised when a Suricata operation or validation fails."""
+
+
+def _detect_cpu_sse42() -> bool:
+    arch = platform.machine().lower()
+    if arch not in ("x86_64", "amd64"):
+        return True
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+        for line in cpuinfo.splitlines():
+            if line.lower().startswith("flags"):
+                return "sse4_2" in set(line.split(":", 1)[1].strip().split())
+    except OSError:
+        pass
+    return False
 
 
 def validate_ids_rule(rule_line: str) -> dict[str, Any]:
-    """Validate a single Snort/Suricata signature line safely without shell execution."""
+    """Validate a single Suricata signature line safely without shell execution."""
     cleaned = rule_line.strip()
     if not cleaned or cleaned.startswith("#"):
         raise IdsEngineError("A regra não pode ser vazia ou comentário.")
     if "\n" in cleaned or "\r" in cleaned:
         raise IdsEngineError("Informe apenas uma regra por linha.")
-    if len(cleaned) > 1000:
-        raise IdsEngineError("Regra excede o limite de 1000 caracteres.")
+    if len(cleaned) > 1200:
+        raise IdsEngineError("Regra excede o limite de 1200 caracteres.")
     if not IDS_RULE_ACTION_RE.match(cleaned):
-        raise IdsEngineError("A regra deve começar com alert/drop/reject/pass/log seguido de um protocolo válido (tcp, udp, icmp, ip, http, tls, dns...).")
+        raise IdsEngineError(
+            "A regra deve começar com alert/drop/reject/pass/log seguido de um protocolo válido (tcp, udp, icmp, ip, http, tls, dns, ssh, smb...)."
+        )
     if "(" not in cleaned or not cleaned.endswith(")"):
         raise IdsEngineError("Opções da regra devem estar entre parênteses '(...)' ao final.")
     if cleaned.count("(") != cleaned.count(")"):
@@ -220,11 +312,20 @@ def validate_ids_rule(rule_line: str) -> dict[str, Any]:
     }
 
 
-def parse_suricata_eve_lines(lines: list[str], limit: int = 120) -> list[dict[str, Any]]:
+def parse_suricata_eve_lines(
+    lines: list[str],
+    limit: int = 150,
+    severity: int = 0,
+    action: str = "all",
+    search: str = "",
+) -> list[dict[str, Any]]:
     alerts: list[dict[str, Any]] = []
+    q = (search or "").strip().lower()
+    act_filter = (action or "all").strip().lower()
+
     for raw in reversed(lines):
         line = raw.strip()
-        if not line or '"event_type":"alert"' not in line.replace(" ", ""):
+        if not line or '"alert"' not in line:
             continue
         try:
             ev = json.loads(line)
@@ -233,83 +334,200 @@ def parse_suricata_eve_lines(lines: list[str], limit: int = 120) -> list[dict[st
         if ev.get("event_type") != "alert":
             continue
         al = ev.get("alert") or {}
+        sev = int(al.get("severity", 3) or 3)
+        if severity in (1, 2, 3) and sev != severity:
+            continue
+        ev_action = str(al.get("action") or "allowed").lower()
+        is_blocked = "block" in ev_action or "drop" in ev_action
+        if act_filter == "blocked" and not is_blocked:
+            continue
+        if act_filter == "allowed" and is_blocked:
+            continue
+
         http_info = ev.get("http") or {}
         tls_info = ev.get("tls") or {}
-        detail = http_info.get("hostname") or tls_info.get("sni") or (ev.get("dns") or {}).get("rrname") or ev.get("app_proto") or ""
-        alerts.append({
+        dns_info = ev.get("dns") or {}
+        ja3 = (tls_info.get("ja3") or {}).get("hash") or ""
+        detail = http_info.get("hostname") or tls_info.get("sni") or dns_info.get("rrname") or ev.get("app_proto") or ""
+        item = {
             "engine": "suricata",
-            "timestamp": ev.get("timestamp", ""),
-            "severity": int(al.get("severity", 3) or 3),
+            "timestamp": str(ev.get("timestamp", "")),
+            "severity": sev,
             "sid": int(al.get("signature_id", 0) or 0),
             "signature": str(al.get("signature") or "Alerta Suricata"),
             "category": str(al.get("category") or "N/A"),
-            "action": str(al.get("action") or "allowed"),
+            "action": ev_action,
             "proto": str(ev.get("proto") or "—"),
             "src_ip": str(ev.get("src_ip") or ""),
             "src_port": ev.get("src_port"),
             "dst_ip": str(ev.get("dest_ip") or ""),
             "dst_port": ev.get("dest_port"),
+            "in_iface": str(ev.get("in_iface") or ""),
             "detail": str(detail),
-        })
+            "ja3": str(ja3),
+        }
+        if q:
+            hay = f"{item['sid']} {item['signature']} {item['category']} {item['src_ip']} {item['dst_ip']} {item['proto']} {item['detail']} {item['ja3']}".lower()
+            if q not in hay:
+                continue
+        alerts.append(item)
         if len(alerts) >= limit:
             break
     return alerts
 
 
-def parse_snort_alert_lines(lines: list[str], limit: int = 120) -> list[dict[str, Any]]:
-    alerts: list[dict[str, Any]] = []
+def parse_suricata_eve_events(
+    lines: list[str],
+    event_type: str = "all",
+    limit: int = 120,
+    search: str = "",
+) -> list[dict[str, Any]]:
+    """Extract dns, http, and tls (SNI/JA3) protocol telemetry events from Suricata EVE JSON."""
+    allowed_types = {"dns", "http", "tls"}
+    wanted = allowed_types if event_type == "all" else ({event_type} & allowed_types)
+    q = (search or "").strip().lower()
+    events: list[dict[str, Any]] = []
+
     for raw in reversed(lines):
         line = raw.strip()
-        if not line:
+        if not line or not line.startswith("{"):
             continue
-        # Support Snort 3 JSON alert lines
-        if line.startswith("{"):
-            try:
-                ev = json.loads(line)
-                alerts.append({
-                    "engine": "snort",
-                    "timestamp": str(ev.get("timestamp", "")),
-                    "severity": int(ev.get("priority", 2) or 2),
-                    "sid": int(ev.get("sid", 0) or 0),
-                    "signature": str(ev.get("msg") or "Alerta Snort"),
-                    "category": str(ev.get("class") or "N/A"),
-                    "action": str(ev.get("action") or "allow"),
-                    "proto": str(ev.get("proto") or "—"),
-                    "src_ip": str(ev.get("src_addr") or "").split(":")[0],
-                    "src_port": ev.get("src_port"),
-                    "dst_ip": str(ev.get("dst_addr") or "").split(":")[0],
-                    "dst_port": ev.get("dst_port"),
-                    "detail": str(ev.get("service") or ""),
-                })
-                if len(alerts) >= limit:
-                    break
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        et = str(ev.get("event_type") or "")
+        if et not in wanted:
+            continue
+
+        detail = ""
+        extra = ""
+        if et == "dns":
+            d = ev.get("dns") or {}
+            detail = str(d.get("rrname") or "")
+            extra = f"{d.get('type', 'query')} {d.get('rrtype', '')} {d.get('rcode', '')}".strip()
+        elif et == "http":
+            h = ev.get("http") or {}
+            detail = f"{h.get('hostname', '')}{h.get('url', '')}"
+            extra = f"{h.get('http_method', 'GET')} · HTTP {h.get('status', '—')}".strip()
+        elif et == "tls":
+            t = ev.get("tls") or {}
+            ja3 = (t.get("ja3") or {}).get("hash") or ""
+            detail = str(t.get("sni") or t.get("subject") or "")
+            extra = f"{t.get('version', 'TLS')}{f' · JA3 {ja3[:12]}…' if ja3 else ''}".strip()
+
+        item = {
+            "event_type": et,
+            "timestamp": str(ev.get("timestamp", "")),
+            "src_ip": str(ev.get("src_ip") or ""),
+            "dst_ip": str(ev.get("dest_ip") or ""),
+            "dst_port": ev.get("dest_port"),
+            "proto": str(ev.get("proto") or "—"),
+            "detail": detail or "—",
+            "extra": extra or "—",
+        }
+        if q:
+            hay = f"{et} {item['src_ip']} {item['dst_ip']} {item['detail']} {item['extra']}".lower()
+            if q not in hay:
                 continue
-            except json.JSONDecodeError:
-                pass
-        # Snort 2 alert_fast format
-        m = SNORT_FAST_ALERT_RE.match(line)
-        if not m:
-            continue
-        src_parts = m.group("src").rsplit(":", 1)
-        dst_parts = m.group("dst").rsplit(":", 1)
-        alerts.append({
-            "engine": "snort",
-            "timestamp": m.group("ts"),
-            "severity": int(m.group("prio") or 2),
-            "sid": int(m.group("sid")),
-            "signature": m.group("msg").strip(),
-            "category": (m.group("cat") or "N/A").strip(),
-            "action": "blocked" if "drop" in line.lower() else "allowed",
-            "proto": m.group("proto"),
-            "src_ip": src_parts[0],
-            "src_port": int(src_parts[1]) if len(src_parts) == 2 and src_parts[1].isdigit() else None,
-            "dst_ip": dst_parts[0],
-            "dst_port": int(dst_parts[1]) if len(dst_parts) == 2 and dst_parts[1].isdigit() else None,
-            "detail": "",
-        })
-        if len(alerts) >= limit:
+        events.append(item)
+        if len(events) >= limit:
             break
-    return alerts
+    return events
+
+
+def parse_suricata_eve_stats(lines: list[str]) -> dict[str, Any]:
+    """Extract the most recent event_type=stats record from EVE JSON."""
+    for raw in reversed(lines):
+        line = raw.strip()
+        if not line or '"stats"' not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("event_type") != "stats":
+            continue
+        st = ev.get("stats") or {}
+        cap = st.get("capture") or {}
+        dec = st.get("decoder") or {}
+        flow = st.get("flow") or {}
+        detect = st.get("detect") or {}
+        pkts = int(cap.get("kernel_packets") or dec.get("pkts") or 0)
+        drops = int(cap.get("kernel_drops") or 0)
+        drop_pct = round((drops / max(1, pkts + drops)) * 100, 2) if (pkts or drops) else 0.0
+        return {
+            "available": True,
+            "timestamp": str(ev.get("timestamp") or ""),
+            "uptime_seconds": int(st.get("uptime") or 0),
+            "kernel_packets": pkts,
+            "kernel_drops": drops,
+            "drop_pct": drop_pct,
+            "decoder_bytes": int(dec.get("bytes") or 0),
+            "flow_memuse_mb": round(int(flow.get("memuse") or 0) / (1024 * 1024), 2),
+            "detect_alerts": int(detect.get("alert") or 0),
+        }
+    return {
+        "available": False,
+        "timestamp": "",
+        "uptime_seconds": 0,
+        "kernel_packets": 0,
+        "kernel_drops": 0,
+        "drop_pct": 0.0,
+        "decoder_bytes": 0,
+        "flow_memuse_mb": 0.0,
+        "detect_alerts": 0,
+    }
+
+
+def parse_ethtool_offloads(stdout: str) -> dict[str, str]:
+    """Parse ethtool -k output for key Suricata-sensitive NIC offloads."""
+    wanted = {
+        "generic-receive-offload": "GRO",
+        "large-receive-offload": "LRO",
+        "tcp-segmentation-offload": "TSO",
+        "generic-segmentation-offload": "GSO",
+        "rx-checksumming": "RX-Checksum",
+    }
+    found: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip()
+        if key in wanted:
+            found[wanted[key]] = v.strip().split()[0]
+    return found
+
+
+def _csv_safe(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def export_alerts_csv(alerts: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["timestamp", "severity", "sid", "signature", "category", "action", "proto", "src_ip", "src_port", "dst_ip", "dst_port", "detail", "ja3"])
+    for a in alerts:
+        writer.writerow([
+            _csv_safe(a.get("timestamp")),
+            a.get("severity", ""),
+            a.get("sid", ""),
+            _csv_safe(a.get("signature")),
+            _csv_safe(a.get("category")),
+            _csv_safe(a.get("action")),
+            _csv_safe(a.get("proto")),
+            _csv_safe(a.get("src_ip")),
+            a.get("src_port") or "",
+            _csv_safe(a.get("dst_ip")),
+            a.get("dst_port") or "",
+            _csv_safe(a.get("detail")),
+            _csv_safe(a.get("ja3")),
+        ])
+    return buf.getvalue()
 
 
 class IdsEngineManager:
@@ -329,10 +547,7 @@ class IdsEngineManager:
         self.config_file = settings.data_dir / "ids_engines.json"
         self.ids_dir = settings.data_dir / "ids"
         self.custom_rules_file = self.ids_dir / "fw-custom.rules"
-        self.snort_rules_file = self.ids_dir / "snort-community.rules"
         self.suricata_yaml_file = self.ids_dir / "suricata-fw.yaml"
-        self.snort_lua_file = self.ids_dir / "snort-fw.lua"
-        self.snort_conf_file = self.ids_dir / "snort-fw.conf"
         self._lock = threading.RLock()
         self._last_autobanned: set[str] = set()
 
@@ -341,39 +556,6 @@ class IdsEngineManager:
             return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr=str(exc))
-
-    def detect_binaries(self) -> dict[str, Any]:
-        suri_bin = shutil.which("suricata")
-        suri_upd = shutil.which("suricata-update")
-        snort_bin = shutil.which("snort")
-        fwsnort_bin = shutil.which("fwsnort")
-
-        suri_ver = ""
-        if suri_bin:
-            res = self._run([suri_bin, "-V"], timeout=5)
-            suri_ver = ((res.stdout or res.stderr).splitlines() or [""])[0].strip()[:80]
-
-        snort_ver = ""
-        snort_major = 0
-        if snort_bin:
-            res = self._run([snort_bin, "-V"], timeout=5)
-            out = (res.stdout or "") + (res.stderr or "")
-            m = re.search(r"Version\s+(\d+)\.[\d.]+", out)
-            if m:
-                snort_major = int(m.group(1))
-                snort_ver = m.group(0)
-
-        return {
-            "suricata_installed": bool(suri_bin),
-            "suricata_version": suri_ver,
-            "suricata_update_installed": bool(suri_upd),
-            "suricata_service_state": self._svc_state("suricata"),
-            "snort_installed": bool(snort_bin),
-            "snort_major": snort_major,
-            "snort_version": snort_ver,
-            "snort_service_state": self._svc_state("snort"),
-            "fwsnort_installed": bool(fwsnort_bin),
-        }
 
     def _svc_state(self, unit: str) -> str:
         if not shutil.which("systemctl"):
@@ -384,6 +566,26 @@ class IdsEngineManager:
             return st
         return "unavailable" if "systemd" in (res.stderr or "").lower() else "inactive"
 
+    def detect_binaries(self) -> dict[str, Any]:
+        suri_bin = shutil.which("suricata")
+        suri_upd = shutil.which("suricata-update")
+        ethtool_bin = shutil.which("ethtool")
+
+        suri_ver = ""
+        if suri_bin:
+            res = self._run([suri_bin, "-V"], timeout=5)
+            suri_ver = ((res.stdout or res.stderr).splitlines() or [""])[0].strip()[:80]
+
+        return {
+            "suricata_installed": bool(suri_bin),
+            "suricata_version": suri_ver,
+            "suricata_update_installed": bool(suri_upd),
+            "suricata_service_state": self._svc_state("suricata"),
+            "ethtool_installed": bool(ethtool_bin),
+            "has_sse42": _detect_cpu_sse42(),
+            "arch": platform.machine(),
+        }
+
     def load_config(self) -> dict[str, Any]:
         with self._lock:
             cfg = json.loads(json.dumps(DEFAULT_IDS_ENGINES_CONFIG))
@@ -391,7 +593,10 @@ class IdsEngineManager:
                 try:
                     stored = json.loads(self.config_file.read_text(encoding="utf-8"))
                     if isinstance(stored, dict):
-                        cfg.update(stored)
+                        # Only import valid Suricata-focused keys (drops legacy snort_* keys cleanly)
+                        for key in DEFAULT_IDS_ENGINES_CONFIG:
+                            if key in stored:
+                                cfg[key] = stored[key]
                 except (OSError, json.JSONDecodeError):
                     pass
             return cfg
@@ -422,11 +627,9 @@ class IdsEngineManager:
     def render_custom_rules_file(self, cfg: dict[str, Any]) -> str:
         enabled_sids = set(int(s) for s in (cfg.get("enabled_builtin_sids") or []))
         suppressed = set(int(s) for s in (cfg.get("suppressed_sids") or []))
-        ips_drop = (cfg.get("suricata_enabled") and cfg.get("suricata_mode") == "ips") or (
-            cfg.get("snort_enabled") and cfg.get("snort_mode") == "ips"
-        )
+        ips_drop = bool(cfg.get("suricata_enabled") and cfg.get("suricata_mode") == "ips")
         lines = [
-            "# Gerado automaticamente pelo FW v5.0 (Regras compativeis com Suricata & Snort)",
+            "# Gerado automaticamente pelo FW v6.0 (Regras Suricata 7 IDS/IPS)",
             "",
         ]
         for sig in BUILTIN_SIGNATURES:
@@ -453,21 +656,35 @@ class IdsEngineManager:
         ifaces = self._infer_interfaces(cfg)
         home_net = (cfg.get("home_net") or "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16").strip()
         eve_path = cfg.get("suricata_eve_path") or "/var/log/suricata/eve.json"
+        profile_key = cfg.get("suricata_profile") or "balanced"
+        prof = SURICATA_PROFILES.get(profile_key, SURICATA_PROFILES["balanced"])
+
         af_blocks = "\n".join(
             f"  - interface: {ifc}\n    cluster-id: {90 + idx}\n    cluster-type: cluster_flow\n    defrag: yes"
             for idx, ifc in enumerate(ifaces)
         )
         rule_files = [str(self.custom_rules_file)]
-        if self.snort_rules_file.exists():
-            rule_files.append(str(self.snort_rules_file))
         default_suri_rules = Path("/var/lib/suricata/rules/suricata.rules")
         if default_suri_rules.exists():
             rule_files.append(str(default_suri_rules))
         rf_yaml = "\n".join(f"  - {rf}" for rf in rule_files)
 
+        eve_types = [
+            "        - alert:\n            tagged-packets: yes\n            metadata: yes"
+        ]
+        if cfg.get("eve_log_http", True):
+            eve_types.append("        - http:\n            extended: no")
+        if cfg.get("eve_log_dns", True):
+            eve_types.append("        - dns:\n            version: 2")
+        if cfg.get("eve_log_tls", True):
+            eve_types.append("        - tls:\n            extended: yes\n            ja3: yes")
+        if cfg.get("eve_log_stats", True):
+            eve_types.append("        - stats:\n            totals: yes\n            deltas: no")
+        eve_types_yaml = "\n".join(eve_types)
+
         return f"""%YAML 1.1
 ---
-# Gerado automaticamente pelo FW v5.0 (Suricata IDS/IPS)
+# Gerado automaticamente pelo FW v6.0 (Suricata IDS/IPS — perfil: {profile_key})
 vars:
   address-groups:
     HOME_NET: "[{home_net}]"
@@ -478,6 +695,18 @@ vars:
     SSH_PORTS: 22
 
 default-log-dir: /var/log/suricata/
+max-pending-packets: {prof['max_pending_packets']}
+
+flow:
+  memcap: {prof['flow_memcap']}
+
+stream:
+  memcap: {prof['stream_memcap']}
+  reassembly:
+    memcap: {prof['reassembly_memcap']}
+
+detect:
+  profile: {prof['detect_profile']}
 
 outputs:
   - eve-log:
@@ -485,15 +714,7 @@ outputs:
       filetype: regular
       filename: {eve_path}
       types:
-        - alert:
-            tagged-packets: yes
-            metadata: yes
-        - http:
-            extended: no
-        - dns:
-            version: 2
-        - tls:
-            extended: no
+{eve_types_yaml}
 
 af-packet:
 {af_blocks}
@@ -508,6 +729,7 @@ app-layer:
   protocols:
     tls:
       enabled: yes
+      ja3-fingerprints: yes
     http:
       enabled: yes
     dns:
@@ -517,54 +739,27 @@ app-layer:
         enabled: yes
     ssh:
       enabled: yes
+    smb:
+      enabled: yes
 
 rule-files:
 {rf_yaml}
 """
 
-    def render_snort_config(self, cfg: dict[str, Any], major: int = 3) -> str:
-        home_net = (cfg.get("home_net") or "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16").strip()
-        if major >= 3:
-            return f"""-- Gerado automaticamente pelo FW v5.0 (Snort 3 Lua config)
-HOME_NET = '{home_net}'
-EXTERNAL_NET = 'any'
-
-ips = {{
-    enable_builtin_rules = true,
-    include = '{self.custom_rules_file}',
-}}
-
-alert_json = {{
-    file = true,
-    fields = 'timestamp priority sid msg class action proto src_addr src_port dst_addr dst_port service',
-}}
-"""
-        return f"""# Gerado automaticamente pelo FW v5.0 (Snort 2 config)
-ipvar HOME_NET [{home_net}]
-ipvar EXTERNAL_NET !$HOME_NET
-output alert_fast: {cfg.get('snort_alert_path') or '/var/log/snort/alert'}
-include {self.custom_rules_file}
-"""
-
     def _write_configs(self, cfg: dict[str, Any]) -> None:
         self.ids_dir.mkdir(parents=True, exist_ok=True)
-        self.custom_rules_file.write_text(self.render_custom_rules_file(cfg), encoding="utf-8")
+        rules_text = self.render_custom_rules_file(cfg)
+        self.custom_rules_file.write_text(rules_text, encoding="utf-8")
         self.suricata_yaml_file.write_text(self.render_suricata_yaml(cfg), encoding="utf-8")
         bins = self.detect_binaries()
-        self.snort_lua_file.write_text(self.render_snort_config(cfg, major=3), encoding="utf-8")
-        self.snort_conf_file.write_text(self.render_snort_config(cfg, major=2), encoding="utf-8")
-        # Also drop rule copy for standard debian path if dir exists
         if bins["suricata_installed"] and Path("/etc/suricata").exists():
             try:
-                Path("/etc/suricata/fw-custom.rules").write_text(
-                    self.render_custom_rules_file(cfg), encoding="utf-8"
-                )
+                Path("/etc/suricata/fw-custom.rules").write_text(rules_text, encoding="utf-8")
             except OSError:
                 pass
 
     def _sync_nfqueue_rules(self, cfg: dict[str, Any]) -> list[str]:
         executed: list[str] = []
-        # Clean previous fw-suri-nfq-* rules
         try:
             data = self.firewall.list_table("filter")
             for c in data.get("chains", []):
@@ -580,7 +775,20 @@ include {self.custom_rules_file}
         qnum = str(int(cfg.get("suricata_nfq_num", 0)))
         bypass = ["--queue-bypass"] if cfg.get("suricata_nfq_bypass", True) else []
         for chain in ("INPUT", "FORWARD"):
-            args = ["-I", chain, "1", "-j", "NFQUEUE", "--queue-num", qnum, *bypass, "-m", "comment", "--comment", f"fw-suri-nfq-{chain.lower()}"]
+            args = [
+                "-I",
+                chain,
+                "1",
+                "-j",
+                "NFQUEUE",
+                "--queue-num",
+                qnum,
+                *bypass,
+                "-m",
+                "comment",
+                "--comment",
+                f"fw-suri-nfq-{chain.lower()}",
+            ]
             try:
                 self.firewall._exec_iptables("filter", args)
                 executed.append(f"iptables {' '.join(args)}")
@@ -598,65 +806,73 @@ include {self.custom_rules_file}
             nfq_cmds = self._sync_nfqueue_rules(cfg)
 
             bins = self.detect_binaries()
-            # Apply Suricata service state if installed
             if bins["suricata_installed"] and shutil.which("systemctl"):
                 if cfg.get("suricata_enabled"):
                     res = self._run(["systemctl", "restart", "suricata"], timeout=35)
-                    notes.append("Suricata reiniciado." if res.returncode == 0 else f"Aviso Suricata: {(res.stderr or res.stdout).strip()[:160]}")
+                    notes.append(
+                        "Suricata reiniciado."
+                        if res.returncode == 0
+                        else f"Aviso Suricata: {(res.stderr or res.stdout).strip()[:160]}"
+                    )
                 else:
                     self._run(["systemctl", "stop", "suricata"], timeout=20)
                     notes.append("Suricata parado.")
             elif cfg.get("suricata_enabled"):
-                notes.append("Suricata configurado (instale o pacote 'suricata' no Debian para ativar o daemon).")
-
-            if bins["snort_installed"] and shutil.which("systemctl"):
-                if cfg.get("snort_enabled"):
-                    res = self._run(["systemctl", "restart", "snort"], timeout=30)
-                    notes.append("Snort reiniciado." if res.returncode == 0 else f"Aviso Snort: {(res.stderr or res.stdout).strip()[:160]}")
+                if not bins["has_sse42"]:
+                    notes.append("Configuração salva, mas esta CPU não possui SSE4.2 (exigida pelo Suricata no Debian 13).")
                 else:
-                    self._run(["systemctl", "stop", "snort"], timeout=20)
-            elif cfg.get("snort_enabled"):
-                notes.append("Regras Snort ativas em modo compatível via Suricata (binário 'snort' não instalado).")
+                    notes.append("Configuração salva. Instale o pacote 'suricata' em Pacotes & Módulos para ativar o daemon.")
 
             self.firewall.log_audit(
                 actor,
-                "ids_engines_settings",
-                f"Suricata={'on' if cfg['suricata_enabled'] else 'off'}({cfg['suricata_mode']}) · "
-                f"Snort={'on' if cfg['snort_enabled'] else 'off'} · auto_block={'on' if cfg['auto_block_enabled'] else 'off'}",
+                "suricata_settings",
+                f"ativo={'on' if cfg['suricata_enabled'] else 'off'} · modo={cfg['suricata_mode']} · "
+                f"perfil={cfg['suricata_profile']} · auto_block={'on' if cfg['auto_block_enabled'] else 'off'}",
             )
             return {"notes": notes, "nfq_commands": nfq_cmds, "status": self.get_status()}
+
+    def reload_suricata(self, actor: str = "admin") -> dict[str, Any]:
+        cfg = self.load_config()
+        self._write_configs(cfg)
+        bins = self.detect_binaries()
+        if not bins["suricata_installed"] or not shutil.which("systemctl"):
+            return {
+                "ok": False,
+                "output": "Serviço Suricata não está instalado neste host. Regras e YAML foram atualizados em disco.",
+            }
+        res = self._run(["systemctl", "reload", "suricata"], timeout=20)
+        if res.returncode != 0:
+            res = self._run(["systemctl", "restart", "suricata"], timeout=30)
+        ok = res.returncode == 0
+        self.firewall.log_audit(actor, "suricata_reload", "Hot-reload Suricata executado" if ok else "Falha no reload Suricata")
+        return {
+            "ok": ok,
+            "output": ((res.stdout or "") + (res.stderr or "")).strip() or ("Suricata recarregado sem derrubar conexões." if ok else "Falha ao recarregar Suricata."),
+        }
 
     def test_configs(self) -> dict[str, Any]:
         cfg = self.load_config()
         self._write_configs(cfg)
         bins = self.detect_binaries()
-        results: dict[str, Any] = {}
-
         if bins["suricata_installed"]:
-            res = self._run(["suricata", "-T", "-c", str(self.suricata_yaml_file)], timeout=25)
-            results["suricata"] = {
-                "ok": res.returncode == 0,
-                "output": ((res.stdout or "") + (res.stderr or "")).strip()[-1800:],
+            res = self._run(["suricata", "-T", "-c", str(self.suricata_yaml_file)], timeout=30)
+            return {
+                "suricata": {
+                    "ok": res.returncode == 0,
+                    "output": ((res.stdout or "") + (res.stderr or "")).strip()[-2200:],
+                }
             }
-        else:
-            results["suricata"] = {
+        hint = (
+            "CPU sem SSE4.2 — no Debian 13 o Suricata requer CPU 'host' na VM."
+            if not bins["has_sse42"]
+            else "Instale 'suricata' pela tela Pacotes & Módulos."
+        )
+        return {
+            "suricata": {
                 "ok": False,
-                "output": "Binário 'suricata' não encontrado neste ambiente. Config YAML validado internamente e salvo em " + str(self.suricata_yaml_file),
+                "output": f"Binário 'suricata' não encontrado neste ambiente. {hint}\nYAML e regras validados internamente em:\n- {self.suricata_yaml_file}\n- {self.custom_rules_file}",
             }
-
-        if bins["snort_installed"]:
-            cfg_path = str(self.snort_lua_file if bins["snort_major"] >= 3 else self.snort_conf_file)
-            res = self._run(["snort", "-T", "-c", cfg_path], timeout=20)
-            results["snort"] = {
-                "ok": res.returncode == 0,
-                "output": ((res.stdout or "") + (res.stderr or "")).strip()[-1800:],
-            }
-        else:
-            results["snort"] = {
-                "ok": True,
-                "output": "Binário 'snort' ausente — as regras Snort (.rules) são executadas nativamente pelo Suricata no Debian 12/13.",
-            }
-        return results
+        }
 
     def update_suricata_rules(self, actor: str = "admin") -> dict[str, Any]:
         cfg = self.load_config()
@@ -664,7 +880,7 @@ include {self.custom_rules_file}
         if not bins["suricata_update_installed"]:
             return {
                 "ok": False,
-                "output": "Utilitário 'suricata-update' não está instalado neste ambiente (disponível no Debian via install.sh).",
+                "output": "Utilitário 'suricata-update' não está instalado neste host (instale pela tela Pacotes & Módulos).",
             }
         notes: list[str] = []
         for src in cfg.get("suricata_sources") or []:
@@ -681,45 +897,11 @@ include {self.custom_rules_file}
         self.firewall.log_audit(actor, "suricata_update", f"suricata-update {'concluído' if ok else 'falhou'}")
         return {"ok": ok, "output": "\n".join(notes)}
 
-    def download_snort_community_rules(self, actor: str = "admin") -> dict[str, Any]:
-        cfg = self.load_config()
-        url = (cfg.get("snort_community_url") or "").strip()
-        if not (url.startswith("https://") or url.startswith("http://")):
-            raise IdsEngineError("URL de regras Snort Community inválida.")
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "FW-IDS/5.0"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = resp.read(25 * 1024 * 1024)
-            extracted_rules: list[str] = []
-            with tempfile.NamedTemporaryFile(suffix=".tar.gz") as tmp:
-                tmp.write(data)
-                tmp.flush()
-                with tarfile.open(tmp.name, "r:gz") as tar:
-                    for member in tar.getmembers():
-                        if member.isfile() and member.name.endswith(".rules"):
-                            f = tar.extractfile(member)
-                            if f:
-                                text = f.read().decode("utf-8", errors="ignore")
-                                for ln in text.splitlines():
-                                    s = ln.strip()
-                                    if s and not s.startswith("#") and IDS_RULE_ACTION_RE.match(s):
-                                        extracted_rules.append(s)
-            self.ids_dir.mkdir(parents=True, exist_ok=True)
-            self.snort_rules_file.write_text("\n".join(extracted_rules[:15000]) + "\n", encoding="utf-8")
-            with self._lock:
-                latest = self.load_config()
-                latest["snort_last_update"] = datetime.now(timezone.utc).isoformat()
-                self.save_config(latest)
-            self.firewall.log_audit(actor, "snort_rules_update", f"{len(extracted_rules[:15000])} regras Snort Community baixadas")
-            return {"ok": True, "rules_count": min(len(extracted_rules), 15000)}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-
     def add_custom_rule(self, rule_text: str, actor: str) -> dict[str, Any]:
         parsed = validate_ids_rule(rule_text)
         with self._lock:
             cfg = self.load_config()
-            rules = [r for r in (cfg.get("custom_rules") or []) if r.get("sid") != parsed["sid"]]
+            rules = [r for r in (cfg.get("custom_rules") or []) if int(r.get("sid", 0)) != parsed["sid"]]
             rules.append({
                 "sid": parsed["sid"],
                 "msg": parsed["msg"],
@@ -730,7 +912,7 @@ include {self.custom_rules_file}
             cfg["custom_rules"] = rules
             self.save_config(cfg)
             self._write_configs(cfg)
-            self.firewall.log_audit(actor, "ids_rule_add", f"SID {parsed['sid']}: {parsed['msg']}")
+            self.firewall.log_audit(actor, "suricata_rule_add", f"SID {parsed['sid']}: {parsed['msg']}")
             return {"rule": parsed, "status": self.get_status()}
 
     def delete_custom_rule(self, sid: int, actor: str) -> dict[str, Any]:
@@ -742,7 +924,7 @@ include {self.custom_rules_file}
                 raise IdsEngineError(f"Regra customizada SID {sid} não encontrada.")
             self.save_config(cfg)
             self._write_configs(cfg)
-            self.firewall.log_audit(actor, "ids_rule_delete", f"SID {sid} removida")
+            self.firewall.log_audit(actor, "suricata_rule_delete", f"SID {sid} removida")
             return {"deleted": sid, "status": self.get_status()}
 
     def suppress_sid(self, sid: int, actor: str) -> dict[str, Any]:
@@ -753,7 +935,7 @@ include {self.custom_rules_file}
             cfg["suppressed_sids"] = sorted(sup)
             self.save_config(cfg)
             self._write_configs(cfg)
-            self.firewall.log_audit(actor, "ids_sid_suppress", f"SID {sid} silenciado")
+            self.firewall.log_audit(actor, "suricata_sid_suppress", f"SID {sid} silenciado")
             return {"suppressed_sids": cfg["suppressed_sids"]}
 
     def unsuppress_sid(self, sid: int, actor: str) -> dict[str, Any]:
@@ -764,83 +946,122 @@ include {self.custom_rules_file}
             self._write_configs(cfg)
             return {"suppressed_sids": cfg["suppressed_sids"]}
 
-    def get_alerts(self, limit: int = 120, engine: str = "all", severity: int = 0) -> dict[str, Any]:
+    def _read_eve_tail(self, cfg: dict[str, Any], max_lines: int = 2500) -> list[str]:
+        eve_path = Path(cfg.get("suricata_eve_path") or "/var/log/suricata/eve.json")
+        if not eve_path.exists():
+            return []
+        try:
+            return eve_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-max_lines:]
+        except OSError:
+            return []
+
+    def get_alerts(
+        self,
+        limit: int = 150,
+        severity: int = 0,
+        action: str = "all",
+        search: str = "",
+    ) -> dict[str, Any]:
         cfg = self.load_config()
-        all_alerts: list[dict[str, Any]] = []
+        tail = self._read_eve_tail(cfg, max_lines=2500)
+        all_alerts = parse_suricata_eve_lines(tail, limit=max(limit, 300), severity=0, action="all", search="")
 
-        if engine in ("all", "suricata"):
-            eve_path = Path(cfg.get("suricata_eve_path") or "/var/log/suricata/eve.json")
-            if eve_path.exists():
-                try:
-                    tail = eve_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-1500:]
-                    all_alerts.extend(parse_suricata_eve_lines(tail, limit=limit))
-                except OSError:
-                    pass
-
-        if engine in ("all", "snort"):
-            snort_path = Path(cfg.get("snort_alert_path") or "/var/log/snort/alert")
-            if snort_path.exists():
-                try:
-                    tail = snort_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-1000:]
-                    all_alerts.extend(parse_snort_alert_lines(tail, limit=limit))
-                except OSError:
-                    pass
-
-        # Auto-ban critical external attackers if enabled
+        # Direct Auto-Ban integration with IpsManager respecting TTL and whitelist
         if cfg.get("auto_block_enabled") and self.ips:
             min_sev = int(cfg.get("auto_block_min_severity", 1))
-            for a in all_alerts[:25]:
+            ttl = int(cfg.get("auto_block_ttl_minutes", 120))
+            for a in all_alerts[:30]:
                 src = a.get("src_ip") or ""
                 if a["severity"] <= min_sev and src and src not in self._last_autobanned:
+                    if len(self._last_autobanned) > 1000:
+                        self._last_autobanned.clear()
                     self._last_autobanned.add(src)
                     try:
-                        self.ips.auto_ban_if_enabled(src, f"{a['engine'].upper()} SID {a['sid']}: {a['signature'][:60]}", source=f"ids_{a['engine']}")
+                        self.ips.ban_ip(
+                            IpsBanCreate(
+                                ip=src,
+                                reason=f"Suricata SID {a['sid']}: {a['signature'][:60]}",
+                                ttl_minutes=ttl,
+                            ),
+                            source="suricata_ids",
+                            actor="suricata-autoban",
+                        )
                     except Exception:
                         pass
 
-        if severity in (1, 2, 3):
-            all_alerts = [a for a in all_alerts if a["severity"] == severity]
-
-        sev_counts = Counter(a["severity"] for a in all_alerts)
-        sig_counts = Counter(a["signature"] for a in all_alerts)
-        blocked_count = sum(1 for a in all_alerts if "block" in a["action"].lower() or "drop" in a["action"].lower())
+        filtered = parse_suricata_eve_lines(tail, limit=limit, severity=severity, action=action, search=search)
+        sev_counts = Counter(a["severity"] for a in filtered)
+        sig_counts = Counter(a["signature"] for a in filtered)
+        attacker_counts = Counter(a["src_ip"] for a in filtered if a.get("src_ip"))
+        target_counts = Counter(
+            f"{a['dst_ip']}:{a['dst_port']}" if a.get("dst_port") else a["dst_ip"]
+            for a in filtered
+            if a.get("dst_ip")
+        )
+        blocked_count = sum(1 for a in filtered if "block" in a["action"] or "drop" in a["action"])
 
         return {
-            "alerts": all_alerts[:limit],
+            "alerts": filtered,
             "summary": {
-                "total": len(all_alerts),
+                "total": len(filtered),
                 "critical": sev_counts.get(1, 0),
                 "high": sev_counts.get(2, 0),
                 "medium": sev_counts.get(3, 0),
                 "blocked": blocked_count,
+                "allowed": len(filtered) - blocked_count,
                 "top_signatures": [{"signature": s, "count": c} for s, c in sig_counts.most_common(6)],
+                "top_attackers": [{"ip": ip, "count": c} for ip, c in attacker_counts.most_common(6)],
+                "top_targets": [{"target": t, "count": c} for t, c in target_counts.most_common(6)],
             },
         }
+
+    def get_events(self, event_type: str = "all", limit: int = 120, search: str = "") -> dict[str, Any]:
+        cfg = self.load_config()
+        tail = self._read_eve_tail(cfg, max_lines=2500)
+        events = parse_suricata_eve_events(tail, event_type=event_type, limit=limit, search=search)
+        type_counts = Counter(e["event_type"] for e in events)
+        return {
+            "events": events,
+            "counts": {
+                "total": len(events),
+                "dns": type_counts.get("dns", 0),
+                "http": type_counts.get("http", 0),
+                "tls": type_counts.get("tls", 0),
+            },
+        }
+
+    def get_stats(self) -> dict[str, Any]:
+        cfg = self.load_config()
+        tail = self._read_eve_tail(cfg, max_lines=1500)
+        stats = parse_suricata_eve_stats(tail)
+        offloads: dict[str, dict[str, str]] = {}
+        if shutil.which("ethtool"):
+            for ifc in self._infer_interfaces(cfg):
+                if IFACE_SAFE_RE.match(ifc):
+                    res = self._run(["ethtool", "-k", ifc], timeout=5)
+                    if res.returncode == 0 and res.stdout:
+                        offloads[ifc] = parse_ethtool_offloads(res.stdout)
+        return {"stats": stats, "nic_offloads": offloads}
 
     def get_status(self) -> dict[str, Any]:
         cfg = self.load_config()
         bins = self.detect_binaries()
-        alerts_summary = self.get_alerts(limit=60)["summary"]
-        snort_community_count = 0
-        if self.snort_rules_file.exists():
-            try:
-                snort_community_count = sum(
-                    1 for ln in self.snort_rules_file.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("#")
-                )
-            except OSError:
-                pass
+        tail = self._read_eve_tail(cfg, max_lines=1500)
+        alerts_res = self.get_alerts(limit=100)
+        stats = parse_suricata_eve_stats(tail)
 
         return {
             "config": cfg,
             "binaries": bins,
             "available_sources": SURICATA_SOURCES,
+            "profiles": SURICATA_PROFILES,
             "builtin_signatures": BUILTIN_SIGNATURES,
-            "rule_templates": SNORT_RULE_TEMPLATES,
-            "snort_community_rules_count": snort_community_count,
-            "alerts_summary": alerts_summary,
+            "rule_templates": SURICATA_RULE_TEMPLATES,
+            "alerts_summary": alerts_res["summary"],
+            "stats": stats,
+            "monitored_interfaces": self._infer_interfaces(cfg),
             "previews": {
                 "suricata_yaml": self.render_suricata_yaml(cfg),
-                "snort_config": self.render_snort_config(cfg, major=3 if bins["snort_major"] >= 3 or not bins["snort_installed"] else 2),
                 "custom_rules": self.render_custom_rules_file(cfg),
             },
         }

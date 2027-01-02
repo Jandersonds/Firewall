@@ -1421,7 +1421,7 @@ class NetworkObjectCreate(BaseModel):
         return self
 
 
-# --- v5.0: Suricata & Snort IDS/IPS Engines ---
+# --- v6.0: Suricata IDS/IPS & EVE JSON SIEM ---
 
 IDS_SOURCE_RE = re.compile(r"^[A-Za-z0-9._/\-]{2,64}$")
 
@@ -1429,14 +1429,15 @@ IDS_SOURCE_RE = re.compile(r"^[A-Za-z0-9._/\-]{2,64}$")
 class IdsEngineSettingsUpdate(BaseModel):
     suricata_enabled: bool = False
     suricata_mode: Literal["ids", "ips"] = "ids"
+    suricata_profile: Literal["low-mem", "balanced", "high-throughput"] = "balanced"
     suricata_interfaces: list[str] = Field(default_factory=list)
     suricata_nfq_num: int = Field(default=0, ge=0, le=65535)
     suricata_nfq_bypass: bool = True
-    suricata_sources: list[str] = Field(default_factory=lambda: ["et/open"])
-    snort_enabled: bool = False
-    snort_mode: Literal["ids", "ips"] = "ids"
-    snort_interface: Optional[str] = None
-    snort_community_url: str = "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz"
+    suricata_sources: list[str] = Field(default_factory=lambda: ["et/open", "oisf/trafficid"])
+    eve_log_dns: bool = True
+    eve_log_http: bool = True
+    eve_log_tls: bool = True
+    eve_log_stats: bool = True
     home_net: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
     auto_block_enabled: bool = False
     auto_block_min_severity: int = Field(default=1, ge=1, le=3)
@@ -1482,17 +1483,9 @@ class IdsEngineSettingsUpdate(BaseModel):
                 norm.append(validated)
         return ",".join(norm)
 
-    @field_validator("snort_community_url")
-    @classmethod
-    def check_snort_url(cls, value: str) -> str:
-        s = value.strip()
-        if not (s.startswith("https://") or s.startswith("http://")):
-            raise ValueError("URL de regras Snort inválida.")
-        return s
-
 
 class IdsCustomRuleCreate(BaseModel):
-    rule: str = Field(..., min_length=10, max_length=1000)
+    rule: str = Field(..., min_length=10, max_length=1200)
 
 
 

@@ -67,22 +67,22 @@ def compute_security_posture(
     ips_on = bool(ips_cfg.get("enabled"))
     ids_cfg = (ids_engines_status or {}).get("config", {})
     suri_on = bool(ids_cfg.get("suricata_enabled"))
-    snort_on = bool(ids_cfg.get("snort_enabled"))
-    any_ids_on = ips_on or suri_on or snort_on
+    suri_mode = str(ids_cfg.get("suricata_mode") or "ids")
+    any_ids_on = ips_on or suri_on
 
-    # 3. IPS / IDS engine active
+    # 3. IPS / Suricata IDS/IPS engine active
     ids_label = (
-        "Proteção em tempo real ativa (ipset / Suricata / Snort)."
-        if (suri_on or snort_on)
-        else "Proteção em tempo real via ipset, Suricata ou Snort."
+        f"Proteção ativa (IPS/ipset{' + ' if ips_on else ''}{'Suricata ' + suri_mode.upper() if suri_on else ''})."
+        if any_ids_on
+        else "Proteção em tempo real via ipset ou Suricata IDS/IPS."
     )
     add(
         "ips_enabled",
-        "Motor IPS / IDS ativo",
+        "Motor IPS / Suricata ativo",
         ids_label,
         any_ids_on,
         15,
-        "ids" if (not ips_on and (suri_on or snort_on)) else "ips",
+        "ids" if (not ips_on and suri_on) else "ips",
         "IPS",
     )
 
@@ -196,7 +196,6 @@ def compute_security_posture(
         "total_checks": len(checks),
         "vpn_active": bool(vpn_status.get("config", {}).get("enabled")),
         "suricata_active": suri_on,
-        "snort_active": snort_on,
-        "ids_engines_active": suri_on or snort_on,
+        "suricata_mode": suri_mode if suri_on else "off",
         "checks": checks,
     }

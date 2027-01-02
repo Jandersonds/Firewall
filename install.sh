@@ -66,7 +66,7 @@ apt-get install -y --no-install-recommends \
   squid-openssl \
   wireguard-tools \
   qrencode \
-  fwsnort \
+  ethtool \
   openssl \
   apache2-utils \
   procps \
@@ -84,21 +84,17 @@ apt-get install -y --no-install-recommends \
 if [ "${HAS_SSE42}" -eq 1 ]; then
   if ! apt-get install -y --no-install-recommends suricata suricata-update; then
     echo "      [AVISO] Falha ao instalar 'suricata'; limpando estado parcial e prosseguindo sem Suricata..."
-    dpkg --purge --force-depends --force-remove-reinstreq suricata libhyperscan5 sse4.2-support >/dev/null 2>&1 || true
+    SSE42_DEPS="$(dpkg-query -W -f='${Package} ${Pre-Depends} ${Depends}\n' 2>/dev/null | awk '/sse4\.2-support/{print $1}' | sort -u || true)"
+    for broken_pkg in suricata libhyperscan5 ${SSE42_DEPS} sse4.2-support; do
+      dpkg --purge --force-depends --force-remove-reinstreq "${broken_pkg}" >/dev/null 2>&1 || true
+    done
     dpkg --configure -a >/dev/null 2>&1 || true
   fi
 else
   echo "      [AVISO] CPU sem instrução SSE4.2 detectada (${ARCH})."
   echo "              No Debian 13, 'suricata' depende de libhyperscan5 (SSE4.2)."
-  echo "              Pulando 'suricata' para não interromper a instalação (fwsnort instalado normalmente)."
+  echo "              Pulando 'suricata' para não interromper a instalação."
   echo "              Dica KVM/QEMU: mude o tipo de CPU da VM para 'host' (host-passthrough), reinicie e rode install.sh novamente."
-fi
-
-# Pacote 'snort' não existe nos repositórios estáveis do Debian 12/13; instala somente se disponível no apt
-if apt-cache show snort >/dev/null 2>&1; then
-  apt-get install -y --no-install-recommends snort || echo "      [AVISO] Não foi possível instalar 'snort' via apt; regras Snort serão executadas via Suricata."
-else
-  echo "      [INFO] Pacote 'snort' indisponível neste repositório Debian — use Suricata (com SSE4.2) ou fwsnort para regras Snort (.rules)."
 fi
 
 # 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard/suricata
@@ -127,8 +123,8 @@ if [ -d /run/systemd/system ]; then
     echo "      suricata instalado (será ativado ao habilitar o motor IDS/IPS no painel)."
   fi
 fi
-mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /etc/wireguard /var/log/suricata /var/log/snort
-chmod 755 /etc/fw /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /var/log/suricata /var/log/snort
+mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /etc/wireguard /var/log/suricata
+chmod 755 /etc/fw /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/fw/ids /var/log/suricata
 chmod 700 /etc/wireguard
 
 # Certificado local descartável exigido pelo squid-openssl para inspecionar SNI (peek/splice) sem precisar instalar CA nos clientes
@@ -243,20 +239,7 @@ fi
 exec /opt/fw/.venv/bin/uvicorn app.main:app --host "${HOST}" --port "${PORT}" "${EXTRA_ARGS[@]}"
 EOF
 chmod +x /usr/local/bin/fw-start.sh
-
-# Helper opcional para compilar Snort 3 nativo em Debian 12/13 (não é executado automaticamente)
-cat > /usr/local/bin/fw-install-snort3.sh <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-echo "[FW] Instalando dependências de compilação do Snort 3 (opcional)..."
-apt-get update -qq
-apt-get install -y --no-install-recommends \
-  build-essential cmake libpcap-dev libpcre2-dev libdumbnet-dev \
-  bison flex zlib1g-dev liblzma-dev openssl libssl-dev \
-  pkg-config libhwloc-dev libluajit-5.1-dev libunwind-dev git
-echo "[FW] Para concluir, clone https://github.com/snort3/libdaq e https://github.com/snort3/snort3 e compile em /usr/local."
-EOF
-chmod +x /usr/local/bin/fw-install-snort3.sh
+rm -f /usr/local/bin/fw-install-snort3.sh
 
 # Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true

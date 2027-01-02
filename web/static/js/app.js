@@ -17,7 +17,7 @@
     capture: "Captura de Pacotes",
     qos: "QoS & Controle de Banda",
     ips: "Segurança & IPS",
-    ids: "IDS/IPS · Suricata & Snort",
+    ids: "Suricata IDS/IPS & SIEM",
     access: "Proxy, Portal Cativo & Filtro Web",
     proxy: "Proxy, Portal Cativo & Filtro Web",
     vpn: "VPN WireGuard",
@@ -61,9 +61,8 @@
     pbrRules: [],
     ipsData: null,
     idsData: null,
-    idsTab: "engines",
+    idsTab: "engine",
     idsAlertsTimer: null,
-    idsAlertFilter: { engine: "all", severity: 0 },
     packagesData: null,
     pkgCategory: "ALL",
     pkgSearch: "",
@@ -4376,8 +4375,10 @@
       { label: "Ação: Alternar Tema Claro / Escuro", hint: "Aparência", run: toggleTheme },
       { label: "Ação: Exportar Backup Completo (.json)", hint: "Backup", run: () => downloadFullBackup() },
       { label: "Ação: Executar Watchdog de Serviços", hint: "Sistema", run: () => runWatchdogNow() },
-      { label: "Ação: Validar Motores Suricata & Snort (-T)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("config"); runIdsTest(); } },
-      { label: "Ação: Ver Alertas SIEM (Suricata/Snort)", hint: "IDS/IPS", run: () => { switchView("ids"); switchIdsTab("alerts"); } },
+      { label: "Ação: Validar Suricata (-T)", hint: "Suricata", run: () => { switchView("ids"); switchIdsTab("diag"); runIdsTest(); } },
+      { label: "Ação: Hot Reload do Suricata", hint: "Suricata", run: () => runSuricataHotReload() },
+      { label: "Ação: Ver Alertas SIEM (Suricata)", hint: "Suricata", run: () => { switchView("ids"); switchIdsTab("alerts"); } },
+      { label: "Ação: Ver Eventos EVE (DNS/HTTP/TLS)", hint: "Suricata", run: () => { switchView("ids"); switchIdsTab("events"); } },
       { label: "Ação: Ver / Instalar Pacotes do Firewall", hint: "Sistema", run: () => switchView("packages") },
       { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
     );
@@ -4972,7 +4973,7 @@
         .join("");
       fpEl.innerHTML = `
         <div class="faceplate-brand">
-          <strong>FW APPLIANCE v5.1</strong>
+          <strong>FW APPLIANCE v6.0</strong>
           <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
         </div>
         <div class="faceplate-ports">${portsHtml}</div>
@@ -4980,9 +4981,9 @@
           <span class="fp-pill ${data.vlan_count ? "on" : ""}" data-goto="vlans">VLANs: ${data.vlan_count || 0}</span>
           <span class="fp-pill ${ips.enabled ? "on" : ""}" data-goto="ips">IPS: ${ips.enabled ? "ON" : "OFF"}</span>
           <span class="fp-pill ${idsEng.suricata_enabled ? "on" : ""}" data-goto="ids">Suricata: ${idsEng.suricata_enabled ? escapeHtml(String(idsEng.suricata_mode || "ids").toUpperCase()) : "OFF"}</span>
-          <span class="fp-pill ${idsEng.snort_enabled ? "on" : ""}" data-goto="ids">Snort: ${idsEng.snort_enabled ? "ON" : "OFF"}</span>
           <span class="fp-pill ${vpn.enabled ? "on" : ""}" data-goto="vpn">VPN: ${vpn.connected_peers || 0}/${vpn.total_peers || 0}</span>
           <span class="fp-pill ${qos.enabled ? "on" : ""}" data-goto="qos">QoS: ${qos.enabled ? "ON" : "OFF"}</span>
+          <span class="fp-pill" data-goto="packages">Pacotes</span>
         </div>
       `;
     }
@@ -5036,11 +5037,11 @@
         </article>
 
         <article class="cc-card">
-          <div class="cc-card-header"><h3>Firewall, IPS &amp; IDS (SIEM)</h3><button class="btn btn-ghost btn-xs" data-goto="ids">Abrir IDS/IPS</button></div>
+          <div class="cc-card-header"><h3>Firewall, IPS &amp; Suricata</h3><button class="btn btn-ghost btn-xs" data-goto="ids">Abrir Suricata</button></div>
           <div class="cc-stat-list">
             <div class="cc-stat-row"><span>IPs Banidos</span><strong>${ips.banned_count || 0}</strong></div>
             <div class="cc-stat-row"><span>Entradas em Feeds/GeoIP</span><strong>${ips.feed_entries || 0}</strong></div>
-            <div class="cc-stat-row"><span>Alertas Suricata/Snort</span><strong style="cursor:pointer" data-goto="ids">${idsEng.alerts_total || 0} (${idsEng.alerts_critical || 0} crít.)</strong></div>
+            <div class="cc-stat-row"><span>Alertas Suricata (SIEM)</span><strong style="cursor:pointer" data-goto="ids">${idsEng.alerts_total || 0} (${idsEng.alerts_critical || 0} crít.)</strong></div>
             <div class="cc-stat-row"><span>Pacotes Bloqueados</span><strong>${drops.total || 0}</strong></div>
             <div class="threat-bar">
               ${seg(drops.ban, "threat-seg-ban")}
@@ -5389,10 +5390,11 @@
     });
   }
 
-  // --- FW v5.0: Suricata & Snort IDS/IPS Engines ---
+  // --- FW v6.0: Dedicated Suricata IDS/IPS & EVE JSON SIEM ---
 
   function switchIdsTab(tab) {
-    state.idsTab = tab || "engines";
+    const valid = ["engine", "alerts", "events", "feeds", "rules", "diag"];
+    state.idsTab = valid.includes(tab) ? tab : "engine";
     document.querySelectorAll("#ids-tabs [data-ids-tab]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.idsTab === state.idsTab);
     });
@@ -5401,8 +5403,35 @@
     });
     if (state.idsTab === "alerts") {
       loadIdsAlerts().catch(() => {});
+    } else if (state.idsTab === "events") {
+      loadIdsEvents().catch(() => {});
+    } else if (state.idsTab === "diag") {
+      loadIdsStats().catch(() => {});
     }
     syncHostsPolling();
+  }
+
+  function renderTopBarList(containerId, items, labelKey, emptyText) {
+    const el = $(containerId);
+    if (!el) return;
+    if (!items || !items.length) {
+      el.innerHTML = `<span class="panel-subtitle">${escapeHtml(emptyText)}</span>`;
+      return;
+    }
+    const maxC = Math.max(1, ...items.map((t) => Number(t.count || 0)));
+    el.innerHTML = items
+      .slice(0, 5)
+      .map(
+        (t) => `
+      <div>
+        <div class="cc-stat-row" style="font-size:11.5px">
+          <span class="${labelKey !== "signature" ? "mono" : ""}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px">${escapeHtml(t[labelKey])}</span>
+          <strong>${t.count}</strong>
+        </div>
+        <div class="rule-hit-bar"><div class="rule-hit-fill" style="width:${Math.round((Number(t.count || 0) / maxC) * 100)}%"></div></div>
+      </div>`
+      )
+      .join("");
   }
 
   function renderIdsAlertsTable(data) {
@@ -5411,22 +5440,9 @@
     $("ids-kpi-alerts").textContent = String(sum.total || 0);
     $("ids-kpi-critical").textContent = `${sum.critical || 0} críticos · ${sum.blocked || 0} bloqueados`;
 
-    const topEl = $("ids-top-sigs");
-    if (topEl) {
-      const tops = sum.top_signatures || [];
-      const maxC = Math.max(1, ...tops.map((t) => Number(t.count || 0)));
-      topEl.innerHTML = tops.length
-        ? tops
-            .map(
-              (t) => `
-          <div class="ids-sig-stat">
-            <div class="cc-stat-row"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.signature)}</span><strong>${t.count}</strong></div>
-            <div class="rule-hit-bar"><div class="rule-hit-fill" style="width:${Math.round((t.count / maxC) * 100)}%"></div></div>
-          </div>`
-            )
-            .join("")
-        : `<p class="panel-subtitle" style="grid-column:1/-1">Nenhum alerta registrado nos arquivos EVE JSON / alert do Snort ainda.</p>`;
-    }
+    renderTopBarList("ids-top-sigs", sum.top_signatures, "signature", "Sem assinaturas disparadas.");
+    renderTopBarList("ids-top-attackers", sum.top_attackers, "ip", "Sem atacantes registrados.");
+    renderTopBarList("ids-top-targets", sum.top_targets, "target", "Sem alvos registrados.");
 
     const tbody = $("ids-alerts-tbody");
     if (!tbody) return;
@@ -5437,14 +5453,14 @@
             const ts = String(a.timestamp || "").replace("T", " ").slice(0, 19);
             const srcPort = a.src_port ? `:${a.src_port}` : "";
             const dstPort = a.dst_port ? `:${a.dst_port}` : "";
+            const extraMeta = [a.category, a.detail, a.ja3 ? `JA3 ${a.ja3.slice(0, 10)}…` : ""].filter(Boolean).join(" · ");
             return `
           <tr>
             <td class="mono" style="white-space:nowrap">${escapeHtml(ts || "—")}</td>
-            <td><span class="ids-engine-pill ${escapeHtml(a.engine)}">${escapeHtml(a.engine)}</span></td>
             <td><span class="sev-badge sev-${Number(a.severity) || 3}">${sevLabel(Number(a.severity))}</span></td>
             <td>
               <strong style="font-size:12.5px">${escapeHtml(a.signature)}</strong>
-              <div class="panel-subtitle mono">SID ${a.sid} · ${escapeHtml(a.category)}${a.detail ? ` · ${escapeHtml(a.detail)}` : ""}</div>
+              <div class="panel-subtitle mono">SID ${a.sid}${extraMeta ? ` · ${escapeHtml(extraMeta)}` : ""}</div>
             </td>
             <td class="mono" style="font-size:11.5px">${escapeHtml(a.src_ip)}${srcPort} → ${escapeHtml(a.dst_ip)}${dstPort}</td>
             <td>
@@ -5452,20 +5468,110 @@
               <span class="badge ${String(a.action).includes("block") || String(a.action).includes("drop") ? "badge-drop" : "badge-neutral"}" style="font-size:10px">${escapeHtml(a.action)}</span>
             </td>
             <td class="action-row">
-              ${a.src_ip ? `<button type="button" class="btn btn-danger btn-xs" data-ids-ban="${escapeHtml(a.src_ip)}" data-ids-reason="${escapeHtml(`${a.engine.toUpperCase()} SID ${a.sid}: ${a.signature}`)}">Banir IP</button>` : ""}
-              ${a.sid ? `<button type="button" class="btn btn-ghost btn-xs" data-ids-suppress="${a.sid}">Silenciar SID</button>` : ""}
+              ${a.src_ip ? `<button type="button" class="btn btn-danger btn-xs" data-ids-ban="${escapeHtml(a.src_ip)}" data-ids-reason="${escapeHtml(`Suricata SID ${a.sid}: ${a.signature}`)}">Banir IP</button>` : ""}
+              ${a.sid ? `<button type="button" class="btn btn-ghost btn-xs" data-ids-suppress="${a.sid}">Silenciar</button>` : ""}
             </td>
           </tr>`;
           })
           .join("")
-      : `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px">Sem alertas para os filtros atuais.</td></tr>`;
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:18px">Nenhum alerta encontrado no <code>eve.json</code> para os filtros atuais.</td></tr>`;
+  }
+
+  function alertFilterParams() {
+    const severity = Number($("ids-filter-sev")?.value || 0);
+    const action = $("ids-filter-action")?.value || "all";
+    const search = ($("ids-filter-search")?.value || "").trim();
+    return `severity=${severity}&action=${encodeURIComponent(action)}&search=${encodeURIComponent(search)}`;
   }
 
   async function loadIdsAlerts() {
-    const engine = $("ids-filter-engine")?.value || "all";
-    const severity = Number($("ids-filter-sev")?.value || 0);
-    const data = await api(`/api/ids/alerts?limit=120&engine=${encodeURIComponent(engine)}&severity=${severity}`);
+    const data = await api(`/api/ids/alerts?limit=150&${alertFilterParams()}`);
     renderIdsAlertsTable(data);
+  }
+
+  async function loadIdsEvents() {
+    const evType = $("ids-ev-type")?.value || "all";
+    const search = ($("ids-ev-search")?.value || "").trim();
+    const data = await api(`/api/ids/events?event_type=${encodeURIComponent(evType)}&limit=120&search=${encodeURIComponent(search)}`);
+    const events = data.events || [];
+    const tbody = $("ids-events-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = events.length
+      ? events
+          .map((e) => {
+            const ts = String(e.timestamp || "").replace("T", " ").slice(0, 19);
+            const dst = e.dst_port ? `${e.dst_ip}:${e.dst_port}` : e.dst_ip;
+            return `
+          <tr>
+            <td class="mono" style="white-space:nowrap">${escapeHtml(ts || "—")}</td>
+            <td><span class="suri-ev-pill suri-ev-${escapeHtml(e.event_type)}">${escapeHtml(e.event_type)}</span></td>
+            <td class="mono" style="font-size:11.5px">${escapeHtml(e.src_ip)} → ${escapeHtml(dst)}</td>
+            <td class="mono" style="font-size:11.5px;word-break:break-all">${escapeHtml(e.detail)}</td>
+            <td style="font-size:11.5px">${escapeHtml(e.extra)}</td>
+          </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:18px">Nenhum evento DNS/HTTP/TLS registrado em <code>eve.json</code> ainda.</td></tr>`;
+  }
+
+  function renderIdsStatsCards(stats, offloads) {
+    const stEl = $("ids-stats-grid");
+    if (stEl) {
+      const s = stats || {};
+      stEl.innerHTML = `
+        <article class="metric-card">
+          <span class="metric-label">Pacotes Capturados</span>
+          <strong class="metric-value mono">${Number(s.kernel_packets || 0).toLocaleString("pt-BR")}</strong>
+          <span class="metric-sub">${s.available ? `Uptime: ${formatUptime(s.uptime_seconds || 0)}` : "Aguardando stats EVE"}</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Drops no Kernel</span>
+          <strong class="metric-value mono">${Number(s.kernel_drops || 0).toLocaleString("pt-BR")}</strong>
+          <span class="metric-sub">Taxa: ${Number(s.drop_pct || 0).toFixed(2)}%</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Memória Flow</span>
+          <strong class="metric-value mono">${Number(s.flow_memuse_mb || 0).toFixed(1)} MB</strong>
+          <span class="metric-sub">Decodificado: ${formatBytes(s.decoder_bytes || 0)}</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Alertas Detectados</span>
+          <strong class="metric-value mono">${Number(s.detect_alerts || 0).toLocaleString("pt-BR")}</strong>
+          <span class="metric-sub">Acumulado do motor</span>
+        </article>
+      `;
+    }
+
+    const offEl = $("ids-offloads-grid");
+    if (offEl) {
+      const entries = Object.entries(offloads || {});
+      offEl.innerHTML = entries.length
+        ? entries
+            .map(([ifc, flags]) => {
+              const pills = Object.entries(flags)
+                .map(([k, v]) => `<span class="ids-meta-chip ${v === "off" ? "ok" : "warn"} mono">${escapeHtml(k)}: ${escapeHtml(v)}</span>`)
+                .join("");
+              return `
+            <div class="suri-stat-box">
+              <h4>Interface ${escapeHtml(ifc)} (ethtool)</h4>
+              <div class="ids-engine-meta">${pills || '<span class="panel-subtitle">Sem dados.</span>'}</div>
+            </div>`;
+            })
+            .join("")
+        : `<p class="panel-subtitle">Instale <code>ethtool</code> em <strong>Pacotes &amp; Módulos</strong> para inspecionar GRO/LRO/TSO nas placas monitoradas.</p>`;
+    }
+  }
+
+  async function loadIdsStats() {
+    const data = await api("/api/ids/stats");
+    renderIdsStatsCards(data.stats, data.nic_offloads);
+  }
+
+  function syncModeCards(mode) {
+    const m = mode === "ips" ? "ips" : "ids";
+    if ($("ids-suri-mode")) $("ids-suri-mode").value = m;
+    $("suri-mode-card-ids")?.classList.toggle("active", m === "ids");
+    $("suri-mode-card-ips")?.classList.toggle("active", m === "ips");
   }
 
   function fillIdsUi(data) {
@@ -5473,64 +5579,66 @@
     const cfg = data.config || {};
     const bins = data.binaries || {};
     const sum = data.alerts_summary || {};
+    const st = data.stats || {};
     const builtins = data.builtin_signatures || [];
     const suppressed = new Set((cfg.suppressed_sids || []).map((x) => Number(x)));
     const enabledBuiltins = new Set((cfg.enabled_builtin_sids || []).map((x) => Number(x)));
 
-    // KPIs
+    // Top 4 KPIs
     const suriState = cfg.suricata_enabled ? String(cfg.suricata_mode || "ids").toUpperCase() : "OFF";
     $("ids-kpi-suri").textContent = suriState;
     $("ids-kpi-suri-sub").textContent = bins.suricata_installed
       ? `${bins.suricata_version || "Instalado"} (${bins.suricata_service_state})`
-      : "Não instalado (rode install.sh)";
+      : bins.has_sse42 === false
+      ? "CPU sem SSE4.2"
+      : "Não instalado (Pacotes →)";
 
-    $("ids-kpi-snort").textContent = cfg.snort_enabled ? "ATIVO" : "OFF";
-    $("ids-kpi-snort-sub").textContent = bins.snort_installed
-      ? `Snort v${bins.snort_major} (${bins.snort_service_state})`
-      : bins.fwsnort_installed
-      ? "Modo compatível: Suricata + fwsnort"
-      : "Regras via Suricata";
+    $("ids-kpi-profile").textContent = cfg.suricata_profile || "balanced";
+    $("ids-kpi-drops").textContent = st.available ? `Drops kernel: ${Number(st.drop_pct || 0).toFixed(2)}%` : "Sem stats EVE ainda";
 
     $("ids-kpi-alerts").textContent = String(sum.total || 0);
     $("ids-kpi-critical").textContent = `${sum.critical || 0} críticos · ${sum.blocked || 0} bloqueados`;
 
     const activeRules = enabledBuiltins.size + (cfg.custom_rules || []).length;
     $("ids-kpi-rules").textContent = String(activeRules);
-    $("ids-kpi-community").textContent = `${data.snort_community_rules_count || 0} Snort Community`;
+    $("ids-kpi-suppressed").textContent = `${(cfg.suppressed_sids || []).length} silenciadas`;
 
-    // Engine cards visual state & chips
-    $("ids-card-suricata")?.classList.toggle("active-card", Boolean(cfg.suricata_enabled));
-    $("ids-card-snort")?.classList.toggle("active-card", Boolean(cfg.snort_enabled));
+    // Hero card & SSE4.2 banner
+    const hero = $("ids-hero-card");
+    const heroBadge = $("ids-hero-badge");
+    hero?.classList.toggle("active", Boolean(cfg.suricata_enabled && bins.suricata_installed));
+    hero?.classList.toggle("warn", Boolean(bins.has_sse42 === false && !bins.suricata_installed));
+    if (heroBadge) {
+      heroBadge.className = `badge ${cfg.suricata_enabled ? "badge-accept" : "badge-neutral"}`;
+      heroBadge.textContent = cfg.suricata_enabled ? `ATIVO · ${suriState}` : "INATIVO";
+    }
+    $("ids-sse42-warn")?.classList.toggle("hidden", !(bins.has_sse42 === false && !bins.suricata_installed));
 
     const chip = (txt, cls) => `<span class="ids-meta-chip ${cls}">${escapeHtml(txt)}</span>`;
     $("ids-suri-chips").innerHTML = [
       chip(bins.suricata_installed ? "Binário instalado" : "Binário ausente", bins.suricata_installed ? "ok" : "warn"),
       chip(`Serviço: ${bins.suricata_service_state || "unavailable"}`, bins.suricata_service_state === "active" ? "ok" : "off"),
       chip(bins.suricata_update_installed ? "suricata-update OK" : "suricata-update ausente", bins.suricata_update_installed ? "ok" : "off"),
+      chip(bins.has_sse42 === false ? "Sem SSE4.2" : "SSE4.2 OK", bins.has_sse42 === false ? "warn" : "ok"),
+      chip(`Ifaces: ${(data.monitored_interfaces || []).join(", ") || "—"}`, "off"),
     ].join("");
 
-    $("ids-snort-chips").innerHTML = [
-      chip(bins.snort_installed ? `Snort v${bins.snort_major}` : "Execução via Suricata", bins.snort_installed ? "ok" : "warn"),
-      chip(bins.fwsnort_installed ? "fwsnort OK" : "fwsnort ausente", bins.fwsnort_installed ? "ok" : "off"),
-      chip(`${data.snort_community_rules_count || 0} regras Community`, data.snort_community_rules_count ? "ok" : "off"),
-    ].join("");
-
-    // Form fields
+    // Engine Form fields
     $("ids-suri-enabled").checked = Boolean(cfg.suricata_enabled);
-    $("ids-suri-mode").value = cfg.suricata_mode || "ids";
+    syncModeCards(cfg.suricata_mode || "ids");
+    $("ids-suri-profile").value = cfg.suricata_profile || "balanced";
     $("ids-suri-nfq").value = String(cfg.suricata_nfq_num ?? 0);
     $("ids-suri-bypass").checked = cfg.suricata_nfq_bypass !== false;
     $("ids-suri-ifaces").value = (cfg.suricata_interfaces || []).join(", ");
-
-    $("ids-snort-enabled").checked = Boolean(cfg.snort_enabled);
-    $("ids-snort-mode").value = cfg.snort_mode || "ids";
-    $("ids-snort-iface").value = cfg.snort_interface || "";
-    $("ids-snort-url").value = cfg.snort_community_url || "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz";
 
     $("ids-home-net").value = cfg.home_net || "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
     $("ids-autoban-enabled").checked = Boolean(cfg.auto_block_enabled);
     $("ids-autoban-sev").value = String(cfg.auto_block_min_severity ?? 1);
     $("ids-autoban-ttl").value = String(cfg.auto_block_ttl_minutes ?? 120);
+    $("ids-eve-http").checked = cfg.eve_log_http !== false;
+    $("ids-eve-dns").checked = cfg.eve_log_dns !== false;
+    $("ids-eve-tls").checked = cfg.eve_log_tls !== false;
+    $("ids-eve-stats").checked = cfg.eve_log_stats !== false;
 
     // Feeds & Sources
     const activeSources = new Set(cfg.suricata_sources || []);
@@ -5548,8 +5656,6 @@
       )
       .join("");
     $("ids-suri-last-upd").textContent = `Última sincronização: ${cfg.suricata_last_update ? new Date(cfg.suricata_last_update).toLocaleString("pt-BR") : "nunca"}`;
-    $("ids-snort-count").textContent = String(data.snort_community_rules_count || 0);
-    $("ids-snort-last-upd").textContent = `Último download: ${cfg.snort_last_update ? new Date(cfg.snort_last_update).toLocaleString("pt-BR") : "nunca"}`;
 
     // Suppressed SIDs
     const supList = cfg.suppressed_sids || [];
@@ -5580,9 +5686,7 @@
 
     // Rule templates
     $("ids-rule-templates").innerHTML = (data.rule_templates || [])
-      .map(
-        (t) => `<button type="button" class="btn btn-secondary btn-xs" data-ids-tpl="${escapeHtml(t.rule)}">${escapeHtml(t.label)}</button>`
-      )
+      .map((t) => `<button type="button" class="btn btn-secondary btn-xs" data-ids-tpl="${escapeHtml(t.rule)}">${escapeHtml(t.label)}</button>`)
       .join("");
 
     // Custom rules table
@@ -5593,7 +5697,7 @@
             (r) => `
         <tr>
           <td class="mono">${r.sid}</td>
-          <td><span class="badge ${r.action === "drop" || r.action === "reject" ? "badge-drop" : "badge-neutral"}">${escapeHtml(String(r.action || "alert").toUpperCase())}</span></td>
+          <td><span class="badge ${r.action === "drop" || r.action === "reject" ? "badge-drop" : r.action === "pass" ? "badge-accept" : "badge-neutral"}">${escapeHtml(String(r.action || "alert").toUpperCase())}</span></td>
           <td>${escapeHtml(r.msg || "—")}</td>
           <td class="mono" style="font-size:11px;word-break:break-all">${escapeHtml(r.rule)}</td>
           <td><button type="button" class="btn btn-danger btn-xs" data-ids-del-rule="${r.sid}">Remover</button></td>
@@ -5605,8 +5709,8 @@
     // Config previews
     const prev = data.previews || {};
     $("ids-prev-suri").textContent = prev.suricata_yaml || "";
-    $("ids-prev-snort").textContent = prev.snort_config || "";
     $("ids-prev-rules").textContent = prev.custom_rules || "";
+    renderIdsStatsCards(st, {});
   }
 
   function collectIdsSettingsPayload() {
@@ -5619,14 +5723,15 @@
     return {
       suricata_enabled: $("ids-suri-enabled").checked,
       suricata_mode: $("ids-suri-mode").value,
+      suricata_profile: $("ids-suri-profile").value,
       suricata_interfaces: ifaces,
       suricata_nfq_num: Number($("ids-suri-nfq").value || 0),
       suricata_nfq_bypass: $("ids-suri-bypass").checked,
       suricata_sources: sources.length ? sources : ["et/open"],
-      snort_enabled: $("ids-snort-enabled").checked,
-      snort_mode: $("ids-snort-mode").value,
-      snort_interface: $("ids-snort-iface").value.trim() || null,
-      snort_community_url: $("ids-snort-url").value.trim(),
+      eve_log_http: $("ids-eve-http").checked,
+      eve_log_dns: $("ids-eve-dns").checked,
+      eve_log_tls: $("ids-eve-tls").checked,
+      eve_log_stats: $("ids-eve-stats").checked,
       home_net: $("ids-home-net").value.trim(),
       auto_block_enabled: $("ids-autoban-enabled").checked,
       auto_block_min_severity: Number($("ids-autoban-sev").value || 1),
@@ -5638,34 +5743,56 @@
   async function renderIdsView() {
     const data = await api("/api/ids");
     fillIdsUi(data);
-    switchIdsTab(state.idsTab || "engines");
-    if (state.idsTab === "alerts") {
-      await loadIdsAlerts();
+    switchIdsTab(state.idsTab || "engine");
+  }
+
+  async function runSuricataHotReload() {
+    try {
+      const res = await api("/api/ids/reload", { method: "POST" });
+      toast(res.output || (res.ok ? "Suricata recarregado!" : "Falha no reload."), res.ok ? "success" : "warning");
+    } catch (err) {
+      toast(err.message || "Falha ao recarregar Suricata.", "error");
     }
   }
 
   async function runIdsTest() {
     const outEl = $("ids-test-output");
-    if (outEl) outEl.innerHTML = `<div class="ids-engine-card"><strong>Validando configurações…</strong></div>`;
+    if (outEl) outEl.innerHTML = `<div class="ids-engine-card"><strong>Validando suricata-fw.yaml…</strong></div>`;
     try {
       const res = await api("/api/ids/test", { method: "POST" });
+      const item = res.suricata || {};
       if (outEl) {
-        outEl.innerHTML = ["suricata", "snort"]
-          .map((k) => {
-            const item = res[k] || {};
-            return `
+        outEl.innerHTML = `
           <article class="ids-engine-card ${item.ok ? "active-card" : ""}">
             <div class="ids-engine-head">
-              <h3>${k.toUpperCase()} <span class="badge ${item.ok ? "badge-accept" : "badge-drop"}">${item.ok ? "OK" : "AVISO"}</span></h3>
+              <h3>Resultado <code>suricata -T</code> <span class="badge ${item.ok ? "badge-accept" : "badge-drop"}">${item.ok ? "OK" : "AVISO"}</span></h3>
             </div>
             <pre class="ids-code-preview" style="min-height:90px">${escapeHtml(item.output || "Sem saída.")}</pre>
           </article>`;
-          })
-          .join("");
       }
-      toast("Validação Suricata & Snort concluída!", "info");
+      toast(item.ok ? "Configuração Suricata validada com sucesso!" : "Validação Suricata concluída com avisos.", item.ok ? "success" : "info");
     } catch (err) {
-      toast(err.message || "Falha ao validar motores.", "error");
+      toast(err.message || "Falha ao validar Suricata.", "error");
+    }
+  }
+
+  async function downloadAlertsExport(fmt) {
+    try {
+      const resp = await fetch(`/api/ids/alerts/export?fmt=${fmt}&${alertFilterParams()}`, {
+        credentials: "same-origin",
+        headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `suricata-alerts.${fmt}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(`Exportado suricata-alerts.${fmt}`, "success");
+    } catch (err) {
+      toast(err.message || "Falha ao exportar alertas.", "error");
     }
   }
 
@@ -5675,11 +5802,18 @@
       if (btn) switchIdsTab(btn.dataset.idsTab);
     });
     $("btn-ids-refresh")?.addEventListener("click", () => renderIdsView().catch((err) => toast(err.message, "error")));
+    $("btn-ids-hot-reload")?.addEventListener("click", runSuricataHotReload);
     $("btn-ids-quick-test")?.addEventListener("click", () => {
-      switchIdsTab("config");
+      switchIdsTab("diag");
       runIdsTest();
     });
     $("btn-ids-run-test")?.addEventListener("click", runIdsTest);
+    $("btn-ids-refresh-stats")?.addEventListener("click", () => loadIdsStats().catch((err) => toast(err.message, "error")));
+    $("btn-ids-goto-packages")?.addEventListener("click", () => switchView("packages"));
+
+    ["suri-mode-card-ids", "suri-mode-card-ips"].forEach((id) => {
+      $(id)?.addEventListener("click", (e) => syncModeCards(e.currentTarget.dataset.suriMode));
+    });
 
     const saveSettings = async () => {
       try {
@@ -5690,9 +5824,9 @@
         fillIdsUi(res.status);
         const notes = (res.notes || []).join(" · ");
         if ($("ids-apply-notes")) $("ids-apply-notes").textContent = notes ? `Status: ${notes}` : "";
-        toast(notes || "Configurações Suricata & Snort salvas!", "success");
+        toast(notes || "Configurações Suricata salvas!", "success");
       } catch (err) {
-        toast(err.message || "Erro ao salvar motores IDS/IPS.", "error");
+        toast(err.message || "Erro ao salvar Suricata.", "error");
       }
     };
 
@@ -5701,28 +5835,30 @@
       saveSettings();
     });
     $("btn-ids-save-builtins")?.addEventListener("click", saveSettings);
+    $("btn-ids-builtins-all")?.addEventListener("click", () => {
+      document.querySelectorAll(".ids-builtin-chk").forEach((c) => { c.checked = true; });
+    });
+    $("btn-ids-builtins-none")?.addEventListener("click", () => {
+      document.querySelectorAll(".ids-builtin-chk").forEach((c) => { c.checked = false; });
+    });
 
-    $("ids-filter-engine")?.addEventListener("change", () => loadIdsAlerts().catch(() => {}));
     $("ids-filter-sev")?.addEventListener("change", () => loadIdsAlerts().catch(() => {}));
+    $("ids-filter-action")?.addEventListener("change", () => loadIdsAlerts().catch(() => {}));
+    $("ids-filter-search")?.addEventListener("input", () => loadIdsAlerts().catch(() => {}));
     $("ids-alerts-live")?.addEventListener("change", syncHostsPolling);
     $("btn-ids-reload-alerts")?.addEventListener("click", () => loadIdsAlerts().catch((err) => toast(err.message, "error")));
+    $("btn-ids-export-csv")?.addEventListener("click", () => downloadAlertsExport("csv"));
+    $("btn-ids-export-json")?.addEventListener("click", () => downloadAlertsExport("json"));
+
+    $("ids-ev-type")?.addEventListener("change", () => loadIdsEvents().catch(() => {}));
+    $("ids-ev-search")?.addEventListener("input", () => loadIdsEvents().catch(() => {}));
+    $("btn-ids-reload-events")?.addEventListener("click", () => loadIdsEvents().catch((err) => toast(err.message, "error")));
 
     $("btn-ids-update-suri")?.addEventListener("click", async () => {
       toast("Executando suricata-update…", "info");
       try {
         const res = await api("/api/ids/suricata/update", { method: "POST" });
         toast(res.ok ? "Feeds Suricata atualizados!" : res.output || "suricata-update indisponível neste host.", res.ok ? "success" : "warning");
-        await renderIdsView();
-      } catch (err) {
-        toast(err.message, "error");
-      }
-    });
-
-    $("btn-ids-dl-snort")?.addEventListener("click", async () => {
-      toast("Baixando Snort Community Rules…", "info");
-      try {
-        const res = await api("/api/ids/snort/download", { method: "POST" });
-        toast(res.ok ? `${res.rules_count} regras Snort Community carregadas!` : `Falha no download: ${res.error}`, res.ok ? "success" : "error");
         await renderIdsView();
       } catch (err) {
         toast(err.message, "error");
@@ -5770,7 +5906,7 @@
         try {
           await api("/api/ips/bans", {
             method: "POST",
-            body: JSON.stringify({ ip, reason: ban.dataset.idsReason || "IDS Alert", ttl_minutes: 120 }),
+            body: JSON.stringify({ ip, reason: ban.dataset.idsReason || "Suricata Alert", ttl_minutes: 120 }),
           });
           toast(`IP ${ip} banido via IPS!`, "success");
         } catch (err) {
