@@ -1885,6 +1885,8 @@ def test_v6_suricata_api_profiles_export_and_control_center(tmp_path: Path):
     previews = upd.json()["status"]["previews"]
     assert "max-pending-packets: 512" in previews["suricata_yaml"]
     assert "ja3: yes" in previews["suricata_yaml"]
+    for req_var in ("HTTP_SERVERS:", "SMTP_SERVERS:", "SQL_SERVERS:", "DNS_SERVERS:", "ENIP_SERVER:", "FILE_DATA_PORTS:", "GENEVE_PORTS:", "VXLAN_PORTS:", "TEREDO_PORTS:"):
+        assert req_var in previews["suricata_yaml"], f"Missing Suricata var {req_var}"
     assert "drop http any any -> any any" in previews["custom_rules"]
     assert "sid:9000011;" in previews["custom_rules"]
     assert "sid:9000015;" in previews["custom_rules"]

@@ -686,22 +686,52 @@ class IdsEngineManager:
             eve_types.append("        - stats:\n            totals: yes\n            deltas: no")
         eve_types_yaml = "\n".join(eve_types)
 
+        class_lines = []
+        if Path("/etc/suricata/classification.config").exists():
+            class_lines.append("classification-file: /etc/suricata/classification.config")
+        if Path("/etc/suricata/reference.config").exists():
+            class_lines.append("reference-config-file: /etc/suricata/reference.config")
+        if Path("/etc/suricata/threshold.config").exists():
+            class_lines.append("threshold-file: /etc/suricata/threshold.config")
+        meta_files_yaml = ("\n".join(class_lines) + "\n\n") if class_lines else ""
+
         return f"""%YAML 1.1
 ---
-# Gerado automaticamente pelo FW v6.0 (Suricata IDS/IPS — perfil: {profile_key})
+# Gerado automaticamente pelo FW v8.0 (Suricata 7 IDS/IPS — perfil: {profile_key})
 vars:
   address-groups:
     HOME_NET: "[{home_net}]"
     EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    AIM_SERVERS: "$EXTERNAL_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
   port-groups:
     HTTP_PORTS: "80"
     SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: 1521
     SSH_PORTS: 22
+    DNP3_PORTS: 20000
+    MODBUS_PORTS: 502
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: 21
+    GENEVE_PORTS: 6081
+    VXLAN_PORTS: 4789
+    TEREDO_PORTS: 3544
 
 default-log-dir: /var/log/suricata/
 max-pending-packets: {prof['max_pending_packets']}
 
-flow:
+{meta_files_yaml}flow:
   memcap: {prof['flow_memcap']}
 
 stream:
@@ -753,18 +783,21 @@ rule-files:
     def _write_configs(self, cfg: dict[str, Any]) -> None:
         self.ids_dir.mkdir(parents=True, exist_ok=True)
         rules_text = self.render_custom_rules_file(cfg)
+        yaml_text = self.render_suricata_yaml(cfg)
         self.custom_rules_file.write_text(rules_text, encoding="utf-8")
-        self.suricata_yaml_file.write_text(self.render_suricata_yaml(cfg), encoding="utf-8")
+        self.suricata_yaml_file.write_text(yaml_text, encoding="utf-8")
         bins = self.detect_binaries()
         eng = getattr(self.firewall, "engine_client", None)
         if eng is not None:
             try:
                 eng.call("write_suricata_rules", {"filename": "fw-custom.rules", "content": rules_text})
+                eng.call("write_suricata_rules", {"filename": "suricata-fw.yaml", "content": yaml_text})
             except Exception:
                 pass
         elif bins["suricata_installed"] and Path("/etc/suricata").exists():
             try:
                 Path("/etc/suricata/fw-custom.rules").write_text(rules_text, encoding="utf-8")
+                Path("/etc/suricata/suricata-fw.yaml").write_text(yaml_text, encoding="utf-8")
             except OSError:
                 pass
 

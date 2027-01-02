@@ -899,7 +899,8 @@ class EngineDaemon:
         if p.op == "version":
             res = self._run(["suricata", "-V"], timeout=6)
         elif p.op == "test_config":
-            res = self._run(["suricata", "-T", "-c", "/etc/suricata/suricata.yaml"], timeout=40)
+            cfg_path = "/etc/suricata/suricata-fw.yaml" if Path("/etc/suricata/suricata-fw.yaml").exists() else "/etc/suricata/suricata.yaml"
+            res = self._run(["suricata", "-T", "-c", cfg_path], timeout=40)
         elif p.op == "reload_rules":
             res = self._run(["systemctl", "reload", "suricata"], timeout=20)
         elif p.op == "update_rules":
