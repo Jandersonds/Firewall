@@ -1892,6 +1892,15 @@ def test_v6_suricata_api_profiles_export_and_control_center(tmp_path: Path):
     assert "sid:9000015;" in previews["custom_rules"]
     assert "sid:9000002;" not in previews["custom_rules"]
 
+    # Ensure every builtin signature and template hex-encodes ';' inside content:"..."
+    import re as _re
+    from app.ids_engine_manager import BUILTIN_SIGNATURES, SURICATA_RULE_TEMPLATES
+    for item in [*BUILTIN_SIGNATURES, *SURICATA_RULE_TEMPLATES]:
+        for match in _re.finditer(r'content\s*:\s*"([^"]*)"', item["rule"]):
+            assert ";" not in match.group(1), f"Unescaped ';' in Suricata content: {item}"
+    shellshock = next(s for s in BUILTIN_SIGNATURES if s["sid"] == 9000006)
+    assert "|3B|" in shellshock["rule"]
+
     # Security posture credits Suricata cleanly
     sc = client.get("/api/system/security-score", headers=headers).json()
     assert sc["max_score"] == 100

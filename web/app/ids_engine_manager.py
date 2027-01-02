@@ -138,7 +138,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "severity": 1,
         "name": "Shellshock Bash Exploit",
         "description": "Detecta cabeçalhos HTTP com assinatura Shellshock () { :;.",
-        "rule": 'alert http any any -> any any (msg:"FW-IDS Shellshock Exploit"; content:"() { :;"; classtype:attempted-admin; sid:9000006; rev:1;)',
+        "rule": 'alert http any any -> any any (msg:"FW-IDS Shellshock Exploit"; content:"() { :|3B|"; classtype:attempted-admin; sid:9000006; rev:1;)',
     },
     {
         "sid": 9000007,
