@@ -3797,6 +3797,10 @@
     });
   }
 
-  bindEvents();
+  try {
+    bindEvents();
+  } catch (err) {
+    console.error("FW bindEvents error:", err);
+  }
   checkAuth();
 })();

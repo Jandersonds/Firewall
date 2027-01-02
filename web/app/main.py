@@ -149,7 +149,10 @@ def create_app(
                         url=f"http://{portal_ip}:{cfg.port}/portal",
                         status_code=status.HTTP_302_FOUND,
                     )
-        return await call_next(request)
+        response = await call_next(request)
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
 
     # --- Frontend, Captive Portal, PAC/WPAD & Health ---
 
@@ -158,7 +161,7 @@ def create_app(
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             return PlainTextResponse("Interface web não encontrada.", status_code=404)
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache, must-revalidate"})
 
     @app.get("/portal", include_in_schema=False)
     def captive_portal_page(request: Request):
