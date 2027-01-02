@@ -10,7 +10,10 @@ from typing import Any
 from .config import Settings
 from .iptables_manager import IptablesError, IptablesManager
 
-BACKUP_SCHEMA = "fw-backup/v3"
+BACKUP_SCHEMA = "fw-backup/v4"
+BACKUP_HISTORY_RE = __import__("re").compile(r"^[A-Za-z0-9._\-]{1,72}\.json$")
+MAX_ROLLING_BACKUPS = 20
+
 ALLOWED_CONFIG_FILES = (
     "interfaces.json",
     "vlans.json",
@@ -21,6 +24,7 @@ ALLOWED_CONFIG_FILES = (
     "qos.json",
     "vpn.json",
     "alerts.json",
+    "objects.json",
 )
 
 
@@ -28,8 +32,10 @@ class BackupError(RuntimeError):
     """Raised when a full backup export or restore fails."""
 
 
-def _redact_secrets(filename: str, data: dict[str, Any]) -> dict[str, Any]:
+def _redact_secrets(filename: str, data: Any) -> Any:
     copy = json.loads(json.dumps(data))
+    if not isinstance(copy, dict):
+        return copy
     if filename == "alerts.json":
         copy["telegram_bot_token"] = None
         copy["smtp_password"] = None
@@ -46,6 +52,7 @@ class BackupManager:
     def __init__(self, settings: Settings, firewall: IptablesManager):
         self.settings = settings
         self.firewall = firewall
+        self.backups_dir = settings.data_dir / "backups"
 
     def export_full(self, include_secrets: bool = False, actor: str = "admin") -> dict[str, Any]:
         configs: dict[str, Any] = {}
@@ -55,7 +62,7 @@ class BackupManager:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
+                if isinstance(data, (dict, list)):
                     configs[filename] = data if include_secrets else _redact_secrets(filename, data)
             except (OSError, json.JSONDecodeError):
                 continue
@@ -112,12 +119,12 @@ class BackupManager:
         skipped_files: list[str] = []
 
         for filename, data in configs.items():
-            if filename not in ALLOWED_CONFIG_FILES or not isinstance(data, dict):
+            if filename not in ALLOWED_CONFIG_FILES or not isinstance(data, (dict, list)):
                 skipped_files.append(str(filename))
                 continue
             target = self.settings.data_dir / filename
             # Preserve local secrets when restoring a redacted backup
-            if filename == "alerts.json" and target.exists():
+            if filename == "alerts.json" and isinstance(data, dict) and target.exists():
                 try:
                     existing = json.loads(target.read_text(encoding="utf-8"))
                     if not data.get("telegram_bot_token") and existing.get("telegram_bot_token"):
@@ -154,3 +161,66 @@ class BackupManager:
             "firewall_applied": fw_applied,
             "rollback": rollback,
         }
+
+    # --- Rolling Backup History ---
+
+    def _safe_backup_path(self, filename: str):
+        if not BACKUP_HISTORY_RE.match(filename or ""):
+            raise BackupError("Nome de arquivo de backup inválido.")
+        return self.backups_dir / filename
+
+    def list_history(self) -> list[dict[str, Any]]:
+        if not self.backups_dir.exists():
+            return []
+        entries: list[dict[str, Any]] = []
+        for path in sorted(self.backups_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                st = path.stat()
+                data = json.loads(path.read_text(encoding="utf-8"))
+                entries.append({
+                    "filename": path.name,
+                    "size_bytes": st.st_size,
+                    "created_at": data.get("exported_at") or datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                    "modules_count": len(data.get("configs", {})),
+                    "schema": data.get("schema", "unknown"),
+                })
+            except Exception:
+                continue
+        return entries
+
+    def create_revision(self, label: str = "auto", actor: str = "admin") -> dict[str, Any]:
+        import re as _re
+        safe_label = _re.sub(r"[^A-Za-z0-9_\-]", "-", (label or "manual").strip())[:24] or "manual"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        filename = f"fw-{stamp}-{safe_label}.json"
+        bundle = self.export_full(include_secrets=False, actor=actor)
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.backups_dir / filename
+        dest.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(dest, 0o600)
+
+        # Keep rolling retention limit
+        all_files = sorted(self.backups_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in all_files[MAX_ROLLING_BACKUPS:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return {"filename": filename, "history": self.list_history()}
+
+    def get_revision_bundle(self, filename: str) -> dict[str, Any]:
+        path = self._safe_backup_path(filename)
+        if not path.exists():
+            raise BackupError(f"Revisão '{filename}' não encontrada.")
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BackupError(f"Falha ao ler revisão: {exc}") from exc
+
+    def delete_revision(self, filename: str, actor: str = "admin") -> dict[str, Any]:
+        path = self._safe_backup_path(filename)
+        if not path.exists():
+            raise BackupError(f"Revisão '{filename}' não encontrada.")
+        path.unlink()
+        self.firewall.log_audit(actor, "backup_revision_delete", f"Revisão {filename} excluída")
+        return {"deleted": filename, "history": self.list_history()}

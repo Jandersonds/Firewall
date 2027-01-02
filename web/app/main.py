@@ -46,6 +46,8 @@ from .models import (
     IpsSettingsUpdate,
     LoginRequest,
     MasqueradeCreate,
+    NetworkObjectCreate,
+    PacketCaptureRequest,
     PasswordChangeRequest,
     PolicyUpdate,
     PortForwardCreate,
@@ -68,8 +70,11 @@ from .models import (
     ZonesApplyRequest,
 )
 from .network_manager import NetworkError, NetworkManager
+from .objects_manager import ObjectsError, ObjectsManager
+from .packet_capture import run_packet_capture
 from .proxy_manager import ProxyError, ProxyManager
 from .qos_manager import QosError, QosManager
+from .security_score import compute_security_posture
 from .system_monitor import SystemMonitor
 from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
@@ -117,6 +122,7 @@ def create_app(
     ips = ips_manager or IpsManager(cfg, net, fw, zones, alert_callback=sys_mon.dispatch_alert)
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
+    objects_mgr = ObjectsManager(cfg, fw)
     zones.alert_callback = sys_mon.dispatch_alert
     login_throttle = LoginThrottle(
         max_attempts=cfg.login_max_attempts,
@@ -127,11 +133,12 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="3.0.0",
-        description="Appliance web completo de gerenciamento de firewall Debian Linux (IPTables, IPS, QoS, WireGuard, Proxy/SNI e Dual-WAN).",
+        version="4.0.0",
+        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos & Packet Capture).",
     )
 
     app.state.settings = cfg
+    app.state.objects = objects_mgr
     app.state.network = net
     app.state.firewall = fw
     app.state.zones = zones
@@ -1098,6 +1105,158 @@ def create_app(
             )
         except (BackupError, IptablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v4.0: Rolling Backup History ---
+
+    @app.get("/api/backup/history")
+    def get_backup_history(user: str = require_user):
+        return {"history": backup.list_history()}
+
+    @app.post("/api/backup/history", status_code=status.HTTP_201_CREATED)
+    def create_backup_revision(label: str = Query(default="manual", max_length=32), user: str = require_user):
+        try:
+            return backup.create_revision(label=label, actor=user)
+        except BackupError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/backup/history/{filename}")
+    def download_backup_revision(filename: str, user: str = require_user):
+        try:
+            return backup.get_revision_bundle(filename)
+        except BackupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/backup/history/{filename}/restore")
+    def restore_backup_revision(
+        filename: str,
+        apply_firewall: bool = Query(default=False),
+        safe_mode: bool = Query(default=True),
+        user: str = require_user,
+    ):
+        try:
+            bundle = backup.get_revision_bundle(filename)
+            return backup.import_full(bundle=bundle, apply_firewall=apply_firewall, safe_mode=safe_mode, actor=user)
+        except (BackupError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/backup/history/{filename}")
+    def delete_backup_revision(filename: str, user: str = require_user):
+        try:
+            return backup.delete_revision(filename, actor=user)
+        except BackupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- v4.0: Network Objects & Service Aliases ---
+
+    @app.get("/api/objects")
+    def list_objects(user: str = require_user):
+        return objects_mgr.list_status()
+
+    @app.post("/api/objects", status_code=status.HTTP_201_CREATED)
+    def upsert_object(body: NetworkObjectCreate, user: str = require_user):
+        try:
+            return objects_mgr.upsert_object(body, actor=user)
+        except ObjectsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/objects/{obj_id}")
+    def delete_object(obj_id: str, user: str = require_user):
+        try:
+            return objects_mgr.delete_object(obj_id, actor=user)
+        except ObjectsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v4.0: Live Packet Capture (tcpdump) ---
+
+    @app.post("/api/diagnostics/capture")
+    def capture_packets(body: PacketCaptureRequest, user: str = require_user):
+        fw.log_audit(user, "packet_capture", f"Captura em {body.interface} ({body.protocol}, {body.count} pkts)")
+        return run_packet_capture(body)
+
+    # --- v4.0: Security Posture Score & Aggregated Control Center ---
+
+    @app.get("/api/system/security-score")
+    def get_security_score(user: str = require_user):
+        fw_ov = fw.get_overview()
+        ips_st = ips.get_status()
+        ac_st = access_control.get_status()
+        px_st = proxy.get_status()
+        al_cfg = sys_mon.load_config()
+        vpn_st = vpn.get_status()
+        return compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st)
+
+    @app.get("/api/control-center")
+    def get_control_center(user: str = require_user):
+        fw_ov = fw.get_overview()
+        sys_info = net.get_system_info()
+        health = sys_mon.get_health()
+        z_status = zones.get_zones_status()
+        ips_st = ips.get_status()
+        ac_st = access_control.get_status()
+        px_st = proxy.get_status()
+        vpn_st = vpn.get_status()
+        al_cfg = sys_mon.load_config()
+        posture = compute_security_posture(cfg, fw_ov, ips_st, ac_st, px_st, al_cfg, vpn_st)
+
+        try:
+            top_hosts = (dhcp.list_hosts().get("hosts") or [])
+            top_hosts = sorted(
+                top_hosts,
+                key=lambda h: (h.get("traffic", {}).get("total_bytes", 0) if isinstance(h.get("traffic"), dict) else 0),
+                reverse=True,
+            )[:5]
+        except Exception:
+            top_hosts = []
+
+        try:
+            wan_total = traffic.get_dashboard_data(window_seconds=60).get("wan_total", {})
+        except Exception:
+            wan_total = {}
+
+        try:
+            vlan_count = len(vlans.list_status().get("vlans", []))
+        except Exception:
+            vlan_count = 0
+
+        return {
+            "firewall": fw_ov,
+            "system": sys_info,
+            "health": health,
+            "posture": posture,
+            "zones": z_status,
+            "vlan_count": vlan_count,
+            "wan_total": wan_total,
+            "interfaces": net.get_interfaces(),
+            "ips": {
+                "enabled": ips_st["config"].get("enabled", False),
+                "banned_count": ips_st["totals"]["banned_count"],
+                "feed_entries": ips_st["totals"]["feed_entries"] + ips_st["totals"]["geoip_entries"],
+                "drops": ips_st["totals"]["drops"],
+            },
+            "access": {
+                "portal_enabled": bool(ac_st.get("enabled", False)),
+                "dns_filter_enabled": bool(ac_st.get("dns_filter_enabled", False)),
+                "active_sessions": len(ac_st.get("sessions") or []),
+                "allowed_macs": len(ac_st.get("allowed_macs") or []),
+                "proxy_enabled": bool(px_st.get("enabled", False)),
+                "transparent_mode": bool(px_st.get("transparent_mode", False)),
+                "squid_active": bool((px_st.get("service") or {}).get("active", False)),
+            },
+            "vpn": {
+                "enabled": vpn_st["config"].get("enabled", False),
+                "total_peers": len(vpn_st["peers"]),
+                "connected_peers": vpn_st["connected_peers"],
+                "rx_bytes": sum(p.get("rx_bytes", 0) for p in vpn_st["peers"]),
+                "tx_bytes": sum(p.get("tx_bytes", 0) for p in vpn_st["peers"]),
+            },
+            "qos": {
+                "enabled": bool(qos.load_config().get("enabled")),
+                "rules_count": len(qos.load_config().get("rules", [])),
+            },
+            "objects_count": objects_mgr.list_status()["total"],
+            "top_hosts": top_hosts,
+            "recent_audit": fw.get_audit_log(limit=10),
+        }
 
     return app
 

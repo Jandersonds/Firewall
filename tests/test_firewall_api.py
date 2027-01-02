@@ -1591,7 +1591,7 @@ def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
 
     # Full backup export redacts secrets by default & ignores disallowed filenames on import
     bundle = client.get("/api/backup/export-full", headers=headers).json()
-    assert bundle["schema"] == "fw-backup/v3"
+    assert bundle["schema"] == "fw-backup/v4"
     assert bundle["configs"]["alerts.json"]["telegram_bot_token"] is None
 
     bundle["configs"]["../evil.json"] = {"hack": True}
@@ -1601,6 +1601,94 @@ def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
     assert imp.json()["firewall_applied"] is True
     # Local telegram token survived redacted restore!
     assert app.state.system_monitor.load_config()["telegram_bot_token"] == "SECRET_TG_TOKEN"
+
+
+# ============================================================
+# v4.0 Tests: Control Center, Security Score, Objects, Capture, Revisions
+# ============================================================
+
+def test_v4_control_center_and_security_score(tmp_path: Path):
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    score = client.get("/api/system/security-score", headers=headers).json()
+    assert 0 <= score["score"] <= score["max_score"]
+    assert score["grade"] in ("A", "B", "C", "D", "F")
+    assert len(score["checks"]) == 10
+
+    cc = client.get("/api/control-center", headers=headers).json()
+    for key in ("firewall", "system", "health", "posture", "zones", "ips", "access", "vpn", "qos", "objects_count", "top_hosts"):
+        assert key in cc
+    assert cc["objects_count"] >= 5
+
+
+def test_v4_objects_crud_and_validation(tmp_path: Path):
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    initial = client.get("/api/objects", headers=headers).json()
+    assert initial["total"] >= 5
+    # Built-in cannot be deleted
+    assert client.delete("/api/objects/obj_rfc1918", headers=headers).status_code == 400
+
+    # Create host, service, and invalid service
+    r_host = client.post("/api/objects", json={"name": "ERP_Server", "obj_type": "host", "value": "10.10.20.40"}, headers=headers)
+    assert r_host.status_code == 201
+    oid = r_host.json()["object"]["id"]
+
+    r_svc = client.post("/api/objects", json={"name": "App_Custom", "obj_type": "service", "value": "tcp:8443,9000"}, headers=headers)
+    assert r_svc.status_code == 201
+
+    assert client.post("/api/objects", json={"name": "Bad_Svc", "obj_type": "service", "value": "rm -rf"}, headers=headers).status_code == 422
+    assert client.delete(f"/api/objects/{oid}", headers=headers).status_code == 200
+
+
+def test_v4_packet_capture_parser_and_validation(tmp_path: Path):
+    from app.models import PacketCaptureRequest
+    from app.packet_capture import build_bpf_filter, parse_tcpdump_output
+
+    sample = (
+        "12:00:01.123456 IP 10.10.20.5.54321 > 1.1.1.1.53: 1234+ A? example.com. (30)\n"
+        "12:00:01.223456 IP 10.10.20.5.55111 > 93.184.216.34.443: Flags [S], length 0\n"
+    )
+    parsed = parse_tcpdump_output(sample)
+    assert parsed["count"] == 2
+    assert parsed["packets"][0]["protocol"] == "DNS"
+    assert parsed["packets"][0]["src_ip"] == "10.10.20.5"
+    assert parsed["packets"][1]["protocol"] == "HTTPS"
+    assert parsed["top_talkers"][0]["ip"] == "10.10.20.5"
+
+    req = PacketCaptureRequest(interface="eth0", protocol="https", host="10.10.20.5", port=443)
+    assert build_bpf_filter(req) == ["tcp port 443 and host 10.10.20.5 and port 443"]
+
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.post("/api/diagnostics/capture", json={"interface": "eth0;id", "protocol": "all"}, headers=headers).status_code == 422
+
+
+def test_v4_rolling_backup_history(tmp_path: Path):
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    created = client.post("/api/backup/history?label=pre-v4", headers=headers)
+    assert created.status_code == 201
+    fname = created.json()["filename"]
+    assert fname.endswith("-pre-v4.json")
+
+    hist = client.get("/api/backup/history", headers=headers).json()["history"]
+    assert any(h["filename"] == fname for h in hist)
+
+    # Path traversal blocked
+    assert client.delete("/api/backup/history/..%2Fsecret.json", headers=headers).status_code in (400, 404)
+
+    rst = client.post(f"/api/backup/history/{fname}/restore?apply_firewall=false", headers=headers)
+    assert rst.status_code == 200
+    assert client.delete(f"/api/backup/history/{fname}", headers=headers).status_code == 200
+
 
 
 

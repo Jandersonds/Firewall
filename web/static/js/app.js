@@ -8,18 +8,20 @@
   };
 
   const VIEW_TITLES = {
-    overview: "Visão Geral",
+    overview: "Control Center",
     traffic: "Tráfego WAN & Placas (PRTG)",
     zones: "Portas & Dual-WAN",
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
     hosts: "Monitor de Hosts",
+    capture: "Captura de Pacotes",
     qos: "QoS & Controle de Banda",
     ips: "Segurança & IPS",
     access: "Proxy, Portal Cativo & Filtro Web",
     proxy: "Proxy, Portal Cativo & Filtro Web",
     vpn: "VPN WireGuard",
-    rules: "Regras IPTables",
+    objects: "Objetos & Aliases",
+    rules: "Regras & Políticas",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
     system: "Sistema & Alertas",
@@ -33,6 +35,7 @@
     user: null,
     currentView: "overview",
     currentTable: "filter",
+    ruleTargetFilter: "ALL",
     interfaces: [],
     tableCache: {},
     connections: [],
@@ -61,6 +64,8 @@
     sysHours: 1,
     cmdkActiveIdx: 0,
     cmdkItems: [],
+    lastCaptureRaw: "",
+    objectsList: [],
   };
 
   // --- Helpers ---
@@ -328,10 +333,12 @@
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
       else if (viewName === "hosts") await renderHostsView();
+      else if (viewName === "capture") await renderCaptureView();
       else if (viewName === "qos") await renderQosView();
       else if (viewName === "ips") await renderIpsView();
       else if (viewName === "access" || viewName === "proxy") await renderProxyView();
       else if (viewName === "vpn") await renderVpnView();
+      else if (viewName === "objects") await renderObjectsView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -344,10 +351,10 @@
     }
   }
 
-  // --- View: Overview ---
+  // --- View: Control Center (Overview) ---
 
   async function renderOverview() {
-    const data = await api("/api/overview");
+    const data = await api("/api/control-center");
     const fw = data.firewall;
     const sys = data.system;
 
@@ -372,7 +379,7 @@
     const upCount = data.interfaces.filter((i) => i.state === "UP" || i.name === "lo").length;
     $("metric-interfaces").textContent = `${upCount}/${data.interfaces.length}`;
 
-    renderOverviewHealthStrip(data.health, data.ips_summary, data.vpn_summary);
+    renderControlCenterDashboard(data);
 
     const filterChains = fw.tables.filter?.chains || [];
     const inputChain = filterChains.find((c) => c.name === "INPUT");
@@ -2250,6 +2257,7 @@
 
   function drawChains(data) {
     const query = ($("rules-search").value || "").trim().toLowerCase();
+    const targetFilter = state.ruleTargetFilter || "ALL";
     const container = $("chains-container");
 
     if (!data.chains.length) {
@@ -2259,7 +2267,14 @@
 
     container.innerHTML = data.chains
       .map((chain) => {
+        const maxPkts = Math.max(1, ...chain.rules.map((x) => Number(x.packets || 0)));
         const filteredRules = chain.rules.filter((r) => {
+          const t = String(r.target || "").toUpperCase();
+          if (targetFilter === "NAT") {
+            if (!["DNAT", "SNAT", "MASQUERADE", "REDIRECT"].includes(t)) return false;
+          } else if (targetFilter !== "ALL" && t !== targetFilter) {
+            return false;
+          }
           if (!query) return true;
           const hay = `${r.target} ${r.protocol} ${r.in_interface} ${r.out_interface} ${r.source} ${r.destination} ${r.extra} ${r.comment} ${r.spec}`.toLowerCase();
           return hay.includes(query);
@@ -2276,8 +2291,9 @@
 
         const rows = filteredRules.length
           ? filteredRules
-              .map(
-                (r) => `
+              .map((r) => {
+                const hitPct = Math.round((Number(r.packets || 0) / maxPkts) * 100);
+                return `
               <tr>
                 <td class="mono">${r.num}</td>
                 <td><span class="badge ${targetBadgeClass(r.target)}">${escapeHtml(r.target)}</span></td>
@@ -2289,7 +2305,10 @@
                   <div class="mono">${escapeHtml(r.extra || "—")}</div>
                   ${r.comment ? `<span class="rule-comment"># ${escapeHtml(r.comment)}</span>` : ""}
                 </td>
-                <td class="mono">${r.packets} <span class="list-row-sub">(${formatBytes(r.bytes)})</span></td>
+                <td class="mono">
+                  <div>${r.packets} <span class="list-row-sub">(${formatBytes(r.bytes)})</span></div>
+                  <div class="rule-hit-bar"><div class="rule-hit-fill" style="width:${hitPct}%"></div></div>
+                </td>
                 <td>
                   <div class="row-actions">
                     <button class="btn btn-ghost btn-xs" title="Mover para cima" data-move-rule="${escapeHtml(data.table)}:${escapeHtml(chain.name)}:${r.num}:${r.num - 1}" ${r.num <= 1 ? "disabled" : ""}>↑</button>
@@ -2297,10 +2316,10 @@
                     <button class="btn btn-danger-outline btn-xs" title="Remover regra" data-delete-rule="${escapeHtml(data.table)}:${escapeHtml(chain.name)}:${r.num}">Excluir</button>
                   </div>
                 </td>
-              </tr>`
-              )
+              </tr>`;
+              })
               .join("")
-          : `<tr><td colspan="9" class="empty-state">${query ? "Nenhuma regra corresponde ao filtro." : "Sem regras nesta chain."}</td></tr>`;
+          : `<tr><td colspan="9" class="empty-state">${query || targetFilter !== "ALL" ? "Nenhuma regra corresponde ao filtro." : "Sem regras nesta chain."}</td></tr>`;
 
         return `
           <article class="chain-block">
@@ -2567,6 +2586,7 @@
       const exp = await api("/api/export");
       $("raw-editor").value = exp.content;
     }
+    await renderBackupHistory();
   }
 
   // --- View: Audit ---
@@ -4298,16 +4318,19 @@
   // --- Theme & Command Palette (Ctrl+K) ---
 
   function applySavedTheme() {
-    const saved = localStorage.getItem("fw_theme") || "dark";
+    const saved = localStorage.getItem("fw_theme_v4") || "light";
     document.documentElement.dataset.theme = saved;
+    if (localStorage.getItem("fw_rail_collapsed") === "1") {
+      document.body.classList.add("sidebar-collapsed");
+    }
   }
 
   function toggleTheme() {
-    const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    const cur = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
     const next = cur === "light" ? "dark" : "light";
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("fw_theme", next);
-    toast(`Tema alterado para ${next === "light" ? "Claro" : "Escuro"}.`, "info");
+    localStorage.setItem("fw_theme_v4", next);
+    toast(`Tema alterado para ${next === "light" ? "Enterprise Claro" : "SOC Escuro"}.`, "info");
   }
 
   function buildCmdkCatalog() {
@@ -4809,9 +4832,530 @@
     });
   }
 
+  // ============================================================
+  // FW v4.0 — Control Center, Objects, Packet Capture & Revisions
+  // ============================================================
+
+  function ringSvgHtml(pct, color, centerMain, centerSub = "") {
+    const r = 27;
+    const c = 2 * Math.PI * r;
+    const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+    const offset = c - (clamped / 100) * c;
+    return `
+      <div class="ring-wrap">
+        <svg class="ring-svg" viewBox="0 0 66 66">
+          <circle class="ring-track" cx="33" cy="33" r="${r}"></circle>
+          <circle class="ring-progress" cx="33" cy="33" r="${r}" stroke="${color}" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"></circle>
+        </svg>
+        <div class="ring-center"><span>${escapeHtml(centerMain)}</span>${centerSub ? `<small>${escapeHtml(centerSub)}</small>` : ""}</div>
+      </div>`;
+  }
+
+  function gaugeColor(pct, invert = false) {
+    const n = Number(pct || 0);
+    if (invert) return n >= 80 ? "var(--green)" : n >= 55 ? "var(--amber)" : "var(--red)";
+    return n >= 85 ? "var(--red)" : n >= 65 ? "var(--amber)" : "var(--green)";
+  }
+
+  function renderControlCenterDashboard(data) {
+    const health = data.health || {};
+    const posture = data.posture || { score: 0, grade: "—", label: "—", checks: [] };
+    const ips = data.ips || {};
+    const ac = data.access || {};
+    const vpn = data.vpn || {};
+    const qos = data.qos || {};
+    const zonesPorts = data.zones?.ports || [];
+    const fo = data.zones?.failover || {};
+
+    // 1. Top 5 Radial Ring Gauges
+    const gaugesEl = $("cc-gauges-row");
+    if (gaugesEl) {
+      const cpu = Number(health.cpu_pct || 0);
+      const ram = Number(health.memory?.pct || 0);
+      const disk = Number(health.disk?.pct || 0);
+      const ct = Number(health.conntrack?.pct || 0);
+      const scColor = gaugeColor(posture.score, true);
+      gaugesEl.innerHTML = `
+        <div class="cc-gauge-card score-card" data-goto="system" title="Clique para ver o checklist de segurança">
+          ${ringSvgHtml(posture.score, scColor, posture.score, `NOTA ${posture.grade}`)}
+          <div class="cc-gauge-meta">
+            <span class="cc-gauge-title">Postura de Segurança</span>
+            <strong class="cc-gauge-value">${escapeHtml(posture.label)}</strong>
+            <span class="cc-gauge-sub">${posture.passed_count || 0}/${posture.total_checks || 10} controles ativos</span>
+          </div>
+        </div>
+        <div class="cc-gauge-card">
+          ${ringSvgHtml(cpu, gaugeColor(cpu), `${Math.round(cpu)}%`)}
+          <div class="cc-gauge-meta">
+            <span class="cc-gauge-title">CPU</span>
+            <strong class="cc-gauge-value">${cpu.toFixed(1)}%</strong>
+            <span class="cc-gauge-sub">Load ${(health.load_avg || []).map((v) => Number(v).toFixed(2)).join("/")}</span>
+          </div>
+        </div>
+        <div class="cc-gauge-card cyan-top">
+          ${ringSvgHtml(ram, gaugeColor(ram), `${Math.round(ram)}%`)}
+          <div class="cc-gauge-meta">
+            <span class="cc-gauge-title">Memória RAM</span>
+            <strong class="cc-gauge-value">${health.memory?.used_mb || 0} MB</strong>
+            <span class="cc-gauge-sub">de ${health.memory?.total_mb || 0} MB</span>
+          </div>
+        </div>
+        <div class="cc-gauge-card ok-top">
+          ${ringSvgHtml(disk, gaugeColor(disk), `${Math.round(disk)}%`)}
+          <div class="cc-gauge-meta">
+            <span class="cc-gauge-title">Armazenamento</span>
+            <strong class="cc-gauge-value">${health.disk?.used_gb || 0} GB</strong>
+            <span class="cc-gauge-sub">de ${health.disk?.total_gb || 0} GB</span>
+          </div>
+        </div>
+        <div class="cc-gauge-card ${ct >= 80 ? "crit-top" : ""}">
+          ${ringSvgHtml(ct, gaugeColor(ct), `${Math.round(ct)}%`)}
+          <div class="cc-gauge-meta">
+            <span class="cc-gauge-title">Conntrack</span>
+            <strong class="cc-gauge-value">${health.conntrack?.count || 0}</strong>
+            <span class="cc-gauge-sub">max ${health.conntrack?.max || 0}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    // 2. Virtual 4-Port Appliance Faceplate
+    const fpEl = $("cc-faceplate");
+    if (fpEl) {
+      const portsHtml = zonesPorts
+        .map((p) => {
+          const isUp = p.live_state === "UP";
+          const ipTxt = (p.live_ipv4 && p.live_ipv4[0]) || p.address || (p.interface ? p.mode : "livre");
+          return `
+            <div class="rj45-port" data-goto="zones" title="Configurar ${escapeHtml(p.role)}">
+              <div class="rj45-socket ${isUp ? "up" : ""}"><span class="rj45-led"></span></div>
+              <div class="rj45-meta">
+                <strong>${escapeHtml(p.role)} · ${escapeHtml(p.interface || "—")}</strong>
+                <span>${escapeHtml(String(ipTxt).split("/")[0])}</span>
+              </div>
+            </div>`;
+        })
+        .join("");
+      fpEl.innerHTML = `
+        <div class="faceplate-brand">
+          <strong>FW APPLIANCE v4.0</strong>
+          <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
+        </div>
+        <div class="faceplate-ports">${portsHtml}</div>
+        <div class="faceplate-extras">
+          <span class="fp-pill ${data.vlan_count ? "on" : ""}" data-goto="vlans">VLANs: ${data.vlan_count || 0}</span>
+          <span class="fp-pill ${ips.enabled ? "on" : ""}" data-goto="ips">IPS: ${ips.enabled ? "ON" : "OFF"}</span>
+          <span class="fp-pill ${vpn.enabled ? "on" : ""}" data-goto="vpn">VPN: ${vpn.connected_peers || 0}/${vpn.total_peers || 0}</span>
+          <span class="fp-pill ${qos.enabled ? "on" : ""}" data-goto="qos">QoS: ${qos.enabled ? "ON" : "OFF"}</span>
+        </div>
+      `;
+    }
+
+    // 3. Control Center 3-Column Matrix
+    const matrixEl = $("cc-matrix");
+    if (matrixEl) {
+      const drops = ips.drops || {};
+      const dSum = Math.max(1, Number(drops.total || 0));
+      const seg = (val, cls) => (val > 0 ? `<div class="${cls}" style="width:${Math.max(4, (val / dSum) * 100)}%" title="${val}"></div>` : "");
+      const svcs = health.services || [];
+      const svcRows = [
+        ...svcs.map((s) => `<div class="cc-stat-row"><span><span class="svc-dot ${escapeHtml(s.state)}"></span>${escapeHtml(s.label)}</span><strong>${escapeHtml(s.state.toUpperCase())}</strong></div>`),
+        `<div class="cc-stat-row"><span><span class="svc-dot ${fo.enabled ? "active" : "inactive"}"></span>Dual-WAN (${escapeHtml(fo.mode || "failover")})</span><strong>${fo.enabled ? "ON" : "OFF"}</strong></div>`,
+        `<div class="cc-stat-row"><span><span class="svc-dot ${qos.enabled ? "active" : "inactive"}"></span>QoS Traffic Shaping</span><strong>${qos.enabled ? `${qos.rules_count || 0} REGRAS` : "OFF"}</strong></div>`,
+      ].join("");
+
+      const topHosts = data.top_hosts || [];
+      const maxBytes = Math.max(1, ...topHosts.map((h) => Number(h.traffic?.total_bytes || 0)));
+      const topHtml = topHosts.length
+        ? topHosts
+            .map((h) => {
+              const totalB = Number(h.traffic?.total_bytes || 0);
+              const pct = Math.round((totalB / maxBytes) * 100);
+              return `
+                <div>
+                  <div class="cc-stat-row"><span class="mono">${escapeHtml(h.hostname || h.ip)}</span><strong>${formatBytes(totalB)}</strong></div>
+                  <div class="rule-hit-bar"><div class="rule-hit-fill" style="width:${pct}%"></div></div>
+                </div>`;
+            })
+            .join("")
+        : `<p class="panel-subtitle">Sem consumo registrado ainda.</p>`;
+
+      const pendingChecks = (posture.checks || []).filter((c) => !c.passed).slice(0, 5);
+      const postureHtml = pendingChecks.length
+        ? pendingChecks
+            .map(
+              (c) => `
+            <div class="posture-item fail">
+              <span>${escapeHtml(c.title)} <small class="mono">(+${c.weight})</small></span>
+              <button type="button" class="btn btn-secondary btn-xs" data-goto="${escapeHtml(c.fix_view)}">Corrigir →</button>
+            </div>`
+            )
+            .join("")
+        : `<div class="posture-item pass"><span>Todos os controles recomendados estão ativos!</span><strong class="badge badge-accept">NOTA A</strong></div>`;
+
+      matrixEl.innerHTML = `
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>Serviços &amp; Proteção</h3><button class="btn btn-ghost btn-xs" data-goto="system">Gerenciar</button></div>
+          <div class="cc-stat-list">${svcRows}</div>
+        </article>
+
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>Firewall &amp; Ameaças (IPS)</h3><button class="btn btn-ghost btn-xs" data-goto="ips">Abrir IPS</button></div>
+          <div class="cc-stat-list">
+            <div class="cc-stat-row"><span>IPs Banidos</span><strong>${ips.banned_count || 0}</strong></div>
+            <div class="cc-stat-row"><span>Entradas em Feeds/GeoIP</span><strong>${ips.feed_entries || 0}</strong></div>
+            <div class="cc-stat-row"><span>Pacotes Bloqueados</span><strong>${drops.total || 0}</strong></div>
+            <div class="threat-bar">
+              ${seg(drops.ban, "threat-seg-ban")}
+              ${seg(drops.feed, "threat-seg-feed")}
+              ${seg(drops.scan, "threat-seg-scan")}
+              ${seg(drops.flood, "threat-seg-flood")}
+              ${seg(drops.geoip, "threat-seg-geo")}
+            </div>
+            <div class="cc-stat-row"><span>Objetos &amp; Aliases</span><strong style="cursor:pointer" data-goto="objects">${data.objects_count || 0}</strong></div>
+          </div>
+        </article>
+
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>Usuários, Portal &amp; Web</h3><button class="btn btn-ghost btn-xs" data-goto="proxy">Configurar</button></div>
+          <div class="cc-stat-list">
+            <div class="cc-stat-row"><span>Portal Cativo</span><strong>${ac.portal_enabled ? "ATIVO" : "INATIVO"}</strong></div>
+            <div class="cc-stat-row"><span>Sessões Autenticadas</span><strong>${ac.active_sessions || 0}</strong></div>
+            <div class="cc-stat-row"><span>MACs Autorizados</span><strong>${ac.allowed_macs || 0}</strong></div>
+            <div class="cc-stat-row"><span>Inspeção Web / SNI</span><strong>${ac.proxy_enabled ? (ac.transparent_mode ? "TRANSPARENTE" : "EXPLÍCITO") : "OFF"}</strong></div>
+            <div class="cc-stat-row"><span>Filtro DNS</span><strong>${ac.dns_filter_enabled ? "ATIVO" : "INATIVO"}</strong></div>
+          </div>
+        </article>
+
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>VPN WireGuard</h3><button class="btn btn-ghost btn-xs" data-goto="vpn">Gerenciar Peers</button></div>
+          <div class="cc-stat-list">
+            <div class="cc-stat-row"><span>Servidor</span><strong>${vpn.enabled ? "ONLINE" : "INATIVO"}</strong></div>
+            <div class="cc-stat-row"><span>Peers Conectados</span><strong>${vpn.connected_peers || 0} / ${vpn.total_peers || 0}</strong></div>
+            <div class="cc-stat-row"><span>Volume Recebido (RX)</span><strong>${formatBytes(vpn.rx_bytes || 0)}</strong></div>
+            <div class="cc-stat-row"><span>Volume Enviado (TX)</span><strong>${formatBytes(vpn.tx_bytes || 0)}</strong></div>
+          </div>
+        </article>
+
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>Top 5 Hosts (Consumo)</h3><button class="btn btn-ghost btn-xs" data-goto="hosts">Ver Todos</button></div>
+          <div class="cc-stat-list">${topHtml}</div>
+        </article>
+
+        <article class="cc-card">
+          <div class="cc-card-header"><h3>Hardening Recomendado</h3><button class="btn btn-ghost btn-xs" data-goto="system">Auditoria</button></div>
+          <div class="posture-list">${postureHtml}</div>
+        </article>
+      `;
+    }
+  }
+
+  // --- View: Network Objects & Aliases ---
+
+  async function renderObjectsView() {
+    const data = await api("/api/objects");
+    state.objectsList = data.objects || [];
+    const c = data.counts || {};
+    $("obj-kpi-total").textContent = String(data.total || 0);
+    $("obj-kpi-host").textContent = String(c.host || 0);
+    $("obj-kpi-net").textContent = String((c.subnet || 0) + (c.group || 0));
+    $("obj-kpi-svc").textContent = String(c.service || 0);
+
+    $("objects-tbody").innerHTML = state.objectsList.length
+      ? state.objectsList
+          .map(
+            (o) => `
+          <tr>
+            <td><strong>${escapeHtml(o.name)}</strong>${o.builtin ? ` <span class="badge badge-neutral" style="font-size:9px">PADRÃO</span>` : ""}</td>
+            <td><span class="obj-type-badge obj-${escapeHtml(o.obj_type)}">${escapeHtml(o.obj_type)}</span></td>
+            <td class="mono">${escapeHtml(o.value)}</td>
+            <td>${escapeHtml(o.description || "—")}</td>
+            <td class="action-row">
+              <button class="btn btn-secondary btn-xs" data-obj-use="${escapeHtml(o.id)}">Usar em Regra</button>
+              ${o.builtin ? "" : `<button class="btn btn-danger btn-xs" data-obj-del="${escapeHtml(o.id)}">Excluir</button>`}
+            </td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Nenhum objeto cadastrado.</td></tr>`;
+  }
+
+  // --- View: Packet Capture (tcpdump) ---
+
+  async function renderCaptureView() {
+    if (!state.interfaces.length) {
+      const ov = await api("/api/overview");
+      populateInterfaceSelects(ov.interfaces);
+    }
+  }
+
+  // --- Rolling Backup History ---
+
+  async function renderBackupHistory() {
+    const tbody = $("backup-history-tbody");
+    if (!tbody) return;
+    try {
+      const data = await api("/api/backup/history");
+      const list = data.history || [];
+      tbody.innerHTML = list.length
+        ? list
+            .map(
+              (b) => `
+            <tr>
+              <td class="mono">${escapeHtml(b.filename)}</td>
+              <td class="mono">${escapeHtml(new Date(b.created_at).toLocaleString("pt-BR"))}</td>
+              <td>${b.modules_count} módulos</td>
+              <td class="mono">${formatBytes(b.size_bytes)}</td>
+              <td class="action-row">
+                <button class="btn btn-secondary btn-xs" data-rev-restore="${escapeHtml(b.filename)}">Restaurar</button>
+                <button class="btn btn-ghost btn-xs" data-rev-dl="${escapeHtml(b.filename)}">Baixar</button>
+                <button class="btn btn-danger btn-xs" data-rev-del="${escapeHtml(b.filename)}">Excluir</button>
+              </td>
+            </tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Nenhuma revisão completa salva ainda.</td></tr>`;
+    } catch {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Histórico indisponível.</td></tr>`;
+    }
+  }
+
+  function bindV4Events() {
+    // Collapsible navigation rail
+    $("btn-rail-collapse")?.addEventListener("click", () => {
+      document.body.classList.toggle("sidebar-collapsed");
+      localStorage.setItem("fw_rail_collapsed", document.body.classList.contains("sidebar-collapsed") ? "1" : "0");
+    });
+
+    // Delegate [data-goto] inside Control Center dynamic widgets
+    ["cc-gauges-row", "cc-faceplate", "cc-matrix"].forEach((id) => {
+      $(id)?.addEventListener("click", (e) => {
+        const el = e.target.closest("[data-goto]");
+        if (el) switchView(el.dataset.goto);
+      });
+    });
+
+    // Rules target filter chips & quick block button
+    $("rules-target-pills")?.addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-rule-target-filter]");
+      if (pill) {
+        document.querySelectorAll("#rules-target-pills [data-rule-target-filter]").forEach((p) => p.classList.remove("active"));
+        pill.classList.add("active");
+        state.ruleTargetFilter = pill.dataset.ruleTargetFilter || "ALL";
+        const cached = state.tableCache[state.currentTable];
+        if (cached) drawChains(cached);
+      }
+    });
+    $("btn-rules-quick-block")?.addEventListener("click", async () => {
+      const ip = prompt("Digite o IP ou CIDR para bloquear imediatamente (DROP em INPUT/FORWARD via IPS):");
+      if (!ip || !ip.trim()) return;
+      try {
+        await api("/api/ips/bans", {
+          method: "POST",
+          body: JSON.stringify({ ip: ip.trim(), reason: "Bloqueio rápido via Regras", ttl_minutes: 0 }),
+        });
+        toast(`IP '${ip.trim()}' bloqueado na lista IPS.`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Objects CRUD & quick rule prefill
+    $("object-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/objects", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("obj-name").value.trim(),
+            obj_type: $("obj-type").value,
+            value: $("obj-value").value.trim(),
+            description: $("obj-desc").value.trim(),
+          }),
+        });
+        e.target.reset();
+        toast("Objeto de rede salvo!", "success");
+        await renderObjectsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("objects-tbody")?.addEventListener("click", async (e) => {
+      const useBtn = e.target.closest("[data-obj-use]");
+      if (useBtn) {
+        const obj = state.objectsList.find((x) => x.id === useBtn.dataset.objUse);
+        if (!obj) return;
+        switchView("rules");
+        setTimeout(() => {
+          $("btn-open-rule-modal")?.click();
+          if (obj.obj_type === "host" || obj.obj_type === "subnet") {
+            $("rule-src").value = obj.value;
+          } else if (obj.obj_type === "service") {
+            const [proto, ports] = obj.value.split(":");
+            $("rule-proto").value = proto || "tcp";
+            $("rule-proto").dispatchEvent(new Event("change"));
+            $("rule-dport").value = ports || "";
+          } else {
+            $("rule-comment").value = `Obj: ${obj.name} (${obj.value.slice(0, 60)})`;
+          }
+          toast(`Objeto '${obj.name}' carregado na nova regra.`, "info");
+        }, 180);
+        return;
+      }
+      const delBtn = e.target.closest("[data-obj-del]");
+      if (delBtn) {
+        try {
+          await api(`/api/objects/${encodeURIComponent(delBtn.dataset.objDel)}`, { method: "DELETE" });
+          toast("Objeto removido.", "info");
+          await renderObjectsView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+
+    // Packet Capture
+    $("capture-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("btn-cap-start");
+      btn.disabled = true;
+      btn.textContent = "Capturando...";
+      $("cap-meta").textContent = "Aguardando pacotes…";
+      try {
+        const res = await api("/api/diagnostics/capture", {
+          method: "POST",
+          body: JSON.stringify({
+            interface: $("cap-iface").value || "any",
+            protocol: $("cap-proto").value,
+            host: $("cap-host").value.trim() || null,
+            port: $("cap-port").value ? Number($("cap-port").value) : null,
+            count: Number($("cap-count").value || 40),
+            timeout_seconds: 8,
+          }),
+        });
+        state.lastCaptureRaw = res.raw_output || "";
+        $("btn-cap-download")?.classList.toggle("hidden", !state.lastCaptureRaw);
+        if (!res.available) {
+          $("cap-meta").textContent = "Indisponível";
+          $("cap-summary").innerHTML = "";
+          $("cap-tbody").innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--amber)">${escapeHtml(res.error || "tcpdump indisponível.")}</td></tr>`;
+          return;
+        }
+        $("cap-meta").textContent = `${res.count} pacote(s) em ${res.interface}`;
+        const protoChips = (res.protocol_summary || []).map((p) => `<span class="proto-tag proto-${escapeHtml(p.protocol)}">${escapeHtml(p.protocol)}: ${p.count}</span>`).join("");
+        const talkerChips = (res.top_talkers || []).slice(0, 4).map((t) => `<span class="status-chip mono">${escapeHtml(t.ip)} (${t.packets})</span>`).join("");
+        $("cap-summary").innerHTML = protoChips + talkerChips;
+
+        const pkts = res.packets || [];
+        $("cap-tbody").innerHTML = pkts.length
+          ? pkts
+              .map(
+                (p) => `
+              <tr>
+                <td class="mono">${escapeHtml(p.timestamp)}</td>
+                <td><span class="proto-tag proto-${escapeHtml(p.protocol)}">${escapeHtml(p.protocol)}</span></td>
+                <td class="mono">${escapeHtml(p.src)}</td>
+                <td class="mono">${escapeHtml(p.dst)}</td>
+                <td class="mono">${p.length}B</td>
+                <td class="mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(p.raw)}">${escapeHtml(p.info)}</td>
+                <td>${p.src_ip ? `<button class="btn btn-danger btn-xs" data-cap-ban="${escapeHtml(p.src_ip)}">Banir</button>` : ""}</td>
+              </tr>`
+              )
+              .join("")
+          : `<tr><td colspan="7" style="text-align:center;color:var(--text-muted)">Nenhum pacote capturado dentro do tempo limite.</td></tr>`;
+      } catch (err) {
+        toast(err.message, "error");
+        $("cap-meta").textContent = "Erro";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Iniciar Captura";
+      }
+    });
+    $("cap-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-cap-ban]");
+      if (!btn) return;
+      const ip = btn.dataset.capBan;
+      if (!confirm(`Banir o IP ${ip} no motor IPS?`)) return;
+      try {
+        await api("/api/ips/bans", { method: "POST", body: JSON.stringify({ ip, reason: "Banido via Captura de Pacotes", ttl_minutes: 60 }) });
+        toast(`IP ${ip} banido no IPS.`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btn-cap-download")?.addEventListener("click", () => {
+      const blob = new Blob([state.lastCaptureRaw || ""], { type: "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `fw-capture-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    // Rolling Backup History
+    $("backup-rev-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const label = $("backup-rev-label").value.trim() || "manual";
+        await api(`/api/backup/history?label=${encodeURIComponent(label)}`, { method: "POST" });
+        $("backup-rev-label").value = "";
+        toast("Revisão completa salva!", "success");
+        await renderBackupHistory();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("backup-history-tbody")?.addEventListener("click", async (e) => {
+      const rst = e.target.closest("[data-rev-restore]");
+      if (rst) {
+        const name = rst.dataset.revRestore;
+        if (!confirm(`Restaurar revisão '${name}'?`)) return;
+        try {
+          const applyFw = Boolean($("full-import-apply-fw")?.checked);
+          const res = await api(`/api/backup/history/${encodeURIComponent(name)}/restore?apply_firewall=${applyFw}&safe_mode=${isSafeMode()}`, { method: "POST" });
+          if (res.rollback) updateRollbackUI(res.rollback);
+          toast(`Revisão restaurada (${res.restored_files.length} módulos).`, "success");
+          await renderBackupView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      const dl = e.target.closest("[data-rev-dl]");
+      if (dl) {
+        try {
+          const bundle = await api(`/api/backup/history/${encodeURIComponent(dl.dataset.revDl)}`);
+          const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = dl.dataset.revDl;
+          a.click();
+          URL.revokeObjectURL(url);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      const del = e.target.closest("[data-rev-del]");
+      if (del) {
+        if (!confirm(`Excluir revisão '${del.dataset.revDel}'?`)) return;
+        try {
+          await api(`/api/backup/history/${encodeURIComponent(del.dataset.revDel)}`, { method: "DELETE" });
+          toast("Revisão excluída.", "info");
+          await renderBackupHistory();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
+    bindV4Events();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

@@ -1343,6 +1343,85 @@ class FullBackupImportRequest(BaseModel):
     safe_mode: bool = True
 
 
+# --- v4.0: Packet Capture & Reusable Network Objects ---
+
+OBJ_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{2,40}$")
+SVC_SPEC_RE = re.compile(r"^(tcp|udp|icmp):(\d{1,5}(?::\d{1,5})?(?:,\d{1,5}(?::\d{1,5})?){0,14})$")
+
+
+class PacketCaptureRequest(BaseModel):
+    interface: str = Field(default="any", min_length=1, max_length=15)
+    protocol: Literal["all", "tcp", "udp", "icmp", "dns", "http", "https", "arp"] = "all"
+    host: Optional[str] = Field(default=None, max_length=45)
+    port: Optional[int] = Field(default=None, ge=1, le=65535)
+    count: int = Field(default=40, ge=5, le=200)
+    timeout_seconds: int = Field(default=8, ge=3, le=15)
+
+    @field_validator("interface")
+    @classmethod
+    def check_iface(cls, value: str) -> str:
+        s = value.strip()
+        if s == "any":
+            return s
+        if not IFACE_RE.match(s) or s.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return s
+
+    @field_validator("host")
+    @classmethod
+    def check_host(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        s = value.strip()
+        try:
+            return str(ipaddress.IPv4Address(s))
+        except ValueError as exc:
+            raise ValueError(f"Endereço IP inválido para filtro: '{value}'") from exc
+
+
+class NetworkObjectCreate(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(..., min_length=2, max_length=40)
+    obj_type: Literal["host", "subnet", "group", "service"] = "host"
+    value: str = Field(..., min_length=1, max_length=320)
+    description: Optional[str] = Field(default="", max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        s = value.strip()
+        if not OBJ_NAME_RE.match(s):
+            raise ValueError("Nome inválido (use 2-40 caracteres: letras, números, '.', '_' ou '-').")
+        return s
+
+    @model_validator(mode="after")
+    def validate_value_by_type(self) -> "NetworkObjectCreate":
+        raw = self.value.strip()
+        if self.obj_type == "host":
+            ipaddress.IPv4Address(raw)
+            self.value = raw
+        elif self.obj_type == "subnet":
+            net = ipaddress.IPv4Network(raw, strict=False)
+            self.value = str(net)
+        elif self.obj_type == "group":
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            if not parts:
+                raise ValueError("Informe ao menos um IP/CIDR no grupo.")
+            norm = []
+            for p in parts:
+                validated = validate_ip_or_cidr(p, allow_negation=False)
+                if validated:
+                    norm.append(validated)
+            self.value = ", ".join(list(dict.fromkeys(norm)))
+        elif self.obj_type == "service":
+            cleaned = raw.lower().replace(" ", "")
+            if not SVC_SPEC_RE.match(cleaned):
+                raise ValueError("Formato de serviço inválido (ex: tcp:80,443 ou udp:5060).")
+            self.value = cleaned
+        return self
+
+
+
 
 
 
