@@ -2188,6 +2188,8 @@
               <button type="button" class="ids-tab" data-ngfw-tab="xdp">eBPF / XDP (Borda)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="soar">SOAR (Resposta)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="ndpi">DPI L7 (nDPI)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="ztna">ZTNA (LDAP/AD)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="sslbump">SSL Bump (CA/GPO)</button>
             </div>
             <div class="action-row">
               <button type="button" id="btn-ngfw-refresh" class="btn btn-ghost btn-sm">Atualizar</button>
@@ -2867,6 +2869,221 @@
                     <tbody id="ndpi-protocols-tbody"><tr><td colspan="4" class="empty-cell">Execute uma varredura para listar os protocolos reais da rede.</td></tr></tbody>
                   </table>
                 </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 8: ZTNA (LDAP / Active Directory & Device Posture) (FW v8.0 Pilar 6) -->
+          <div id="ngfw-pane-ztna" class="ids-pane form-stack hidden">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">Status LDAP / AD</span>
+                <strong id="ztna-kpi-state" class="metric-value mono">INATIVO</strong>
+                <span id="ztna-kpi-secret" class="metric-sub">Credencial via root:proxy (-W)</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Grupos Mapeados</span>
+                <strong id="ztna-kpi-mappings" class="metric-value mono">0</strong>
+                <span class="metric-sub">DN AD/LDAP → Grupo FW</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Bindings (Postura)</span>
+                <strong id="ztna-kpi-bindings" class="metric-value mono">0</strong>
+                <span class="metric-sub">Vínculos Usuário ↔ MAC</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Helpers do Sistema</span>
+                <strong id="ztna-kpi-helpers" class="metric-value mono">—</strong>
+                <span id="ztna-kpi-ldaputils" class="metric-sub">Verificando ldap-utils…</span>
+              </article>
+            </div>
+
+            <div class="split-grid">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Integração LDAP / Active Directory (Squid)</h2>
+                    <p class="panel-subtitle">A senha de bind é gravada em <code>/etc/fw/ztna/ldap_bind.secret</code> (<code>0640 root:proxy</code>), ilegível pelo processo <code>fw-ui</code>.</p>
+                  </div>
+                </div>
+                <form id="ztna-ldap-form" class="form-stack">
+                  <div class="suri-eve-toggles">
+                    <label class="toggle-inline"><input type="checkbox" id="ztna-ldap-enabled" /><span>Ativar autenticação LDAP/AD no Proxy</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="ztna-ldap-starttls" /><span>StartTLS (porta 389)</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="ztna-ldap-verify-tls" checked /><span>Validar certificado TLS</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="ztna-ldap-require-grp" /><span>Exigir grupo mapeado</span></label>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ztna-ldap-uri">URI do Servidor LDAP / AD</label>
+                      <input type="text" id="ztna-ldap-uri" class="mono" placeholder="ldaps://dc01.corp.local:636" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ztna-ldap-base-dn">Base DN</label>
+                      <input type="text" id="ztna-ldap-base-dn" class="mono" placeholder="DC=corp,DC=local" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ztna-ldap-bind-dn">Bind DN (conta de serviço)</label>
+                      <input type="text" id="ztna-ldap-bind-dn" class="mono" placeholder="CN=svc-squid,OU=Services,DC=corp,DC=local" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ztna-ldap-bind-pw">Senha de Bind (vazio = manter atual)</label>
+                      <input type="password" id="ztna-ldap-bind-pw" autocomplete="new-password" placeholder="••••••••" />
+                    </div>
+                  </div>
+                  <div class="form-row-3">
+                    <div class="form-group">
+                      <label for="ztna-ldap-user-attr">Atributo de Usuário</label>
+                      <input type="text" id="ztna-ldap-user-attr" class="mono" value="sAMAccountName" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ztna-ldap-group-attr">Atributo de Grupo</label>
+                      <input type="text" id="ztna-ldap-group-attr" class="mono" value="memberOf" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ztna-ldap-test-user">Usuário p/ Teste (opcional)</label>
+                      <input type="text" id="ztna-ldap-test-user" class="mono" placeholder="maria.silva" />
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="ztna-ldap-user-filter">Filtro LDAP</label>
+                    <input type="text" id="ztna-ldap-user-filter" class="mono" value="(&(objectClass=person)(sAMAccountName=%s))" />
+                  </div>
+                  <div class="form-group">
+                    <label for="ztna-ldap-mappings">Mapeamento Grupo AD/LDAP → Grupo FW (1 por linha: <code>DN|grupo_fw</code>)</label>
+                    <textarea id="ztna-ldap-mappings" rows="4" class="mono" placeholder="CN=TI-Admins,OU=Grupos,DC=corp,DC=local|administradores&#10;CN=Colaboradores,OU=Grupos,DC=corp,DC=local|padrao"></textarea>
+                  </div>
+                  <div class="action-row" style="flex-wrap:wrap">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Config. ZTNA LDAP</button>
+                    <button type="button" id="btn-ztna-ldap-test" class="btn btn-secondary btn-sm">Testar Conexão LDAP</button>
+                  </div>
+                </form>
+                <div id="ztna-ldap-test-result" class="ids-notice hidden" style="margin-top:10px"></div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Postura de Dispositivo (Vínculo Usuário ↔ MAC)</h2>
+                    <p class="panel-subtitle">Restrinja usuários corporativos aos seus notebooks/dispositivos homologados (formato: <code>usuario,MAC,grupo,hostname</code>).</p>
+                  </div>
+                </div>
+                <textarea id="ztna-device-bindings" rows="10" class="mono" placeholder="maria.silva,aa:bb:cc:dd:ee:01,padrao,NB-MARIA&#10;joao.ti,aa:bb:cc:dd:ee:02,administradores,NB-JOAO"></textarea>
+                <p class="panel-subtitle" style="margin-top:8px">Os vínculos são gravados junto com o formulário ZTNA ao clicar em <strong>Salvar Config. ZTNA LDAP</strong>.</p>
+                <div class="table-wrap" style="margin-top:12px">
+                  <table class="data-table">
+                    <thead><tr><th>Usuário</th><th>MAC</th><th>Grupo</th><th>Hostname</th></tr></thead>
+                    <tbody id="ztna-bindings-tbody"><tr><td colspan="4" class="empty-cell">Nenhum vínculo de postura cadastrado.</td></tr></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 9: SSL Bump Seletivo & CA Interna para GPO (FW v8.0 Pilar 6) -->
+          <div id="ngfw-pane-sslbump" class="ids-pane form-stack hidden">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">SSL Bump Seletivo</span>
+                <strong id="sslbump-kpi-state" class="metric-value mono">OFF (SNI)</strong>
+                <span class="metric-sub">Padrão: Peek &amp; Splice sem CA</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">CA Interna (4096-bit)</span>
+                <strong id="sslbump-kpi-ca" class="metric-value mono">AUSENTE</strong>
+                <span id="sslbump-kpi-expiry" class="metric-sub">—</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Cache ssl_db</span>
+                <strong id="sslbump-kpi-db" class="metric-value mono">—</strong>
+                <span id="sslbump-kpi-certgen" class="metric-sub">security_file_certgen</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Bypass Seguro</span>
+                <strong id="sslbump-kpi-bypass" class="metric-value mono">0</strong>
+                <span class="metric-sub">Bancos / Gov / Updates em Splice</span>
+              </article>
+            </div>
+
+            <div class="split-grid">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>CA Raiz Interna &amp; Distribuição via GPO</h2>
+                    <p class="panel-subtitle">Chave privada mantida em <code>/etc/fw/ca/fw-ca.key</code> (<code>0640 root:proxy</code>), nunca exposta à API.</p>
+                  </div>
+                </div>
+                <form id="sslbump-ca-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="sslbump-ca-cn">Common Name (CN)</label>
+                      <input type="text" id="sslbump-ca-cn" value="FW Internal Inspection CA" />
+                    </div>
+                    <div class="form-group">
+                      <label for="sslbump-ca-org">Organização (O)</label>
+                      <input type="text" id="sslbump-ca-org" value="FW Appliance" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="sslbump-ca-days">Validade (dias)</label>
+                      <input type="number" id="sslbump-ca-days" min="30" max="7300" value="3650" class="mono" />
+                    </div>
+                    <div class="form-group" style="display:flex;align-items:flex-end">
+                      <label class="checkbox-inline"><input type="checkbox" id="sslbump-ca-force" /><span>Sobrescrever CA existente</span></label>
+                    </div>
+                  </div>
+                  <div class="action-row" style="flex-wrap:wrap">
+                    <button type="submit" class="btn btn-primary btn-sm">Gerar / Inicializar CA Interna</button>
+                    <a id="sslbump-dl-crt" href="/api/ssl-bump/ca.crt" class="btn btn-secondary btn-sm">Baixar .CRT (PEM)</a>
+                    <a id="sslbump-dl-cer" href="/api/ssl-bump/ca.cer" class="btn btn-secondary btn-sm">Baixar .CER (GPO/DER)</a>
+                  </div>
+                </form>
+                <div id="sslbump-ca-meta" class="ids-notice" style="margin-top:12px">
+                  <div>
+                    <strong>Fingerprint SHA-256:</strong> <code id="sslbump-ca-fp">—</code><br />
+                    <strong>Caminho GPO Windows:</strong> <span id="sslbump-gpo-path">—</span>
+                  </div>
+                </div>
+                <pre id="sslbump-gpo-ps" class="ids-code-preview" style="margin-top:8px"></pre>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Política de Descriptografia Seletiva</h2>
+                    <p class="panel-subtitle">Apenas categorias/domínios listados serão descriptografados; bancos, gov e updates ficam sempre em <code>splice</code>.</p>
+                  </div>
+                </div>
+                <form id="sslbump-settings-form" class="form-stack">
+                  <div class="suri-eve-toggles">
+                    <label class="toggle-inline"><input type="checkbox" id="sslbump-enabled" /><span>Ativar SSL Bump Seletivo (requer CA + Proxy Transparente)</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="sslbump-cert-error-deny" checked /><span>Bloquear certificados upstream inválidos</span></label>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="sslbump-db-mb">Cache ssl_db (MB)</label>
+                      <input type="number" id="sslbump-db-mb" min="4" max="128" value="16" class="mono" />
+                    </div>
+                    <div class="form-group">
+                      <label for="sslbump-bump-cats">Categorias p/ Bump (vírgula)</label>
+                      <input type="text" id="sslbump-bump-cats" class="mono" placeholder="redes_sociais,ia_mensageria" />
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="sslbump-bump-domains">Domínios Extras para Inspeção (Bump — 1 por linha)</label>
+                    <textarea id="sslbump-bump-domains" rows="4" class="mono" placeholder=".exemplo-inspecionar.com"></textarea>
+                  </div>
+                  <div class="form-group">
+                    <label for="sslbump-bypass-domains">Lista de Bypass Sempre em Splice (Bancos / Gov / Cert-Pinning)</label>
+                    <textarea id="sslbump-bypass-domains" rows="6" class="mono"></textarea>
+                  </div>
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Política SSL Bump</button>
+                  </div>
+                </form>
               </section>
             </div>
           </div>

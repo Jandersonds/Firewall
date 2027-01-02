@@ -81,6 +81,10 @@ from .models import (
     XdpSettingsUpdate,
     ZeekSiemSettingsUpdate,
     ZonesApplyRequest,
+    SslBumpUpdate,
+    SslCaGenerateRequest,
+    ZtnaLdapTestRequest,
+    ZtnaLdapUpdate,
 )
 from .crowdsec_manager import CrowdSecError, CrowdSecManager
 from .engine_client import EngineClient
@@ -103,6 +107,7 @@ from .vpn_manager import VpnError, VpnManager
 from .xdp_manager import XdpError, XdpManager
 from .zeek_siem_manager import ZeekSiemError, ZeekSiemManager
 from .zones_manager import ZonesManager
+from .ztna_manager import ZtnaError, ZtnaManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -159,6 +164,8 @@ def create_app(
     xdp_mgr = XdpManager(cfg, fw, zones_manager=zones, ips_manager=ips, crowdsec_manager=crowdsec_mgr)
     soar_mgr = SoarEngine(cfg, fw)
     ndpi_mgr = NdpiManager(cfg, fw, zones_manager=zones)
+    ztna_mgr = ZtnaManager(cfg, fw, proxy_manager=proxy)
+    proxy.ztna = ztna_mgr
     ips.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
     crowdsec_mgr.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
     qos = qos_manager or QosManager(cfg, fw, zones)
@@ -176,7 +183,7 @@ def create_app(
     app = FastAPI(
         title="FW",
         version="8.0.0",
-        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Completo: nftables + Split-Privilege + eBPF/XDP + SOAR + nDPI DPI).",
+        description="Appliance NGFW Enterprise de Alta Performance (v8.0: nftables + Split-Privilege + eBPF/XDP + SOAR + nDPI DPI + ZTNA LDAP/AD + SSL Bump).",
     )
 
     app.state.settings = cfg
@@ -190,6 +197,7 @@ def create_app(
     app.state.xdp = xdp_mgr
     app.state.soar = soar_mgr
     app.state.ndpi = ndpi_mgr
+    app.state.ztna = ztna_mgr
     app.state.zeek_siem = zeek_siem
     app.state.network = net
     app.state.firewall = fw
@@ -1292,6 +1300,9 @@ def create_app(
         ndpi_st = ndpi_mgr.get_status()
         ndpi_cfg = ndpi_st.get("config") or {}
         ndpi_scan = ndpi_st.get("last_scan") or {}
+        ztna_st = ztna_mgr.get_status()
+        ztna_ldap = ztna_st.get("ldap") or {}
+        ztna_sb = ztna_st.get("ssl_bump") or {}
 
         return {
             "firewall": fw_ov,
@@ -1330,6 +1341,13 @@ def create_app(
                 "policies_count": len(ndpi_cfg.get("policies") or []),
                 "detected_count": int(ndpi_scan.get("detected_count") or 0),
                 "total_flows": int(ndpi_scan.get("total_flows") or 0),
+            },
+            "ztna": {
+                "ldap_enabled": bool(ztna_ldap.get("enabled", False)),
+                "group_mappings_count": len(ztna_ldap.get("group_mappings") or []),
+                "device_bindings_count": len(ztna_ldap.get("device_bindings") or []),
+                "ssl_bump_enabled": bool(ztna_sb.get("enabled", False)),
+                "ca_ready": bool((ztna_st.get("ca") or {}).get("exists", False)),
             },
             "ids_engines": {
                 "suricata_enabled": bool(ids_cfg.get("suricata_enabled", False)),
@@ -1380,6 +1398,11 @@ def create_app(
                     "enabled": bool(ndpi_cfg.get("enabled", False)),
                     "installed": bool((ndpi_st.get("system") or {}).get("installed", False)),
                     "detected_count": int(ndpi_scan.get("detected_count") or 0),
+                },
+                "ztna_sslbump": {
+                    "ldap_enabled": bool(ztna_ldap.get("enabled", False)),
+                    "ssl_bump_enabled": bool(ztna_sb.get("enabled", False)),
+                    "ca_ready": bool((ztna_st.get("ca") or {}).get("exists", False)),
                 },
                 "wan_suricata": {
                     "enabled": bool(ids_cfg.get("suricata_enabled", False)),
@@ -1771,6 +1794,19 @@ def create_app(
             }
         except Exception:
             pass
+        try:
+            zst = ztna_mgr.get_status()
+            zldap = zst.get("ldap") or {}
+            zsb = zst.get("ssl_bump") or {}
+            snapshot["ztna"] = {
+                "ldap_enabled": bool(zldap.get("enabled", False)),
+                "group_mappings_count": len(zldap.get("group_mappings") or []),
+                "device_bindings_count": len(zldap.get("device_bindings") or []),
+                "ssl_bump_enabled": bool(zsb.get("enabled", False)),
+                "ca_ready": bool((zst.get("ca") or {}).get("exists", False)),
+            }
+        except Exception:
+            pass
 
         body = render_prometheus_metrics(snapshot, engine_up=engine_up)
         return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
@@ -1898,6 +1934,70 @@ def create_app(
             return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    # --- v8.0 Pilar 6: ZTNA (LDAP/AD + Device Posture) & Selective SSL Bump (CA/GPO) ---
+
+    @app.get("/api/ztna")
+    def get_ztna_status(request: Request, user: str = require_user):
+        host = request.headers.get("host") or f"10.10.20.1:{cfg.port}"
+        scheme = "https" if cfg.tls_enabled else "http"
+        return ztna_mgr.get_status(panel_base_url=f"{scheme}://{host}")
+
+    @app.put("/api/ztna/ldap")
+    def update_ztna_ldap(body: ZtnaLdapUpdate, user: str = require_user):
+        try:
+            return ztna_mgr.update_ldap(body.model_dump(), actor=user)
+        except (ZtnaError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ztna/ldap/test")
+    def test_ztna_ldap(body: ZtnaLdapTestRequest, user: str = require_user):
+        try:
+            return ztna_mgr.test_ldap(body.model_dump(), actor=user)
+        except (ZtnaError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/ssl-bump")
+    def update_ssl_bump(body: SslBumpUpdate, user: str = require_user):
+        try:
+            return ztna_mgr.update_ssl_bump(body.model_dump(), actor=user)
+        except (ZtnaError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ssl-bump/ca/generate")
+    def generate_ssl_ca(body: SslCaGenerateRequest, user: str = require_user):
+        try:
+            return ztna_mgr.generate_ca(body.model_dump(), actor=user)
+        except (ZtnaError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ssl-bump/ca.crt")
+    def download_ssl_ca_pem(request: Request):
+        if not is_metrics_authorized(request, cfg):
+            raise HTTPException(status_code=403, detail="Download da CA restrito à LAN/gerência ou sessão autenticada.")
+        try:
+            data, media_type, filename = ztna_mgr.read_public_ca_bytes("pem")
+            return Response(
+                content=data,
+                media_type=media_type,
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        except ZtnaError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/ssl-bump/ca.cer")
+    def download_ssl_ca_der(request: Request):
+        if not is_metrics_authorized(request, cfg):
+            raise HTTPException(status_code=403, detail="Download da CA restrito à LAN/gerência ou sessão autenticada.")
+        try:
+            data, media_type, filename = ztna_mgr.read_public_ca_bytes("der")
+            return Response(
+                content=data,
+                media_type=media_type,
+                headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            )
+        except ZtnaError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

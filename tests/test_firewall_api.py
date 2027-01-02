@@ -2235,7 +2235,7 @@ def test_v7_ngfw_4layers_api_and_parsers(tmp_path: Path):
     # Central de Pacotes lists all 30 packages including NGFW & SIEM
     pkgs = client.get("/api/packages", headers=headers).json()["packages"]
     names = {p["name"] for p in pkgs}
-    assert len(pkgs) == 34
+    assert len(pkgs) == 35
     assert {"nftables", "crowdsec", "crowdsec-firewall-bouncer-nftables", "zeek-lts", "wazuh-agent"}.issubset(names)
 
 
@@ -2342,8 +2342,8 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
     from app.engine_daemon import EngineDaemon, is_peer_authorized
     from app.engine_protocol import ALLOWED_PACKAGES, ESSENTIAL_PACKAGES, validate_rpc_request
 
-    # 1. Immutable 34-package allowlist & zero arbitrary shell actions
-    assert len(ALLOWED_PACKAGES) == 34
+    # 1. Immutable 35-package allowlist & zero arbitrary shell actions
+    assert len(ALLOWED_PACKAGES) == 35
     assert "nftables" in ESSENTIAL_PACKAGES
     for forbidden_action in ("exec_cmd", "run_shell", "bash", "apt_exec"):
         with pytest.raises(ValueError):
@@ -2415,7 +2415,7 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
         ping = client.ping()
         assert ping["status"] == "ok"
         assert ping["phase"] == 2
-        assert ping["allowed_packages_count"] == 34
+        assert ping["allowed_packages_count"] == 35
 
         snap = client.call("get_telemetry_snapshot", {"window_seconds": 300})
         assert snap["max_samples"] == 900
@@ -2686,10 +2686,11 @@ def test_v8_phase4_soar_ndpi_rpc_metrics_and_api(tmp_path: Path):
         shannon_entropy,
     )
 
-    # 1. Package & nft set allowlist parity (34 packages incl. libndpi-bin + ndpi_blocked_v4)
+    # 1. Package & nft set allowlist parity (35 packages incl. libndpi-bin, ldap-utils + ndpi_blocked_v4)
     assert ALLOWED_PACKAGES == {p["name"] for p in FIREWALL_PACKAGES}
-    assert len(ALLOWED_PACKAGES) == 34
+    assert len(ALLOWED_PACKAGES) == 35
     assert "libndpi-bin" in ALLOWED_PACKAGES
+    assert "ldap-utils" in ALLOWED_PACKAGES
     assert "ndpi_blocked_v4" in ALLOWED_NFT_SETS
     assert any(s["name"] == "ndpi_blocked_v4" for s in BASE_FILTER_SETS)
 
@@ -2809,4 +2810,193 @@ def test_v8_phase4_soar_ndpi_rpc_metrics_and_api(tmp_path: Path):
     metrics = client.get("/metrics", headers=headers)
     assert metrics.status_code == 200
     assert "fw_soar_enabled" in metrics.text and "fw_ndpi_enabled" in metrics.text
+
+
+def test_v8_pilar6_ztna_sslbump_and_ca_gpo(tmp_path):
+    """Pilar 6: ZTNA LDAP/AD + Device Posture + Selective SSL Bump & Internal CA/GPO."""
+    from app.engine_protocol import ALLOWED_NFT_SETS, ALLOWED_PACKAGES, validate_rpc_request
+    from app.metrics_exporter import render_prometheus_metrics
+    from app.nftables_manager import BASE_FILTER_SETS
+    from app.ztna_manager import (
+        ZtnaManager,
+        generate_internal_ca_direct,
+        render_ldap_auth_lines,
+        render_selective_ssl_bump_directives,
+        write_ldap_secret_direct,
+    )
+
+    # 1. Package & nftables set parity
+    assert "ldap-utils" in ALLOWED_PACKAGES
+    assert len(ALLOWED_PACKAGES) == 35
+    assert "ztna_authorized_v4" in ALLOWED_NFT_SETS
+    assert any(s["name"] == "ztna_authorized_v4" for s in BASE_FILTER_SETS)
+
+    # 2. Strict RPC validation & injection rejection
+    r_ok, p_ok = validate_rpc_request({
+        "id": "z1",
+        "action": "ztna_ldap_test",
+        "params": {
+            "server_uri": "ldaps://dc01.corp.local:636",
+            "base_dn": "DC=corp,DC=local",
+            "bind_dn": "CN=svc,DC=corp,DC=local",
+            "test_username": "maria.silva",
+        },
+    })
+    assert r_ok.action == "ztna_ldap_test" and p_ok.server_uri == "ldaps://dc01.corp.local:636"
+    with pytest.raises(ValueError):
+        validate_rpc_request({
+            "id": "z2",
+            "action": "ztna_ldap_test",
+            "params": {"server_uri": "http://bad;id", "base_dn": "DC=corp,DC=local"},
+        })
+    with pytest.raises(ValueError):
+        validate_rpc_request({
+            "id": "z3",
+            "action": "ztna_ldap_test",
+            "params": {"server_uri": "ldap://dc01", "base_dn": "-flag-inject"},
+        })
+    with pytest.raises(ValueError):
+        validate_rpc_request({
+            "id": "z4",
+            "action": "ssl_ca_generate",
+            "params": {"common_name": "bad;cn\nname"},
+        })
+
+    # 3. Secret storage & Internal CA (4096-bit v3 CA + DER export)
+    sec_dir = tmp_path / "ztna_sec"
+    ca_dir = tmp_path / "fw_ca"
+    ssl_db = tmp_path / "ssl_db"
+    sec_res = write_ldap_secret_direct("S3cretBindPw!", secret_dir=sec_dir)
+    assert sec_res["has_secret"] is True
+    assert (sec_dir / "ldap_bind.secret").read_text(encoding="utf-8").strip() == "S3cretBindPw!"
+
+    import shutil as _shutil
+    if _shutil.which("openssl"):
+        ca_info = generate_internal_ca_direct(
+            common_name="FW Test Root CA",
+            organization="FW Test Org",
+            days=365,
+            ca_dir=ca_dir,
+        )
+        assert ca_info["exists"] is True and ca_info["der_exists"] is True
+        assert "FW Test Root CA" in ca_info["subject"]
+        assert ca_info["sha256_fingerprint"]
+    else:
+        with pytest.raises(ValueError, match="openssl"):
+            generate_internal_ca_direct(common_name="FW Test Root CA", ca_dir=ca_dir)
+        ca_dir.mkdir(parents=True, exist_ok=True)
+        (ca_dir / "fw-ca.crt").write_text("-----BEGIN CERTIFICATE-----\n" + ("MIIB" * 40) + "\n-----END CERTIFICATE-----\n", encoding="utf-8")
+        (ca_dir / "fw-ca.key").write_text("SYNTHETIC-TEST-KEY\n", encoding="utf-8")
+        (ca_dir / "fw-ca.pem").write_text((ca_dir / "fw-ca.crt").read_text(encoding="utf-8") + "\nSYNTHETIC-TEST-KEY\n", encoding="utf-8")
+        (ca_dir / "fw-ca.der").write_bytes(b"\x30\x82\x01\x20" + b"\x00" * 240)
+
+    # 4. Pure Squid rendering (LDAP + group mapping + selective SSL Bump)
+    ldap_lines, mapped = render_ldap_auth_lines(
+        {
+            "server_uri": "ldaps://dc01.corp.local:636",
+            "base_dn": "DC=corp,DC=local",
+            "bind_dn": "CN=svc,DC=corp,DC=local",
+            "user_attr": "sAMAccountName",
+            "group_attr": "memberOf",
+            "group_mappings": [{"ldap_group_dn": "CN=TI,DC=corp,DC=local", "fw_group": "administradores"}],
+        },
+        secret_file=sec_dir / "ldap_bind.secret",
+        has_secret=True,
+    )
+    joined_ldap = "\n".join(ldap_lines)
+    assert "basic_ldap_auth" in joined_ldap
+    assert "-W " in joined_ldap
+    assert "S3cretBindPw!" not in joined_ldap
+    assert "ext_ldap_group_acl" in joined_ldap
+    assert len(mapped) == 1 and mapped[0]["fw_group"] == "administradores"
+
+    g_lines, a_lines, b_rules = render_selective_ssl_bump_directives(
+        {"ssl_db_mb": 16, "sslproxy_cert_error_deny": True},
+        ca_pem_path=ca_dir / "fw-ca.pem",
+        ssl_db_dir=ssl_db,
+        bypass_list_path=tmp_path / "bypass.txt",
+        bump_list_path=tmp_path / "bump.txt",
+    )
+    assert any("sslcrtd_program" in ln for ln in g_lines)
+    assert "ssl_bump splice sni_ssl_bypass" in b_rules
+    assert "ssl_bump bump sni_ssl_bump_targets" in b_rules
+    assert "sslproxy_cert_error deny all" in b_rules
+
+    # 5. Integrated ProxyManager + ZtnaManager rendering & posture checks
+    client, app, settings, fw = _make_v3_client(tmp_path)
+    ztna = app.state.ztna
+    ztna.ca_dir = ca_dir
+    ztna.secret_dir = sec_dir
+    ztna.ssl_db_dir = ssl_db
+
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Save LDAP config + password (must NOT leak bind password back via GET /api/ztna)
+    r_ldap = client.put(
+        "/api/ztna/ldap",
+        json={
+            "enabled": True,
+            "server_uri": "ldaps://dc01.corp.local:636",
+            "base_dn": "DC=corp,DC=local",
+            "bind_dn": "CN=svc,DC=corp,DC=local",
+            "bind_password": "NeverReturnedPassword!",
+            "require_group_membership": True,
+            "group_mappings": [{"ldap_group_dn": "CN=TI,DC=corp,DC=local", "fw_group": "administradores"}],
+            "device_bindings": [{"username": "maria", "mac": "AA-BB-CC-DD-EE-01", "group": "padrao", "hostname": "NB-MARIA"}],
+        },
+        headers=headers,
+    )
+    assert r_ldap.status_code == 200
+    st = client.get("/api/ztna", headers=headers).json()
+    assert st["ldap"]["has_bind_password"] is True
+    assert "NeverReturnedPassword!" not in str(st)
+
+    # Device posture verification
+    assert ztna.check_device_posture("maria", "aa:bb:cc:dd:ee:01") == "verified"
+    assert ztna.check_device_posture("maria", "aa:bb:cc:dd:ee:99") == "mismatch"
+    assert ztna.check_device_posture("outro", "aa:bb:cc:dd:ee:99") == "unrestricted"
+
+    # Save Selective SSL Bump config (CA already exists)
+    r_sb = client.put(
+        "/api/ssl-bump",
+        json={
+            "enabled": True,
+            "bump_categories": ["redes_sociais"],
+            "bump_domains": ["exemplo-inspec.com"],
+            "splice_bypass_domains": ["gov.br", "itau.com.br"],
+        },
+        headers=headers,
+    )
+    assert r_sb.status_code == 200
+
+    # Render full Squid config and verify ordering: splice bypass BEFORE bump, LDAP active, no NCSA clash
+    px_cfg = app.state.proxy.load_config()
+    px_cfg["transparent_mode"] = True
+    px_cfg["require_auth"] = True
+    rendered = app.state.proxy.render_squid_config(px_cfg)
+    assert "basic_ldap_auth" in rendered
+    assert "basic_ncsa_auth" not in rendered
+    assert "generate-host-certificates=on" in rendered
+    assert "http_access deny all" in rendered
+    assert rendered.index("ssl_bump splice sni_ssl_bypass") < rendered.index("ssl_bump bump sni_ssl_bump_targets")
+
+    # Public CA download endpoints (PEM + DER for GPO)
+    pem_dl = client.get("/api/ssl-bump/ca.crt", headers=headers)
+    der_dl = client.get("/api/ssl-bump/ca.cer", headers=headers)
+    assert pem_dl.status_code == 200 and b"BEGIN CERTIFICATE" in pem_dl.content
+    assert der_dl.status_code == 200 and len(der_dl.content) > 200
+    assert b"PRIVATE KEY" not in pem_dl.content
+
+    # Control Center & Prometheus metrics
+    cc = client.get("/api/control-center", headers=headers).json()
+    assert cc["ztna"]["ldap_enabled"] is True and cc["ztna"]["ssl_bump_enabled"] is True and cc["ztna"]["ca_ready"] is True
+    assert "ztna_sslbump" in cc["ngfw_layers"]
+
+    metrics = client.get("/metrics", headers=headers)
+    assert metrics.status_code == 200
+    assert "fw_ztna_ldap_enabled 1" in metrics.text
+    assert "fw_sslbump_enabled 1" in metrics.text
+    assert "fw_sslbump_ca_ready 1" in metrics.text
+
 

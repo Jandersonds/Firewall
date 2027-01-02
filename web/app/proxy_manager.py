@@ -211,6 +211,7 @@ class ProxyManager:
         self.vlans = vlans
         self.dhcp = dhcp_manager
         self.access_control: Optional[Any] = None
+        self.ztna: Optional[Any] = None
         self.squid_conf_file = squid_conf_file
         self.access_log_file = access_log_file
 
@@ -461,7 +462,30 @@ class ProxyManager:
         enabled_users = [u for u in users if u.get("enabled", True)]
 
         self._write_passwd_file(users)
-        if transparent_mode:
+        ztna_cfg: dict[str, Any] = {}
+        ztna_sys: dict[str, Any] = {}
+        if self.ztna is not None:
+            try:
+                ztna_cfg = self.ztna.load_config() or {}
+            except Exception:
+                ztna_cfg = {}
+        ldap_cfg = ztna_cfg.get("ldap") or {}
+        ssl_cfg = ztna_cfg.get("ssl_bump") or {}
+        ldap_active = bool(
+            require_auth
+            and ldap_cfg.get("enabled")
+            and (ldap_cfg.get("server_uri") or "").strip()
+            and (ldap_cfg.get("base_dn") or "").strip()
+        )
+        ssl_bump_requested = bool(transparent_mode and ssl_cfg.get("enabled"))
+        if self.ztna is not None and (ldap_active or ssl_bump_requested):
+            try:
+                ztna_sys = self.ztna.get_ca_and_system_info() or {}
+            except Exception:
+                ztna_sys = {}
+        ssl_bump_active = bool(ssl_bump_requested and ztna_sys.get("exists"))
+
+        if transparent_mode and not ssl_bump_active:
             self._ensure_sni_cert()
 
         # Resolve live client IP -> person/group identities (Portal sessions + MAC groups)
@@ -490,14 +514,49 @@ class ProxyManager:
             "",
             f"http_port 0.0.0.0:{port}",
         ]
+        ssl_bump_global_lines: list[str] = []
+        ssl_bump_acl_lines: list[str] = []
+        ssl_bump_extra_rules: list[str] = []
         if transparent_mode:
-            lines.extend(
-                [
-                    f"http_port 0.0.0.0:{t_http_port} intercept",
-                    f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump generate-host-certificates=off tls-cert={self.sni_cert_file}",
-                    "host_verify_strict off",
-                ]
-            )
+            if ssl_bump_active:
+                from .ztna_manager import DEFAULT_CA_DIR, DEFAULT_SSL_DB_DIR, render_selective_ssl_bump_directives
+
+                ca_pem = getattr(self.ztna, "ca_dir", DEFAULT_CA_DIR) / "fw-ca.pem"
+                ssl_db_dir = getattr(self.ztna, "ssl_db_dir", DEFAULT_SSL_DB_DIR)
+                mb = max(4, min(128, int(ssl_cfg.get("ssl_db_mb", 16))))
+                bypass_doms = list(ssl_cfg.get("splice_bypass_domains") or [])
+                bump_doms: list[str] = list(ssl_cfg.get("bump_domains") or [])
+                for bc in ssl_cfg.get("bump_categories") or []:
+                    bump_doms.extend((categories.get(bc) or {}).get("domains") or [])
+                bump_doms = list(dict.fromkeys(bump_doms))
+
+                bypass_path = self._write_domain_list_file("ssl_splice_bypass.txt", bypass_doms)
+                bump_path = self._write_domain_list_file("ssl_bump_targets.txt", bump_doms)
+                ssl_bump_global_lines, ssl_bump_acl_lines, ssl_bump_extra_rules = (
+                    render_selective_ssl_bump_directives(
+                        ssl_cfg,
+                        ca_pem_path=ca_pem,
+                        ssl_db_dir=ssl_db_dir,
+                        bypass_list_path=bypass_path,
+                        bump_list_path=bump_path,
+                    )
+                )
+                lines.extend(
+                    [
+                        f"http_port 0.0.0.0:{t_http_port} intercept",
+                        f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump generate-host-certificates=on dynamic_cert_mem_cache_size={mb}MB tls-cert={ca_pem}",
+                        "host_verify_strict off",
+                        *ssl_bump_global_lines,
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        f"http_port 0.0.0.0:{t_http_port} intercept",
+                        f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump generate-host-certificates=off tls-cert={self.sni_cert_file}",
+                        "host_verify_strict off",
+                    ]
+                )
         lines.extend(
             [
                 "visible_hostname fw-proxy",
@@ -535,6 +594,7 @@ class ProxyManager:
                     f"acl http_intercept localport {t_http_port}",
                     f"acl ssl_intercept localport {t_https_port}",
                     "acl step1 at_step SslBump1",
+                    *ssl_bump_acl_lines,
                 ]
             )
         lines.extend(
@@ -552,20 +612,33 @@ class ProxyManager:
             for ip in bypass_ips:
                 lines.append(f"acl bypass_hosts src {ip}")
 
-        # Auth helper (explicit proxy port 3128)
+        # Auth helper (explicit proxy port 3128): LDAP/AD ZTNA or local NCSA htpasswd
         ncsa_bin = _find_ncsa_auth_binary()
+        ldap_mapped_acls: list[dict[str, str]] = []
         if require_auth:
-            lines.extend(
-                [
-                    "",
-                    "# Autenticacao basica por login e senha (proxy explicito)",
-                    f"auth_param basic program {ncsa_bin} {self.passwd_file}",
-                    "auth_param basic children 5 startup=1 idle=1",
-                    f"auth_param basic realm {auth_realm}",
-                    "auth_param basic credentialsttl 2 hours",
-                    "acl authenticated proxy_auth REQUIRED",
-                ]
-            )
+            if ldap_active:
+                from .ztna_manager import DEFAULT_ZTNA_SECRET_DIR, render_ldap_auth_lines
+
+                sec_file = getattr(self.ztna, "secret_dir", DEFAULT_ZTNA_SECRET_DIR) / "ldap_bind.secret"
+                ldap_lines, ldap_mapped_acls = render_ldap_auth_lines(
+                    ldap_cfg,
+                    auth_realm=auth_realm,
+                    secret_file=sec_file,
+                    has_secret=bool(ztna_sys.get("has_ldap_secret", False)),
+                )
+                lines.extend(ldap_lines)
+            else:
+                lines.extend(
+                    [
+                        "",
+                        "# Autenticacao basica por login e senha (proxy explicito)",
+                        f"auth_param basic program {ncsa_bin} {self.passwd_file}",
+                        "auth_param basic children 5 startup=1 idle=1",
+                        f"auth_param basic realm {auth_realm}",
+                        "auth_param basic credentialsttl 2 hours",
+                        "acl authenticated proxy_auth REQUIRED",
+                    ]
+                )
 
         # Global allow/block domain lists
         global_allow_path = self._write_domain_list_file(
@@ -611,7 +684,7 @@ class ProxyManager:
             if not u_allow and not u_block:
                 continue
             trans_ips = ips_by_user.get(uname, []) if transparent_mode else []
-            need_explicit = require_auth
+            need_explicit = require_auth and not ldap_active
             need_transparent = bool(trans_ips)
             if not need_explicit and not need_transparent:
                 continue
@@ -647,19 +720,24 @@ class ProxyManager:
                         )
                         t_user_sni_blocks.append(f"ssl_bump terminate t_usr_{uid} sni_usr_{uid}_block")
 
-        # Per-group ACLs (explicit proxy_auth AND/OR transparent IP-based Portal/MAC groups)
+        # Per-group ACLs (explicit proxy_auth / LDAP ext_ldap_group_acl AND/OR transparent IP-based Portal/MAC groups)
         group_rule_blocks: list[str] = []
+        ldap_group_rule_blocks: list[str] = []
         t_group_http_blocks: list[str] = []
         t_group_sni_blocks: list[str] = []
         users_by_group: dict[str, list[str]] = {}
         for u in enabled_users:
             users_by_group.setdefault(u.get("group", "padrao"), []).append(u["username"])
+        ldap_acls_by_group: dict[str, list[str]] = {}
+        for m in ldap_mapped_acls:
+            ldap_acls_by_group.setdefault(m["fw_group"], []).append(m["acl_name"])
 
         for grp in groups:
             gname = grp["name"]
-            explicit_members = users_by_group.get(gname, []) if require_auth else []
+            explicit_members = users_by_group.get(gname, []) if (require_auth and not ldap_active) else []
+            ldap_acls_for_grp = ldap_acls_by_group.get(gname.lower(), []) if ldap_active else []
             trans_ips = ips_by_group.get(gname, []) if transparent_mode else []
-            if not explicit_members and not trans_ips:
+            if not explicit_members and not ldap_acls_for_grp and not trans_ips:
                 continue
 
             gid = _safe_acl_id(gname)
@@ -697,7 +775,7 @@ class ProxyManager:
                     g_sni_block_acl = f"sni_grp_{gid}_block"
                     lines.append(f'acl {g_sni_block_acl} ssl::server_name "{g_block_path}"')
 
-            # Explicit proxy rules for this group
+            # Explicit proxy rules for this group (local NCSA)
             if explicit_members:
                 group_rule_blocks.append(f"# Regras do grupo '{gname}' ({grp.get('policy')})")
                 if time_acl:
@@ -716,6 +794,25 @@ class ProxyManager:
                         if cid in cat_acls:
                             group_rule_blocks.append(f"http_access deny grp_{gid} {cat_acls[cid]}")
                     group_rule_blocks.append(f"http_access allow grp_{gid}")
+
+            # ZTNA LDAP/AD group-mapped rules
+            for lacl in ldap_acls_for_grp:
+                ldap_group_rule_blocks.append(f"# ZTNA LDAP grupo '{gname}' ({lacl})")
+                if time_acl:
+                    ldap_group_rule_blocks.append(f"http_access deny {lacl} !{time_acl}")
+                if grp.get("policy") == "deny_except_allowed":
+                    if g_allow_acl:
+                        ldap_group_rule_blocks.append(f"http_access allow {lacl} {g_allow_acl}")
+                    ldap_group_rule_blocks.append(f"http_access deny {lacl}")
+                else:
+                    if g_allow_acl:
+                        ldap_group_rule_blocks.append(f"http_access allow {lacl} {g_allow_acl}")
+                    if g_block_acl:
+                        ldap_group_rule_blocks.append(f"http_access deny {lacl} {g_block_acl}")
+                    for cid in grp.get("blocked_categories") or []:
+                        if cid in cat_acls:
+                            ldap_group_rule_blocks.append(f"http_access deny {lacl} {cat_acls[cid]}")
+                    ldap_group_rule_blocks.append(f"http_access allow {lacl}")
 
             # Transparent HTTP + HTTPS SNI rules for this group (zero client config!)
             if trans_ips:
@@ -809,6 +906,10 @@ class ProxyManager:
             lines.append("# Regras especificas por usuario (explicito)")
             lines.extend(user_rule_blocks)
 
+        if ldap_group_rule_blocks:
+            lines.append("")
+            lines.extend(ldap_group_rule_blocks)
+
         if group_rule_blocks:
             lines.append("")
             lines.extend(group_rule_blocks)
@@ -823,25 +924,46 @@ class ProxyManager:
                 lines.append(f"http_access deny {cat_acls[cid]}")
 
         if require_auth:
-            lines.append("http_access allow authenticated")
+            if ldap_active and bool(ldap_cfg.get("require_group_membership", False)) and ldap_mapped_acls:
+                lines.append("# ZTNA: bloqueia usuarios AD/LDAP fora dos grupos mapeados")
+                lines.append("http_access deny all")
+            else:
+                lines.append("http_access allow authenticated")
         else:
             lines.append("http_access allow localnet")
 
         lines.append("http_access deny all")
 
-        # Assemble HTTPS SNI Peek-and-Splice chain (NO client certificate required!)
+        # Assemble HTTPS SNI Peek-and-Splice (default) or Selective SSL Bump (CA interna/GPO)
         if transparent_mode:
-            lines.extend(
-                [
-                    "",
-                    "# Inspecao HTTPS transparente por SNI (Peek & Splice — sem certificado nos clientes)",
-                    "ssl_bump peek step1",
-                ]
-            )
+            if ssl_bump_active:
+                lines.extend(
+                    [
+                        "",
+                        "# SSL Bump Seletivo (CA interna via GPO — bancos/gov/updates permanecem em splice)",
+                        "ssl_bump peek step1",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "",
+                        "# Inspecao HTTPS transparente por SNI (Peek & Splice — sem certificado nos clientes)",
+                        "ssl_bump peek step1",
+                    ]
+                )
             if bypass_ips:
                 lines.append("ssl_bump splice bypass_hosts")
             if global_allow_path:
                 lines.append("ssl_bump splice sni_global_allowed")
+            # Emit selective splice bypass before bump targets (never decrypt banking/gov/pinned apps)
+            cert_error_rule = ""
+            if ssl_bump_active:
+                for srule in ssl_bump_extra_rules:
+                    if srule.startswith("ssl_bump splice "):
+                        lines.append(srule)
+                    elif srule.startswith("sslproxy_cert_error "):
+                        cert_error_rule = srule
             if t_user_sni_blocks:
                 lines.append("# Excecoes por pessoa (HTTPS SNI)")
                 lines.extend(t_user_sni_blocks)
@@ -853,7 +975,13 @@ class ProxyManager:
             for cid in cfg.get("global_blocked_categories") or []:
                 if cid in cat_sni_acls:
                     lines.append(f"ssl_bump terminate {cat_sni_acls[cid]}")
+            if ssl_bump_active:
+                for srule in ssl_bump_extra_rules:
+                    if srule.startswith("ssl_bump bump "):
+                        lines.append(srule)
             lines.append("ssl_bump splice all")
+            if cert_error_rule:
+                lines.append(cert_error_rule)
 
         lines.append("")
         return "\n".join(lines)
@@ -1118,10 +1246,14 @@ class ProxyManager:
             return {"notes": notes, "firewall_commands": fw_cmds}
 
         content = self.render_squid_config(cfg, identities=identities)
+        ssl_bump_on = bool(cfg.get("transparent_mode") and "sslcrtd_program " in content)
         eng = getattr(self.firewall, "engine_client", None)
         if eng is not None:
             try:
-                eng.call("write_squid_config", {"content": content, "validate_syntax": True})
+                eng.call(
+                    "write_squid_config",
+                    {"content": content, "validate_syntax": True, "ensure_ssl_db": ssl_bump_on},
+                )
                 notes.append("squid.conf validado e gravado via fw-engine.")
             except Exception as exc:
                 raise ProxyError(f"Falha ao gravar/validar squid.conf via fw-engine: {exc}") from exc

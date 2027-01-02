@@ -181,6 +181,16 @@ FIREWALL_PACKAGES: list[dict[str, Any]] = [
         "requires_sse42": False,
         "optional_repo": False,
     },
+    {
+        "name": "ldap-utils",
+        "aliases": [],
+        "label": "LDAP / AD Utils (ZTNA)",
+        "category": "Proxy & Web",
+        "description": "Utilitários ldapsearch para testar e validar integração ZTNA com LDAP / Active Directory.",
+        "essential": False,
+        "requires_sse42": False,
+        "optional_repo": False,
+    },
     # VPN WireGuard
     {
         "name": "wireguard-tools",

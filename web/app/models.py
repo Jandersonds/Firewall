@@ -1654,3 +1654,100 @@ class NdpiScanRequest(BaseModel):
     interface: str = Field(default="", max_length=15)
     duration_sec: int = Field(default=5, ge=2, le=20)
 
+
+# --- v8.0 Pilar 6: ZTNA (LDAP / Active Directory) & Selective SSL Bump ---
+
+
+class ZtnaGroupMapping(BaseModel):
+    ldap_group_dn: str = Field(..., min_length=3, max_length=256)
+    fw_group: str = Field(..., min_length=2, max_length=32)
+
+    @field_validator("fw_group")
+    @classmethod
+    def check_fw_group(cls, v: str) -> str:
+        s = (v or "").strip().lower()
+        if not PROXY_GROUP_RE.match(s):
+            raise ValueError(f"Grupo FW inválido: '{v}'")
+        return s
+
+
+class ZtnaDeviceBinding(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    mac: str
+    hostname: str = Field(default="", max_length=64)
+    group: str = Field(default="padrao", max_length=32)
+    enabled: bool = True
+    note: str = Field(default="", max_length=80)
+
+    @field_validator("mac")
+    @classmethod
+    def check_mac(cls, v: str) -> str:
+        cleaned = (v or "").strip().lower().replace("-", ":")
+        if not MAC_RE.match(cleaned):
+            raise ValueError(f"MAC inválido: '{v}'")
+        return cleaned
+
+
+class ZtnaLdapUpdate(BaseModel):
+    enabled: bool = False
+    server_uri: str = Field(default="", max_length=200)
+    base_dn: str = Field(default="", max_length=256)
+    bind_dn: str = Field(default="", max_length=256)
+    bind_password: Optional[str] = Field(default=None, max_length=256)
+    clear_bind_password: bool = False
+    user_attr: str = Field(default="sAMAccountName", max_length=48)
+    user_filter: str = Field(default="(&(objectClass=person)(sAMAccountName=%s))", max_length=200)
+    group_attr: str = Field(default="memberOf", max_length=48)
+    starttls: bool = False
+    verify_tls: bool = True
+    require_group_membership: bool = False
+    group_mappings: list[ZtnaGroupMapping] = Field(default_factory=list, max_length=64)
+    device_bindings: list[ZtnaDeviceBinding] = Field(default_factory=list, max_length=500)
+
+
+class ZtnaLdapTestRequest(BaseModel):
+    server_uri: Optional[str] = Field(default=None, max_length=200)
+    base_dn: Optional[str] = Field(default=None, max_length=256)
+    bind_dn: Optional[str] = Field(default=None, max_length=256)
+    user_filter: Optional[str] = Field(default=None, max_length=200)
+    starttls: Optional[bool] = None
+    verify_tls: Optional[bool] = None
+    test_username: str = Field(default="", max_length=64)
+
+
+class SslBumpUpdate(BaseModel):
+    enabled: bool = False
+    ca_cn: str = Field(default="FW Internal Inspection CA", min_length=2, max_length=64)
+    ca_org: str = Field(default="FW Appliance", min_length=2, max_length=64)
+    ca_days: int = Field(default=3650, ge=30, le=7300)
+    bump_categories: list[str] = Field(default_factory=list, max_length=32)
+    bump_domains: list[str] = Field(default_factory=list, max_length=200)
+    splice_bypass_domains: list[str] = Field(default_factory=list, max_length=200)
+    sslproxy_cert_error_deny: bool = True
+    ssl_db_mb: int = Field(default=16, ge=4, le=128)
+
+    @field_validator("bump_domains", "splice_bypass_domains")
+    @classmethod
+    def check_domains(cls, values: list[str]) -> list[str]:
+        return normalize_domain_list(values)
+
+    @field_validator("bump_categories")
+    @classmethod
+    def check_cats(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for c in values:
+            s = (c or "").strip().lower()
+            if not s:
+                continue
+            if not PROXY_CAT_RE.match(s):
+                raise ValueError(f"Categoria inválida: '{c}'")
+            out.append(s)
+        return list(dict.fromkeys(out))
+
+
+class SslCaGenerateRequest(BaseModel):
+    common_name: str = Field(default="FW Internal Inspection CA", min_length=2, max_length=64)
+    organization: str = Field(default="FW Appliance", min_length=2, max_length=64)
+    days: int = Field(default=3650, ge=30, le=7300)
+    force: bool = False
+

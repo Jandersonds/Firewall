@@ -38,6 +38,13 @@ from .models import PacketCaptureRequest, StaticRouteCreate
 from .traffic_monitor import parse_proc_net_dev
 from .ndpi_manager import _run_ndpi_scan_direct
 from .soar_engine import SoarEngine
+from .ztna_manager import (
+    generate_internal_ca_direct,
+    get_ca_info_direct,
+    init_ssl_db_direct,
+    test_ldap_connection_direct,
+    write_ldap_secret_direct,
+)
 from .xdp_manager import (
     XDP_PROG_PIN,
     apply_xdp_direct,
@@ -604,6 +611,11 @@ class EngineDaemon:
             "soar_clear_incidents": self._h_soar_clear_incidents,
             "soar_simulate": self._h_soar_simulate,
             "ndpi_scan": self._h_ndpi_scan,
+            "write_ztna_ldap_secret": self._h_write_ztna_ldap_secret,
+            "ztna_ldap_test": self._h_ztna_ldap_test,
+            "ssl_ca_generate": self._h_ssl_ca_generate,
+            "ssl_ca_info": self._h_ssl_ca_info,
+            "init_ssl_db": self._h_init_ssl_db,
             "get_telemetry_snapshot": self._h_telemetry_snapshot,
             "get_telemetry_history": self._h_telemetry_history,
             "reset_traffic_history": self._h_reset_traffic_history,
@@ -912,6 +924,8 @@ class EngineDaemon:
 
     def _h_write_squid_config(self, p: Any, actor: str) -> dict[str, Any]:
         SQUID_CONF.parent.mkdir(parents=True, exist_ok=True)
+        if p.ensure_ssl_db:
+            init_ssl_db_direct()
         SQUID_CONF.write_text(p.content, encoding="utf-8")
         if p.validate_syntax:
             res = self._run(["squid", "-k", "parse", "-f", str(SQUID_CONF)], timeout=15)
@@ -1237,6 +1251,42 @@ class EngineDaemon:
     def _h_ndpi_scan(self, p: Any, actor: str) -> dict[str, Any]:
         res = _run_ndpi_scan_direct(str(p.interface), int(p.duration_sec))
         self._audit(actor, "ndpi_scan", f"iface={p.interface} ok={res.get('ok')} flows={res.get('total_flows', 0)}")
+        return res
+
+    def _h_write_ztna_ldap_secret(self, p: Any, actor: str) -> dict[str, Any]:
+        res = write_ldap_secret_direct(str(p.password))
+        self._audit(actor, "write_ztna_ldap_secret", f"has_secret={res.get('has_secret', False)}")
+        return res
+
+    def _h_ztna_ldap_test(self, p: Any, actor: str) -> dict[str, Any]:
+        res = test_ldap_connection_direct(
+            server_uri=str(p.server_uri),
+            base_dn=str(p.base_dn),
+            bind_dn=str(p.bind_dn),
+            user_filter=str(p.user_filter),
+            starttls=bool(p.starttls),
+            verify_tls=bool(p.verify_tls),
+            test_username=str(p.test_username),
+        )
+        self._audit(actor, "ztna_ldap_test", f"uri={p.server_uri} ok={res.get('ok')}")
+        return res
+
+    def _h_ssl_ca_generate(self, p: Any, actor: str) -> dict[str, Any]:
+        res = generate_internal_ca_direct(
+            common_name=str(p.common_name),
+            organization=str(p.organization),
+            days=int(p.days),
+            force=bool(p.force),
+        )
+        self._audit(actor, "ssl_ca_generate", f"cn={p.common_name} generated={res.get('generated', False)}")
+        return res
+
+    def _h_ssl_ca_info(self, _p: Any, _actor: str) -> dict[str, Any]:
+        return get_ca_info_direct()
+
+    def _h_init_ssl_db(self, p: Any, actor: str) -> dict[str, Any]:
+        res = init_ssl_db_direct(size_mb=int(p.size_mb))
+        self._audit(actor, "init_ssl_db", f"ok={res.get('ok')} size_mb={p.size_mb}")
         return res
 
     def _h_telemetry_snapshot(self, p: Any, _actor: str) -> dict[str, Any]:

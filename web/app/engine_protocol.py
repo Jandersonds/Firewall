@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 MAX_RPC_MESSAGE_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap per NDJSON frame
 DEFAULT_ENGINE_SOCKET = "/run/fw/engine.sock"
 
-# Immutable allowlist of the exact 34 packages catalogued in packages_manager.py.
+# Immutable allowlist of the exact 35 packages catalogued in packages_manager.py.
 # Independently enforced inside fw-engine so a compromised fw-web can never pass
 # arbitrary package names or apt-get flags.
 ALLOWED_PACKAGES: frozenset[str] = frozenset({
@@ -31,6 +31,7 @@ ALLOWED_PACKAGES: frozenset[str] = frozenset({
     "dnsmasq",
     "squid-openssl",
     "apache2-utils",
+    "ldap-utils",
     "wireguard-tools",
     "qrencode",
     "suricata",
@@ -97,6 +98,7 @@ ALLOWED_NFT_SETS: frozenset[str] = frozenset({
     "crowdsec_ban_v6",
     "quarantine_v4",
     "ndpi_blocked_v4",
+    "ztna_authorized_v4",
     "net_objects_v4",
     "fw_syn_in",
     "fw_icmp_in",
@@ -654,6 +656,69 @@ class NdpiScanParams(StrictModel):
         return v
 
 
+# --- ZTNA (LDAP/AD) & Selective SSL Bump (Pilar 6) ---
+
+_LDAP_URI_RPC_RE = re.compile(r"^ldaps?://[a-zA-Z0-9._-]+(:\d{1,5})?$")
+_CN_RPC_RE = re.compile(r"^[a-zA-Z0-9 .,_()/-]{2,64}$")
+
+
+class WriteZtnaLdapSecretParams(StrictModel):
+    password: str = Field(default="", max_length=256)
+
+
+class ZtnaLdapTestParams(StrictModel):
+    server_uri: str = Field(min_length=7, max_length=200)
+    base_dn: str = Field(min_length=3, max_length=256)
+    bind_dn: str = Field(default="", max_length=256)
+    user_filter: str = Field(default="(&(objectClass=person)(sAMAccountName=%s))", max_length=200)
+    starttls: bool = False
+    verify_tls: bool = True
+    test_username: str = Field(default="", max_length=64)
+
+    @field_validator("server_uri")
+    @classmethod
+    def _chk_uri(cls, v: str) -> str:
+        s = (v or "").strip()
+        if not _LDAP_URI_RPC_RE.match(s):
+            raise ValueError(f"URI LDAP inválida: {v!r}")
+        return s
+
+    @field_validator("base_dn", "bind_dn")
+    @classmethod
+    def _chk_dn(cls, v: str) -> str:
+        s = (v or "").strip()
+        if s and (s.startswith("-") or "\n" in s or "\r" in s or "\x00" in s):
+            raise ValueError(f"DN LDAP inválido: {v!r}")
+        return s
+
+    @field_validator("test_username")
+    @classmethod
+    def _chk_tu(cls, v: str) -> str:
+        s = (v or "").strip()
+        if s and (not _ACTOR_RE.match(s) or s.startswith("-")):
+            raise ValueError(f"Usuário LDAP inválido: {v!r}")
+        return s
+
+
+class SslCaGenerateParams(StrictModel):
+    common_name: str = Field(default="FW Internal Inspection CA", min_length=2, max_length=64)
+    organization: str = Field(default="FW Appliance", min_length=2, max_length=64)
+    days: int = Field(default=3650, ge=30, le=7300)
+    force: bool = False
+
+    @field_validator("common_name", "organization")
+    @classmethod
+    def _chk_cn(cls, v: str) -> str:
+        s = (v or "").strip()
+        if not _CN_RPC_RE.match(s):
+            raise ValueError(f"Campo X.509 inválido: {v!r}")
+        return s
+
+
+class InitSslDbParams(StrictModel):
+    size_mb: int = Field(default=16, ge=4, le=128)
+
+
 # --- Telemetry Ring-Buffer ---
 
 class TelemetrySnapshotParams(StrictModel):
@@ -724,6 +789,11 @@ ACTION_SCHEMAS: dict[str, type[StrictModel]] = {
     "soar_clear_incidents": EmptyParams,
     "soar_simulate": SoarSimulateParams,
     "ndpi_scan": NdpiScanParams,
+    "write_ztna_ldap_secret": WriteZtnaLdapSecretParams,
+    "ztna_ldap_test": ZtnaLdapTestParams,
+    "ssl_ca_generate": SslCaGenerateParams,
+    "ssl_ca_info": EmptyParams,
+    "init_ssl_db": InitSslDbParams,
     "get_telemetry_snapshot": TelemetrySnapshotParams,
     "get_telemetry_history": TelemetryHistoryParams,
     "reset_traffic_history": EmptyParams,

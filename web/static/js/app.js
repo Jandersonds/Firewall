@@ -4412,6 +4412,8 @@
       { label: "Ação: Gerenciar CrowdSec & Bouncer", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("crowdsec"); } },
       { label: "Ação: Explorar Logs Forenses Zeek", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("zeek"); } },
       { label: "Ação: Configurar SIEM (Graylog / Wazuh)", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("siem"); } },
+      { label: "Ação: Configurar ZTNA (LDAP / Active Directory)", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("ztna"); } },
+      { label: "Ação: Configurar SSL Bump Seletivo & CA GPO", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("sslbump"); } },
       { label: "Ação: Ver / Instalar Pacotes do Firewall", hint: "Sistema", run: () => switchView("packages") },
       { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
     );
@@ -6235,11 +6237,11 @@
   // --- FW v7.0: NGFW 4-Layer Architecture (App-ID L7, DNSBL, CrowdSec, Zeek, SIEM) ---
 
   function switchNgfwTab(tab) {
-    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi"].includes(tab) ? tab : "l7";
+    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi", "ztna", "sslbump"].includes(tab) ? tab : "l7";
     document.querySelectorAll("#ngfw-tabs .ids-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.ngfwTab === state.ngfwTab);
     });
-    ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi"].forEach((t) => {
+    ["l7", "crowdsec", "zeek", "siem", "xdp", "soar", "ndpi", "ztna", "sslbump"].forEach((t) => {
       const pane = $(`ngfw-pane-${t}`);
       if (pane) pane.classList.toggle("hidden", t !== state.ngfwTab);
     });
@@ -6247,6 +6249,7 @@
     if (state.ngfwTab === "xdp") loadXdpStatus();
     if (state.ngfwTab === "soar") loadSoarStatus();
     if (state.ngfwTab === "ndpi") loadNdpiStatus();
+    if (state.ngfwTab === "ztna" || state.ngfwTab === "sslbump") loadZtnaStatus();
   }
 
   function renderNgfwLayersBar(data) {
@@ -7202,6 +7205,231 @@
     });
   }
 
+  // --- FW v8.0 Pilar 6: ZTNA (LDAP/AD) & Selective SSL Bump (CA/GPO) ---
+
+  function renderZtnaPanes(data) {
+    if (!data) return;
+    const ldap = data.ldap || {};
+    const sb = data.ssl_bump || {};
+    const ca = data.ca || {};
+    const sys = data.system || {};
+    const gpo = data.gpo || {};
+
+    // ZTNA KPIs
+    if ($("ztna-kpi-state")) $("ztna-kpi-state").textContent = ldap.enabled ? "ATIVO" : "INATIVO";
+    if ($("ztna-kpi-secret")) {
+      $("ztna-kpi-secret").textContent = ldap.has_bind_password ? "Senha salva (root:proxy -W)" : "Sem senha de bind";
+    }
+    if ($("ztna-kpi-mappings")) $("ztna-kpi-mappings").textContent = String((ldap.group_mappings || []).length);
+    if ($("ztna-kpi-bindings")) $("ztna-kpi-bindings").textContent = String((ldap.device_bindings || []).length);
+    const helperOk = (sys.basic_ldap_auth_available ? 1 : 0) + (sys.ext_ldap_group_acl_available ? 1 : 0);
+    if ($("ztna-kpi-helpers")) $("ztna-kpi-helpers").textContent = `${helperOk}/2`;
+    if ($("ztna-kpi-ldaputils")) {
+      $("ztna-kpi-ldaputils").textContent = sys.ldap_utils_installed ? "ldap-utils instalado" : "Instale ldap-utils";
+    }
+
+    // ZTNA Form
+    if ($("ztna-ldap-enabled")) $("ztna-ldap-enabled").checked = Boolean(ldap.enabled);
+    if ($("ztna-ldap-starttls")) $("ztna-ldap-starttls").checked = Boolean(ldap.starttls);
+    if ($("ztna-ldap-verify-tls")) $("ztna-ldap-verify-tls").checked = ldap.verify_tls !== false;
+    if ($("ztna-ldap-require-grp")) $("ztna-ldap-require-grp").checked = Boolean(ldap.require_group_membership);
+    if ($("ztna-ldap-uri")) $("ztna-ldap-uri").value = ldap.server_uri || "";
+    if ($("ztna-ldap-base-dn")) $("ztna-ldap-base-dn").value = ldap.base_dn || "";
+    if ($("ztna-ldap-bind-dn")) $("ztna-ldap-bind-dn").value = ldap.bind_dn || "";
+    if ($("ztna-ldap-user-attr")) $("ztna-ldap-user-attr").value = ldap.user_attr || "sAMAccountName";
+    if ($("ztna-ldap-group-attr")) $("ztna-ldap-group-attr").value = ldap.group_attr || "memberOf";
+    if ($("ztna-ldap-user-filter")) $("ztna-ldap-user-filter").value = ldap.user_filter || "(&(objectClass=person)(sAMAccountName=%s))";
+    if ($("ztna-ldap-mappings")) {
+      $("ztna-ldap-mappings").value = (ldap.group_mappings || [])
+        .map((m) => `${m.ldap_group_dn}|${m.fw_group}`)
+        .join("\n");
+    }
+    const bindings = ldap.device_bindings || [];
+    if ($("ztna-device-bindings")) {
+      $("ztna-device-bindings").value = bindings
+        .map((b) => [b.username, b.mac, b.group || "padrao", b.hostname || ""].join(","))
+        .join("\n");
+    }
+    const bTbody = $("ztna-bindings-tbody");
+    if (bTbody) {
+      bTbody.innerHTML = bindings.length
+        ? bindings
+            .map(
+              (b) =>
+                `<tr><td class="mono">${escapeHtml(b.username)}</td><td class="mono">${escapeHtml(b.mac)}</td><td>${escapeHtml(b.group || "padrao")}</td><td>${escapeHtml(b.hostname || "—")}</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-cell">Nenhum vínculo de postura cadastrado.</td></tr>`;
+    }
+
+    // SSL Bump KPIs & CA details
+    if ($("sslbump-kpi-state")) $("sslbump-kpi-state").textContent = sb.enabled ? "ATIVO" : "OFF (SNI)";
+    if ($("sslbump-kpi-ca")) $("sslbump-kpi-ca").textContent = ca.exists ? "PRONTA" : "AUSENTE";
+    if ($("sslbump-kpi-expiry")) $("sslbump-kpi-expiry").textContent = ca.not_after || "Gere a CA interna";
+    if ($("sslbump-kpi-db")) $("sslbump-kpi-db").textContent = sys.ssl_db_initialized ? "INICIALIZADO" : "PENDENTE";
+    if ($("sslbump-kpi-certgen")) {
+      $("sslbump-kpi-certgen").textContent = sys.certgen_available ? "security_file_certgen OK" : "Helper ausente";
+    }
+    if ($("sslbump-kpi-bypass")) $("sslbump-kpi-bypass").textContent = String((sb.splice_bypass_domains || []).length);
+
+    if ($("sslbump-ca-cn")) $("sslbump-ca-cn").value = sb.ca_cn || "FW Internal Inspection CA";
+    if ($("sslbump-ca-org")) $("sslbump-ca-org").value = sb.ca_org || "FW Appliance";
+    if ($("sslbump-ca-days")) $("sslbump-ca-days").value = String(sb.ca_days || 3650);
+    if ($("sslbump-ca-fp")) $("sslbump-ca-fp").textContent = ca.sha256_fingerprint || "CA ainda não gerada.";
+    if ($("sslbump-gpo-path")) $("sslbump-gpo-path").textContent = gpo.gpo_path || "—";
+    if ($("sslbump-gpo-ps")) {
+      $("sslbump-gpo-ps").textContent =
+        `# Windows (PowerShell Admin / GPO):\n${gpo.powershell_install || ""}\n\n# Linux (Debian / Ubuntu):\n${gpo.linux_install || ""}`;
+    }
+
+    if ($("sslbump-enabled")) $("sslbump-enabled").checked = Boolean(sb.enabled);
+    if ($("sslbump-cert-error-deny")) $("sslbump-cert-error-deny").checked = sb.sslproxy_cert_error_deny !== false;
+    if ($("sslbump-db-mb")) $("sslbump-db-mb").value = String(sb.ssl_db_mb || 16);
+    if ($("sslbump-bump-cats")) $("sslbump-bump-cats").value = (sb.bump_categories || []).join(",");
+    if ($("sslbump-bump-domains")) $("sslbump-bump-domains").value = (sb.bump_domains || []).join("\n");
+    if ($("sslbump-bypass-domains")) $("sslbump-bypass-domains").value = (sb.splice_bypass_domains || []).join("\n");
+  }
+
+  async function loadZtnaStatus() {
+    try {
+      const data = await api("/api/ztna");
+      renderZtnaPanes(data);
+    } catch (err) {
+      toast(err.message || "Falha ao carregar ZTNA / SSL Bump.", "error");
+    }
+  }
+
+  function bindZtnaEvents() {
+    $("ztna-ldap-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const mappings = ($("ztna-ldap-mappings")?.value || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const [dn, fwg] = line.split("|").map((s) => (s || "").trim());
+            return { ldap_group_dn: dn, fw_group: fwg || "padrao" };
+          })
+          .filter((m) => m.ldap_group_dn && m.fw_group);
+
+        const device_bindings = ($("ztna-device-bindings")?.value || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const [username, mac, group, hostname] = line.split(",").map((s) => (s || "").trim());
+            return { username, mac, group: group || "padrao", hostname: hostname || "", enabled: true };
+          })
+          .filter((b) => b.username && b.mac);
+
+        const pw = $("ztna-ldap-bind-pw")?.value || "";
+        const body = {
+          enabled: Boolean($("ztna-ldap-enabled")?.checked),
+          server_uri: ($("ztna-ldap-uri")?.value || "").trim(),
+          base_dn: ($("ztna-ldap-base-dn")?.value || "").trim(),
+          bind_dn: ($("ztna-ldap-bind-dn")?.value || "").trim(),
+          bind_password: pw ? pw : null,
+          user_attr: ($("ztna-ldap-user-attr")?.value || "sAMAccountName").trim(),
+          group_attr: ($("ztna-ldap-group-attr")?.value || "memberOf").trim(),
+          user_filter: ($("ztna-ldap-user-filter")?.value || "(&(objectClass=person)(sAMAccountName=%s))").trim(),
+          starttls: Boolean($("ztna-ldap-starttls")?.checked),
+          verify_tls: Boolean($("ztna-ldap-verify-tls")?.checked),
+          require_group_membership: Boolean($("ztna-ldap-require-grp")?.checked),
+          group_mappings: mappings,
+          device_bindings,
+        };
+        const res = await api("/api/ztna/ldap", { method: "PUT", body: JSON.stringify(body) });
+        if ($("ztna-ldap-bind-pw")) $("ztna-ldap-bind-pw").value = "";
+        renderZtnaPanes(res.status);
+        toast("Configuração ZTNA LDAP/AD salva!", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao salvar configuração ZTNA LDAP.", "error");
+      }
+    });
+
+    $("btn-ztna-ldap-test")?.addEventListener("click", async () => {
+      const box = $("ztna-ldap-test-result");
+      try {
+        const res = await api("/api/ztna/ldap/test", {
+          method: "POST",
+          body: JSON.stringify({
+            server_uri: ($("ztna-ldap-uri")?.value || "").trim() || null,
+            base_dn: ($("ztna-ldap-base-dn")?.value || "").trim() || null,
+            bind_dn: ($("ztna-ldap-bind-dn")?.value || "").trim() || null,
+            user_filter: ($("ztna-ldap-user-filter")?.value || "").trim() || null,
+            starttls: Boolean($("ztna-ldap-starttls")?.checked),
+            verify_tls: Boolean($("ztna-ldap-verify-tls")?.checked),
+            test_username: ($("ztna-ldap-test-user")?.value || "").trim(),
+          }),
+        });
+        if (box) {
+          box.classList.remove("hidden");
+          box.innerHTML = `<div><strong>${res.ok ? "OK:" : "Falha:"}</strong> ${escapeHtml(res.message || "")}${res.sample_dn ? `<br/><code>${escapeHtml(res.sample_dn)}</code>` : ""}</div>`;
+        }
+        toast(res.message || "Teste LDAP concluído.", res.ok ? "success" : "error");
+      } catch (err) {
+        toast(err.message || "Erro no teste LDAP.", "error");
+      }
+    });
+
+    $("sslbump-ca-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/ssl-bump/ca/generate", {
+          method: "POST",
+          body: JSON.stringify({
+            common_name: ($("sslbump-ca-cn")?.value || "FW Internal Inspection CA").trim(),
+            organization: ($("sslbump-ca-org")?.value || "FW Appliance").trim(),
+            days: Number($("sslbump-ca-days")?.value || 3650),
+            force: Boolean($("sslbump-ca-force")?.checked),
+          }),
+        });
+        if ($("sslbump-ca-force")) $("sslbump-ca-force").checked = false;
+        renderZtnaPanes(res.status);
+        toast("CA interna gerada e ssl_db inicializado!", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao gerar CA interna.", "error");
+      }
+    });
+
+    $("sslbump-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const bump_categories = ($("sslbump-bump-cats")?.value || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const bump_domains = ($("sslbump-bump-domains")?.value || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const splice_bypass_domains = ($("sslbump-bypass-domains")?.value || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const res = await api("/api/ssl-bump", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: Boolean($("sslbump-enabled")?.checked),
+            ca_cn: ($("sslbump-ca-cn")?.value || "FW Internal Inspection CA").trim(),
+            ca_org: ($("sslbump-ca-org")?.value || "FW Appliance").trim(),
+            ca_days: Number($("sslbump-ca-days")?.value || 3650),
+            bump_categories,
+            bump_domains,
+            splice_bypass_domains,
+            sslproxy_cert_error_deny: Boolean($("sslbump-cert-error-deny")?.checked),
+            ssl_db_mb: Number($("sslbump-db-mb")?.value || 16),
+          }),
+        });
+        renderZtnaPanes(res.status);
+        toast("Política SSL Bump seletiva salva!", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao salvar política SSL Bump.", "error");
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
@@ -7212,6 +7440,7 @@
     bindXdpEvents();
     bindSoarEvents();
     bindNdpiEvents();
+    bindZtnaEvents();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

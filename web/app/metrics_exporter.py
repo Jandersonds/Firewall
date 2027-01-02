@@ -230,4 +230,25 @@ def render_prometheus_metrics(snapshot: dict[str, Any], engine_up: bool = True) 
             f"fw_ndpi_detected_protocols {int(ndpi.get('detected_count') or 0)}",
         ])
 
+    # ZTNA (LDAP/AD) & Selective SSL Bump metrics (Pilar 6)
+    ztna = snapshot.get("ztna") or {}
+    if ztna:
+        lines.extend([
+            "# HELP fw_ztna_ldap_enabled Whether LDAP/Active Directory authentication is enabled (1=on, 0=off).",
+            "# TYPE fw_ztna_ldap_enabled gauge",
+            f"fw_ztna_ldap_enabled {1 if ztna.get('ldap_enabled') else 0}",
+            "# HELP fw_ztna_group_mappings Configured LDAP group to FW group mappings.",
+            "# TYPE fw_ztna_group_mappings gauge",
+            f"fw_ztna_group_mappings {int(ztna.get('group_mappings_count') or 0)}",
+            "# HELP fw_ztna_device_bindings Configured ZTNA user-to-MAC device posture bindings.",
+            "# TYPE fw_ztna_device_bindings gauge",
+            f"fw_ztna_device_bindings {int(ztna.get('device_bindings_count') or 0)}",
+            "# HELP fw_sslbump_enabled Whether selective SSL Bump decryption is enabled (1=on, 0=off).",
+            "# TYPE fw_sslbump_enabled gauge",
+            f"fw_sslbump_enabled {1 if ztna.get('ssl_bump_enabled') else 0}",
+            "# HELP fw_sslbump_ca_ready Whether the internal inspection Root CA certificate is generated (1=yes, 0=no).",
+            "# TYPE fw_sslbump_ca_ready gauge",
+            f"fw_sslbump_ca_ready {1 if ztna.get('ca_ready') else 0}",
+        ])
+
     return "\n".join(lines) + "\n"
