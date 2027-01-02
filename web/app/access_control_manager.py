@@ -161,8 +161,9 @@ class AccessControlManager:
                         self.sync_firewall(cfg)
                     except IptablesError:
                         pass
-                self._notify_proxy_identities()
-            return removed
+        if removed > 0:
+            self._notify_proxy_identities()
+        return removed
 
     def _notify_proxy_identities(self) -> None:
         """Hot-reload Transparent HTTP/HTTPS SNI ACLs & NAT rules if Transparent Proxy is enabled."""
@@ -901,7 +902,6 @@ class AccessControlManager:
 
             dns_notes = self._apply_dns_filter(cfg)
             fw_cmds = self.sync_firewall(cfg)
-            self._notify_proxy_identities()
             notes = list(dns_notes)
             if req.enabled:
                 notes.append(
@@ -915,14 +915,15 @@ class AccessControlManager:
                 "access_control_update",
                 f"enabled={req.enabled} mode={req.mode} dns_filter={req.dns_filter_enabled} force_dns={req.force_dns_redirect}",
             )
-            return {"saved": True, "notes": notes, "firewall_commands": fw_cmds, "status": self.get_status()}
+        self._notify_proxy_identities()
+        return {"saved": True, "notes": notes, "firewall_commands": fw_cmds, "status": self.get_status()}
 
     def upsert_allowed_mac(self, req: AllowedMacCreate, actor: str) -> dict[str, Any]:
+        group_names = {g["name"] for g in (self.proxy.load_config().get("groups") or [])}
         with self._lock:
             cfg = self.load_config()
             macs = cfg.get("allowed_macs") or []
             existing = next((m for m in macs if m["mac"] == req.mac), None)
-            group_names = {g["name"] for g in (self.proxy.load_config().get("groups") or [])}
             group = req.group or (existing.get("group") if existing else "padrao") or "padrao"
             if group_names and group not in group_names:
                 raise AccessControlError(f"Grupo de regras '{group}' não existe no Proxy.")
@@ -942,13 +943,13 @@ class AccessControlManager:
             self.save_config(cfg)
 
             fw_cmds = self.sync_firewall(cfg) if cfg.get("enabled") else []
-            self._notify_proxy_identities()
             self.firewall.log_audit(
                 actor,
                 "access_control_allow_mac",
                 f"MAC {req.mac} ({record['label'] or 'sem nome'}, grupo={group}) ativo={req.enabled}",
             )
-            return {"mac": record, "firewall_commands": fw_cmds, "status": self.get_status()}
+        self._notify_proxy_identities()
+        return {"mac": record, "firewall_commands": fw_cmds, "status": self.get_status()}
 
     def delete_allowed_mac(self, mac: str, actor: str) -> dict[str, Any]:
         cleaned = mac.strip().lower().replace("-", ":")
@@ -962,9 +963,9 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
-            self._notify_proxy_identities()
             self.firewall.log_audit(actor, "access_control_remove_mac", f"MAC removido: {cleaned}")
-            return {"deleted": cleaned, "status": self.get_status()}
+        self._notify_proxy_identities()
+        return {"deleted": cleaned, "status": self.get_status()}
 
     def disconnect_session(self, ip: str, actor: str) -> dict[str, Any]:
         cleaned = ip.strip()
@@ -978,9 +979,9 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
-            self._notify_proxy_identities()
             self.firewall.log_audit(actor, "portal_disconnect", f"Sessão encerrada para IP {cleaned}")
-            return {"disconnected": cleaned, "status": self.get_status()}
+        self._notify_proxy_identities()
+        return {"disconnected": cleaned, "status": self.get_status()}
 
     # --- Captive Portal Client Endpoints & Standalone HTML ---
 
@@ -1021,6 +1022,8 @@ class AccessControlManager:
         }
 
     def portal_login(self, client_ip: str, username: str, password: str) -> dict[str, Any]:
+        # Verify credentials before acquiring ac._lock to avoid cross-lock ordering with proxy._lock
+        user = self.proxy.verify_user_credentials(username, password)
         with self._lock:
             cfg = self.load_config()
             if cfg.get("enabled") and cfg.get("mode") == "mac_only":
@@ -1028,7 +1031,6 @@ class AccessControlManager:
                     "Modo 'Somente MACs Autorizados' ativo — solicite ao administrador a liberação do seu endereço MAC."
                 )
 
-            user = self.proxy.verify_user_credentials(username, password)
             if not user:
                 self.firewall.log_audit(
                     username,
@@ -1059,14 +1061,14 @@ class AccessControlManager:
 
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
-            self._notify_proxy_identities()
 
             self.firewall.log_audit(
                 user["username"],
                 "portal_login",
                 f"Internet liberada no Portal Cativo para {client_ip} (MAC {client_mac or 'N/A'}, grupo={session['group']})",
             )
-            return {"authorized": True, "session": session}
+        self._notify_proxy_identities()
+        return {"authorized": True, "session": session}
 
     def portal_logout(self, client_ip: str) -> dict[str, Any]:
         with self._lock:
@@ -1077,9 +1079,9 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
-            self._notify_proxy_identities()
             self.firewall.log_audit("portal", "portal_logout", f"Desconectado pelo portal: {client_ip}")
-            return {"authorized": False, "ip": client_ip}
+        self._notify_proxy_identities()
+        return {"authorized": False, "ip": client_ip}
 
     def render_portal_html(self, client_ip: str) -> str:
         st = self.get_client_portal_state(client_ip)

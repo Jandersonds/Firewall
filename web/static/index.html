@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css?v=2.2.0" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=2.2.1" />
 </head>
 <body>
   <!-- Login View -->
@@ -757,7 +757,7 @@
             </div>
           </div>
           <div id="proxy-test-result" class="cmd-preview hidden">
-            <span class="cmd-preview-label">Diagnóstico do Proxy / Squid</span>
+            <span class="cmd-preview-label">Diagnóstico / Retorno da Aplicação</span>
             <code id="proxy-test-output" class="mono">—</code>
           </div>
 
@@ -768,9 +768,12 @@
               <div class="panel-header">
                 <div>
                   <h2>Escolha o Modo de Operação da Rede</h2>
-                  <p class="panel-subtitle">Clique em um perfil abaixo para pré-configurar automaticamente Portal Cativo, Squid e DNS — depois basta clicar em salvar.</p>
+                  <p class="panel-subtitle">Clique em um perfil abaixo e depois clique em <strong>Salvar &amp; Aplicar Tudo</strong>.</p>
                 </div>
-                <span id="proxy-sni-badge" class="badge badge-neutral">OpenSSL SNI</span>
+                <div class="action-row">
+                  <span id="proxy-sni-badge" class="badge badge-neutral">OpenSSL SNI</span>
+                  <button type="button" id="btn-web-apply-all" class="btn btn-primary btn-sm">Salvar &amp; Aplicar Tudo</button>
+                </div>
               </div>
 
               <div class="mode-cards-grid">
@@ -1831,6 +1834,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/app.js?v=2.2.0"></script>
+  <script src="/static/js/app.js?v=2.2.1"></script>
 </body>
 </html>

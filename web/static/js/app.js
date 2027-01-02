@@ -1603,6 +1603,7 @@
     document.querySelectorAll(".mode-card").forEach((c) => {
       c.classList.toggle("active", c.dataset.selectWebMode === modeKey);
     });
+    $("btn-web-apply-all")?.classList.add("dirty");
     $("ac-settings-form")?.querySelector('button[type="submit"]')?.classList.add("dirty");
     $("proxy-settings-form")?.querySelector('button[type="submit"]')?.classList.add("dirty");
   }
@@ -1746,6 +1747,7 @@
 
     // 4. Mode Cards & Clear Dirty State
     updateActiveModeCards(data, acData);
+    $("btn-web-apply-all")?.classList.remove("dirty");
     $("ac-settings-form")?.querySelector('button[type="submit"]')?.classList.remove("dirty");
     $("proxy-settings-form")?.querySelector('button[type="submit"]')?.classList.remove("dirty");
 
@@ -1961,53 +1963,160 @@
 
   const renderAccessView = renderProxyView;
 
-  async function saveAccessControlSettings() {
-    const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
-    const res = await api("/api/access-control/settings", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: $("ac-enabled").checked,
-        mode: $("ac-mode").value,
-        session_timeout_minutes: Number($("ac-timeout").value || 480),
-        portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
-        portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
-        protected_interfaces: [],
-        dns_filter_enabled: $("ac-dns-enabled").checked,
-        force_dns_redirect: $("ac-dns-force").checked,
-        dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
-        dns_blocked_categories: dnsCats,
-        dns_blocked_domains: splitLines($("ac-dns-blocked").value),
-        dns_allowed_domains: splitLines($("ac-dns-allowed").value),
-      }),
-    });
-    toast((res.notes && res.notes.join(" ")) || "Controle de Acesso e DNS aplicados.", "success");
-    await renderProxyView();
+  function showWebFeedback(message, isError = false) {
+    const box = $("proxy-test-result");
+    const out = $("proxy-test-output");
+    if (!box || !out) return;
+    box.classList.remove("hidden");
+    out.textContent = message;
+    out.style.color = isError ? "var(--red)" : "#79c0ff";
   }
 
-  async function saveProxySettings() {
-    const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
-    const res = await api("/api/proxy/settings", {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: $("proxy-enabled").checked,
-        port: Number($("proxy-port").value || 3128),
-        transparent_mode: Boolean($("proxy-transparent-mode")?.checked),
-        transparent_http_port: Number($("proxy-t-http-port")?.value || 3129),
-        transparent_https_port: Number($("proxy-t-https-port")?.value || 3130),
-        require_auth: $("proxy-require-auth").checked,
-        auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
-        allowed_subnets: splitLines($("proxy-subnets").value),
-        bypass_ips: splitLines($("proxy-bypass").value),
-        force_proxy_block_direct: $("proxy-force-block").checked,
-        wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
-        ensure_firewall_input: $("proxy-ensure-input").checked,
-        global_blocked_categories: globalCats,
-        global_blocked_domains: splitLines($("proxy-global-blocked").value),
-        global_allowed_domains: splitLines($("proxy-global-allowed").value),
-      }),
-    });
-    toast((res.notes && res.notes.join(" ")) || "Configurações do Proxy aplicadas.", "success");
-    await renderProxyView();
+  async function saveAccessControlSettings(submitBtn = null) {
+    const origText = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Salvando...";
+    }
+    try {
+      const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
+      const res = await api("/api/access-control/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("ac-enabled").checked,
+          mode: $("ac-mode").value,
+          session_timeout_minutes: Number($("ac-timeout").value || 480),
+          portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
+          portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
+          protected_interfaces: [],
+          dns_filter_enabled: $("ac-dns-enabled").checked,
+          force_dns_redirect: $("ac-dns-force").checked,
+          dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
+          dns_blocked_categories: dnsCats,
+          dns_blocked_domains: splitLines($("ac-dns-blocked").value),
+          dns_allowed_domains: splitLines($("ac-dns-allowed").value),
+        }),
+      });
+      const msg = (res.notes && res.notes.join(" ")) || "Controle de Acesso e DNS aplicados.";
+      showWebFeedback(`Acesso OK: ${msg}`, false);
+      toast(msg, "success");
+      await renderProxyView();
+      return res;
+    } catch (err) {
+      showWebFeedback(`Erro ao salvar Acesso: ${err.message}`, true);
+      throw err;
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+      }
+    }
+  }
+
+  async function saveProxySettings(submitBtn = null) {
+    const origText = submitBtn ? submitBtn.textContent : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Aplicando...";
+    }
+    try {
+      const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
+      const res = await api("/api/proxy/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("proxy-enabled").checked,
+          port: Number($("proxy-port").value || 3128),
+          transparent_mode: Boolean($("proxy-transparent-mode")?.checked),
+          transparent_http_port: Number($("proxy-t-http-port")?.value || 3129),
+          transparent_https_port: Number($("proxy-t-https-port")?.value || 3130),
+          require_auth: $("proxy-require-auth").checked,
+          auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
+          allowed_subnets: splitLines($("proxy-subnets").value),
+          bypass_ips: splitLines($("proxy-bypass").value),
+          force_proxy_block_direct: $("proxy-force-block").checked,
+          wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
+          ensure_firewall_input: $("proxy-ensure-input").checked,
+          global_blocked_categories: globalCats,
+          global_blocked_domains: splitLines($("proxy-global-blocked").value),
+          global_allowed_domains: splitLines($("proxy-global-allowed").value),
+        }),
+      });
+      const msg = (res.notes && res.notes.join(" ")) || "Configurações do Proxy aplicadas.";
+      showWebFeedback(`Proxy OK: ${msg}`, false);
+      toast(msg, "success");
+      await renderProxyView();
+      return res;
+    } catch (err) {
+      showWebFeedback(`Erro ao salvar Proxy: ${err.message}`, true);
+      throw err;
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+      }
+    }
+  }
+
+  async function saveAllWebSettings() {
+    const btn = $("btn-web-apply-all");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "1/2 Aplicando Acesso...";
+    }
+    try {
+      const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
+      const acRes = await api("/api/access-control/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("ac-enabled").checked,
+          mode: $("ac-mode").value,
+          session_timeout_minutes: Number($("ac-timeout").value || 480),
+          portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
+          portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
+          protected_interfaces: [],
+          dns_filter_enabled: $("ac-dns-enabled").checked,
+          force_dns_redirect: $("ac-dns-force").checked,
+          dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
+          dns_blocked_categories: dnsCats,
+          dns_blocked_domains: splitLines($("ac-dns-blocked").value),
+          dns_allowed_domains: splitLines($("ac-dns-allowed").value),
+        }),
+      });
+      if (btn) btn.textContent = "2/2 Aplicando Proxy SNI...";
+      const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
+      const pRes = await api("/api/proxy/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("proxy-enabled").checked,
+          port: Number($("proxy-port").value || 3128),
+          transparent_mode: Boolean($("proxy-transparent-mode")?.checked),
+          transparent_http_port: Number($("proxy-t-http-port")?.value || 3129),
+          transparent_https_port: Number($("proxy-t-https-port")?.value || 3130),
+          require_auth: $("proxy-require-auth").checked,
+          auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
+          allowed_subnets: splitLines($("proxy-subnets").value),
+          bypass_ips: splitLines($("proxy-bypass").value),
+          force_proxy_block_direct: $("proxy-force-block").checked,
+          wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
+          ensure_firewall_input: $("proxy-ensure-input").checked,
+          global_blocked_categories: globalCats,
+          global_blocked_domains: splitLines($("proxy-global-blocked").value),
+          global_allowed_domains: splitLines($("proxy-global-allowed").value),
+        }),
+      });
+      const summary = [...(acRes.notes || []), ...(pRes.notes || [])].join(" · ");
+      showWebFeedback(`Tudo aplicado! ${summary}`, false);
+      toast("Perfil completo (Acesso + Proxy/SNI) aplicado com sucesso!", "success");
+      await renderProxyView();
+    } catch (err) {
+      showWebFeedback(`Erro ao aplicar perfil: ${err.message}`, true);
+      toast(err.message, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Salvar & Aplicar Tudo";
+      }
+    }
   }
 
   async function loadProxyLogs(silent = false) {
@@ -3078,10 +3187,12 @@
       btn.addEventListener("click", () => applyWebModePreset(btn.dataset.selectWebMode));
     });
 
+    $("btn-web-apply-all")?.addEventListener("click", saveAllWebSettings);
+
     $("ac-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await saveAccessControlSettings();
+        await saveAccessControlSettings(e.currentTarget.querySelector('button[type="submit"]'));
       } catch (err) {
         toast(err.message, "error");
       }
@@ -3090,7 +3201,7 @@
     $("ac-dns-filter-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await saveAccessControlSettings();
+        await saveAccessControlSettings(e.currentTarget.querySelector('button[type="submit"]'));
       } catch (err) {
         toast(err.message, "error");
       }
@@ -3135,7 +3246,7 @@
     $("proxy-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await saveProxySettings();
+        await saveProxySettings(e.currentTarget.querySelector('button[type="submit"]'));
       } catch (err) {
         toast(err.message, "error");
       }
@@ -3144,7 +3255,7 @@
     $("proxy-global-filter-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        await saveProxySettings();
+        await saveProxySettings(e.currentTarget.querySelector('button[type="submit"]'));
       } catch (err) {
         toast(err.message, "error");
       }

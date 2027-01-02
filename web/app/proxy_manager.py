@@ -421,7 +421,11 @@ class ProxyManager:
 
     # --- Squid Configuration Renderer ---
 
-    def render_squid_config(self, cfg: dict[str, Any]) -> str:
+    def render_squid_config(
+        self,
+        cfg: dict[str, Any],
+        identities: Optional[list[dict[str, Any]]] = None,
+    ) -> str:
         """Render a complete, deterministic Squid config (explicit + optional transparent HTTP/HTTPS SNI)."""
         self.lists_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -460,7 +464,8 @@ class ProxyManager:
         ips_by_user: dict[str, list[str]] = {}
         ips_by_group: dict[str, list[str]] = {}
         if transparent_mode:
-            for ident in self._get_active_identities():
+            active_idents = identities if identities is not None else self._get_active_identities()
+            for ident in active_idents:
                 ip = (ident.get("ip") or "").strip()
                 if not ip:
                     continue
@@ -485,13 +490,14 @@ class ProxyManager:
             lines.extend(
                 [
                     f"http_port 0.0.0.0:{t_http_port} intercept",
-                    f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump tls-cert={self.sni_cert_file}",
+                    f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump generate-host-certificates=off tls-cert={self.sni_cert_file}",
                     "host_verify_strict off",
                 ]
             )
         lines.extend(
             [
                 "visible_hostname fw-proxy",
+                "shutdown_lifetime 3 seconds",
                 "forwarded_for delete",
                 "via off",
                 "cache deny all",
@@ -914,7 +920,11 @@ class ProxyManager:
         except IptablesError:
             pass
 
-    def _sync_proxy_firewall_rules(self, cfg: dict[str, Any]) -> list[str]:
+    def _sync_proxy_firewall_rules(
+        self,
+        cfg: dict[str, Any],
+        ac_cfg: Optional[dict[str, Any]] = None,
+    ) -> list[str]:
         # Remove old proxy-managed rules in filter/{INPUT,FORWARD} and nat/PREROUTING first
         for table, chains in (("filter", ("INPUT", "FORWARD")), ("nat", ("PREROUTING",))):
             try:
@@ -1061,14 +1071,14 @@ class ProxyManager:
 
             # If Access Control (MAC / Captive Portal) is enabled, ONLY intercept authorized clients!
             # Unauthorized clients return to PREROUTING/FORWARD so they hit Captive Portal (80) or REJECT (443).
-            ac_enabled = False
-            ac_cfg: dict[str, Any] = {}
-            if self.access_control is not None:
-                try:
-                    ac_cfg = self.access_control.load_config()
-                    ac_enabled = bool(ac_cfg.get("enabled", False))
-                except Exception:
-                    ac_enabled = False
+            if ac_cfg is None:
+                ac_cfg = {}
+                if self.access_control is not None:
+                    try:
+                        ac_cfg = self.access_control.load_config()
+                    except Exception:
+                        ac_cfg = {}
+            ac_enabled = bool(ac_cfg.get("enabled", False))
 
             if ac_enabled:
                 arp_ip_by_mac: dict[str, str] = {}
@@ -1352,7 +1362,27 @@ class ProxyManager:
             "sni_cert_ready": self.sni_cert_file.exists(),
         }
 
-    def _apply_squid(self, cfg: dict[str, Any]) -> dict[str, Any]:
+    def _snapshot_access_control(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Read AccessControl config and active identities BEFORE acquiring proxy._lock (deadlock-free)."""
+        ac_cfg: dict[str, Any] = {}
+        identities: list[dict[str, Any]] = []
+        if self.access_control is not None:
+            try:
+                ac_cfg = self.access_control.load_config()
+            except Exception:
+                ac_cfg = {}
+            try:
+                identities = self._get_active_identities()
+            except Exception:
+                identities = []
+        return ac_cfg, identities
+
+    def _apply_squid(
+        self,
+        cfg: dict[str, Any],
+        ac_cfg: Optional[dict[str, Any]] = None,
+        identities: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
         notes: list[str] = []
 
         if cfg.get("enabled") and cfg.get("transparent_mode"):
@@ -1363,16 +1393,16 @@ class ProxyManager:
                     "Execute 'git pull origin main && sudo bash install.sh' no Debian para atualizar o Squid."
                 )
 
-        fw_cmds = self._sync_proxy_firewall_rules(cfg)
+        fw_cmds = self._sync_proxy_firewall_rules(cfg, ac_cfg=ac_cfg)
 
         if not cfg.get("enabled"):
             if Path("/run/systemd/system").is_dir():
-                self._run(["systemctl", "stop", "squid"])
-                self._run(["systemctl", "disable", "squid"])
+                self._run(["systemctl", "stop", "squid"], timeout=45)
+                self._run(["systemctl", "disable", "squid"], timeout=15)
             notes.append("Proxy desativado.")
             return {"notes": notes, "firewall_commands": fw_cmds}
 
-        content = self.render_squid_config(cfg)
+        content = self.render_squid_config(cfg, identities=identities)
         try:
             self.squid_conf_file.parent.mkdir(parents=True, exist_ok=True)
             backup = self.squid_conf_file.with_suffix(".conf.orig")
@@ -1391,12 +1421,12 @@ class ProxyManager:
         notes.append(f"Configuração Squid validada em {self.squid_conf_file}.")
 
         if Path("/run/systemd/system").is_dir():
-            self._run(["systemctl", "enable", "squid"])
+            self._run(["systemctl", "enable", "squid"], timeout=15)
             st = self._run(["systemctl", "is-active", "squid"])
             action = "reload" if st.returncode == 0 else "restart"
-            svc_res = self._run(["systemctl", action, "squid"], timeout=20)
+            svc_res = self._run(["systemctl", action, "squid"], timeout=45)
             if svc_res.returncode != 0:
-                svc_res = self._run(["systemctl", "restart", "squid"], timeout=20)
+                svc_res = self._run(["systemctl", "restart", "squid"], timeout=45)
             if svc_res.returncode != 0:
                 raise ProxyError(
                     f"Falha ao iniciar serviço squid: {(svc_res.stderr or svc_res.stdout).strip()}"
@@ -1409,11 +1439,12 @@ class ProxyManager:
 
     def sync_transparent_identities(self) -> Optional[dict[str, Any]]:
         """Re-render and hot-reload Squid + NAT rules when Portal logins or MAC groups change."""
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             if not cfg.get("enabled") or not cfg.get("transparent_mode"):
                 return None
-            return self._apply_squid(cfg)
+            return self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
 
     # --- Public API ---
 
@@ -1459,6 +1490,7 @@ class ProxyManager:
         }
 
     def update_settings(self, req: ProxySettingsUpdate, actor: str) -> dict[str, Any]:
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             cfg["enabled"] = req.enabled
@@ -1478,7 +1510,7 @@ class ProxyManager:
             cfg["global_allowed_domains"] = req.global_allowed_domains
             self.save_config(cfg)
 
-            apply_res = self._apply_squid(cfg)
+            apply_res = self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
             notes = list(apply_res.get("notes") or [])
 
             # Sync DHCP Option 252 (WPAD) automatically if DHCP pools are active
@@ -1507,21 +1539,27 @@ class ProxyManager:
                 "proxy_update_settings",
                 f"enabled={req.enabled} port={req.port} transparent={req.transparent_mode} auth={req.require_auth} force_block={req.force_proxy_block_direct} wpad={req.wpad_dhcp_enabled}",
             )
-            return {"saved": True, **apply_res, "status": self.get_status()}
+        return {"saved": True, **apply_res, "status": self.get_status()}
 
     def upsert_category(self, req: ProxyCategoryUpdate, actor: str) -> dict[str, Any]:
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             cats = cfg.get("categories") or {}
             cats[req.id] = {"label": req.label, "domains": req.domains}
             cfg["categories"] = cats
             self.save_config(cfg)
-            apply_res = self._apply_squid(cfg) if cfg.get("enabled") else {"notes": [], "firewall_commands": []}
+            apply_res = (
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
+                if cfg.get("enabled")
+                else {"notes": [], "firewall_commands": []}
+            )
             self.firewall.log_audit(actor, "proxy_upsert_category", f"{req.id} ({len(req.domains)} domínios)")
-            return {"category": req.model_dump(), **apply_res, "status": self.get_status()}
+        return {"category": req.model_dump(), **apply_res, "status": self.get_status()}
 
     def delete_category(self, cat_id: str, actor: str) -> dict[str, Any]:
         cleaned = cat_id.strip().lower()
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             cats = cfg.get("categories") or {}
@@ -1538,11 +1576,12 @@ class ProxyManager:
                 ]
             self.save_config(cfg)
             if cfg.get("enabled"):
-                self._apply_squid(cfg)
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
             self.firewall.log_audit(actor, "proxy_delete_category", f"Categoria removida: {cleaned}")
-            return {"deleted": cleaned, "status": self.get_status()}
+        return {"deleted": cleaned, "status": self.get_status()}
 
     def upsert_group(self, req: ProxyGroupCreate, actor: str) -> dict[str, Any]:
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             groups = [g for g in (cfg.get("groups") or []) if g["name"] != req.name]
@@ -1550,16 +1589,21 @@ class ProxyManager:
             groups.sort(key=lambda g: g["name"])
             cfg["groups"] = groups
             self.save_config(cfg)
-            apply_res = self._apply_squid(cfg) if cfg.get("enabled") else {"notes": [], "firewall_commands": []}
+            apply_res = (
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
+                if cfg.get("enabled")
+                else {"notes": [], "firewall_commands": []}
+            )
             self.firewall.log_audit(
                 actor,
                 "proxy_upsert_group",
                 f"Grupo '{req.name}' ({req.policy}, {len(req.blocked_categories)} categorias)",
             )
-            return {"group": req.model_dump(), **apply_res, "status": self.get_status()}
+        return {"group": req.model_dump(), **apply_res, "status": self.get_status()}
 
     def delete_group(self, name: str, actor: str) -> dict[str, Any]:
         cleaned = name.strip().lower()
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             groups = cfg.get("groups") or []
@@ -1570,26 +1614,21 @@ class ProxyManager:
                 raise ProxyError(
                     f"Grupo '{cleaned}' está em uso pelos usuários: {', '.join(in_use)}. Mova-os antes de excluir."
                 )
-            if self.access_control is not None:
-                try:
-                    macs = self.access_control.load_config().get("allowed_macs") or []
-                    macs_in_use = [m["mac"] for m in macs if (m.get("group") or "padrao") == cleaned]
-                    if macs_in_use:
-                        raise ProxyError(
-                            f"Grupo '{cleaned}' está vinculado aos MACs: {', '.join(macs_in_use)}. Altere-os antes de excluir."
-                        )
-                except ProxyError:
-                    raise
-                except Exception:
-                    pass
+            macs = ac_cfg.get("allowed_macs") or []
+            macs_in_use = [m["mac"] for m in macs if (m.get("group") or "padrao") == cleaned]
+            if macs_in_use:
+                raise ProxyError(
+                    f"Grupo '{cleaned}' está vinculado aos MACs: {', '.join(macs_in_use)}. Altere-os antes de excluir."
+                )
             cfg["groups"] = [g for g in groups if g["name"] != cleaned]
             self.save_config(cfg)
             if cfg.get("enabled"):
-                self._apply_squid(cfg)
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
             self.firewall.log_audit(actor, "proxy_delete_group", f"Grupo removido: {cleaned}")
-            return {"deleted": cleaned, "status": self.get_status()}
+        return {"deleted": cleaned, "status": self.get_status()}
 
     def upsert_user(self, req: ProxyUserCreate, actor: str) -> dict[str, Any]:
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             group_names = {g["name"] for g in (cfg.get("groups") or [])}
@@ -1622,20 +1661,25 @@ class ProxyManager:
             self.save_config(cfg)
             self._write_passwd_file(updated)
 
-            apply_res = self._apply_squid(cfg) if cfg.get("enabled") else {"notes": [], "firewall_commands": []}
+            apply_res = (
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
+                if cfg.get("enabled")
+                else {"notes": [], "firewall_commands": []}
+            )
             self.firewall.log_audit(
                 actor,
                 "proxy_upsert_user",
                 f"Usuário '{req.username}' (grupo={req.group}, ativo={req.enabled})",
             )
-            return {
-                "user": self._sanitize_users([record])[0],
-                **apply_res,
-                "status": self.get_status(),
-            }
+        return {
+            "user": self._sanitize_users([record])[0],
+            **apply_res,
+            "status": self.get_status(),
+        }
 
     def delete_user(self, username: str, actor: str) -> dict[str, Any]:
         cleaned = username.strip().lower()
+        ac_cfg, identities = self._snapshot_access_control()
         with self._lock:
             cfg = self.load_config()
             users = cfg.get("users") or []
@@ -1646,9 +1690,9 @@ class ProxyManager:
             self.save_config(cfg)
             self._write_passwd_file(remaining)
             if cfg.get("enabled"):
-                self._apply_squid(cfg)
+                self._apply_squid(cfg, ac_cfg=ac_cfg, identities=identities)
             self.firewall.log_audit(actor, "proxy_delete_user", f"Usuário removido: {cleaned}")
-            return {"deleted": cleaned, "status": self.get_status()}
+        return {"deleted": cleaned, "status": self.get_status()}
 
     def verify_user_credentials(self, username: str, password: str) -> Optional[dict[str, Any]]:
         """Verify a username/password against the managed proxy_passwd database (Python 3.13 safe)."""
