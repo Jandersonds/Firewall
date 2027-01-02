@@ -408,6 +408,21 @@ data = zm.ensure_initial_config()
 print("      Mapeamento inicial de portas (/etc/fw/interfaces.json):")
 for p in data.get("ports", []):
     print(f"        - {p['role']:10s} -> {p.get('interface') or 'não atribuída'} ({p.get('mode')})")
+
+# Regenera suricata-fw.yaml e fw-custom.rules em upgrades (evita YAML antigo sem variáveis ET Open)
+try:
+    from pathlib import Path
+    from app.ids_engine_manager import IdsEngineManager
+    if (
+        Path("/etc/fw/ids/suricata-fw.yaml").exists()
+        or Path("/etc/fw/ids_engines.json").exists()
+        or Path("/etc/suricata").exists()
+    ):
+        ids_mgr = IdsEngineManager(cfg, fw, zones_manager=zm)
+        ids_mgr._write_configs(ids_mgr.load_config())
+        print("      Configuração Suricata regenerada (/etc/fw/ids/suricata-fw.yaml e /etc/suricata/suricata-fw.yaml).")
+except Exception as exc:
+    print(f"      [AVISO] Não foi possível regenerar suricata-fw.yaml: {exc}")
 PYEOF
 
 # Ajustar permissões finais de /etc/fw para fw-ui (preservando chaves privadas sensíveis)
