@@ -427,6 +427,11 @@ class IpsManager:
                 "ips_settings",
                 f"IPS={'ativo' if req.enabled else 'inativo'} (nftables) · feeds={len(req.enabled_feeds)} · geoip={len(req.geoip_blocked_countries)}",
             )
+            if getattr(self, "xdp_manager", None) is not None:
+                try:
+                    self.xdp_manager.sync_maps(actor=actor, replace=True)
+                except Exception:
+                    pass
             return {"settings": self.get_status(), "commands": cmds}
 
     def ban_ip(self, req: IpsBanCreate, source: str = "manual", actor: str = "admin") -> dict[str, Any]:
@@ -465,6 +470,9 @@ class IpsManager:
                 except NftablesError:
                     self.sync_firewall(cfg)
 
+            if getattr(self, "xdp_manager", None) is not None:
+                self.xdp_manager.sync_single_ban("add", req.ip, source_tag=source)
+
             self.firewall.log_audit(actor, "ips_ban", f"{req.ip} ({source}): {req.reason} [nft set O(1)]")
             if self.alert_callback:
                 try:
@@ -489,6 +497,8 @@ class IpsManager:
                 self.firewall.delete_set_element(SET_BANLIST, ip)
             except NftablesError:
                 pass
+            if getattr(self, "xdp_manager", None) is not None:
+                self.xdp_manager.sync_single_ban("delete", ip, source_tag="manual")
             self.firewall.log_audit(actor, "ips_unban", f"{ip} desbanido [nft set O(1)]")
             return {"unbanned": ip, "status": self.get_status()}
 
@@ -559,6 +569,11 @@ class IpsManager:
             self.save_config(latest)
             if latest.get("enabled"):
                 self.sync_firewall(latest)
+            if getattr(self, "xdp_manager", None) is not None:
+                try:
+                    self.xdp_manager.sync_maps(actor=actor, replace=True)
+                except Exception:
+                    pass
 
         self.firewall.log_audit(actor, "ips_refresh_feeds", f"{len(feed_stats)} feeds e {len(geoip_stats)} países atualizados ({len(errors)} erros)")
         return {"feed_stats": feed_stats, "geoip_stats": geoip_stats, "errors": errors, "status": self.get_status()}

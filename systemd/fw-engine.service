@@ -1,5 +1,5 @@
 [Unit]
-Description=FW v8.0 — Privileged Control Engine Daemon (nftables / RPC / Ring-Buffer)
+Description=FW v8.0 — Privileged Control Engine Daemon (nftables / eBPF-XDP / RPC / Ring-Buffer)
 After=network-online.target systemd-tmpfiles-setup.service
 Wants=network-online.target
 
@@ -19,11 +19,11 @@ ExecStart=/opt/fw/.venv/bin/python -m app.engine_daemon
 Restart=always
 RestartSec=2
 
-# Hardening — apenas as capabilities estritamente necessárias ao motor privileged
+# Hardening — apenas as capabilities estritamente necessárias ao motor privileged (inclui eBPF/XDP)
 NoNewPrivileges=yes
 ProtectHome=yes
 PrivateTmp=yes
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_KILL CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE CAP_KILL CAP_DAC_OVERRIDE
 UMask=0027
 
 [Install]

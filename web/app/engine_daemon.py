@@ -36,6 +36,16 @@ from .packages_manager import FIREWALL_PACKAGES, detect_cpu_sse42, parse_dpkg_qu
 from .packet_capture import run_packet_capture as exec_tcpdump_capture
 from .models import PacketCaptureRequest, StaticRouteCreate
 from .traffic_monitor import parse_proc_net_dev
+from .xdp_manager import (
+    XDP_PROG_PIN,
+    apply_xdp_direct,
+    build_xdp_object,
+    detach_xdp_direct,
+    detect_xdp_toolchain,
+    read_xdp_stats_direct,
+    sync_xdp_maps_direct,
+    update_xdp_entry_direct,
+)
 
 LOG = logging.getLogger("fw.engine")
 
@@ -120,6 +130,18 @@ class TelemetryRingBuffer:
         self._last_slow_mono: float = 0.0
         self._cached_sets: list[dict[str, Any]] = []
         self._cached_services: dict[str, str] = {}
+        self._cached_xdp: dict[str, Any] = {
+            "available": False,
+            "pinned": False,
+            "attached": {},
+            "total_drops": 0,
+            "drop_bytes": 0,
+            "drop_pps": 0,
+            "counters": {},
+            "map_entries": {"whitelist_lpm": 0, "blacklist_hash": 0, "blacklist_lpm": 0},
+        }
+        self._prev_xdp_drops: Optional[int] = None
+        self._prev_xdp_mono: Optional[float] = None
         self._latest_snapshot: dict[str, Any] = {}
         self._since: str = datetime.now(timezone.utc).isoformat()
         self._session_base: dict[str, dict[str, int]] = {}
@@ -253,6 +275,37 @@ class TelemetryRingBuffer:
                 svc_map[unit] = "unknown"
         self._cached_services = svc_map
 
+        # Refresh eBPF/XDP counters & map sizes only when pinned (zero overhead when disabled)
+        if XDP_PROG_PIN.exists():
+            try:
+                xst = read_xdp_stats_direct()
+                now_m = time.monotonic()
+                drops = int(xst.get("total_drops") or 0)
+                drop_pps = 0
+                if self._prev_xdp_drops is not None and self._prev_xdp_mono is not None:
+                    dt_x = now_m - self._prev_xdp_mono
+                    if dt_x >= 0.5:
+                        drop_pps = int(round(max(0, drops - self._prev_xdp_drops) / dt_x))
+                self._prev_xdp_drops = drops
+                self._prev_xdp_mono = now_m
+                xst["drop_pps"] = drop_pps
+                self._cached_xdp = xst
+            except Exception:
+                pass
+        else:
+            self._prev_xdp_drops = None
+            self._prev_xdp_mono = None
+            self._cached_xdp = {
+                "available": False,
+                "pinned": False,
+                "attached": {},
+                "total_drops": 0,
+                "drop_bytes": 0,
+                "drop_pps": 0,
+                "counters": {},
+                "map_entries": {"whitelist_lpm": 0, "blacklist_hash": 0, "blacklist_lpm": 0},
+            }
+
     def sample_once(self, force_slow: bool = False) -> dict[str, Any]:
         """Collect one lightweight kernel telemetry sample into the in-memory Ring-Buffer."""
         now_wall = time.time()
@@ -327,6 +380,7 @@ class TelemetryRingBuffer:
                 "disk": disk,
                 "conntrack": ct,
             }
+            xdp_snap = dict(self._cached_xdp)
             sample_doc = {
                 "ts": now_wall,
                 "timestamp": ts_iso,
@@ -336,6 +390,7 @@ class TelemetryRingBuffer:
                 "conntrack_pct": ct["pct"],
                 "wan_rx_bps": wan_rx_bps,
                 "wan_tx_bps": wan_tx_bps,
+                "xdp_drop_pps": int(xdp_snap.get("drop_pps") or 0),
             }
             self._ring.append(sample_doc)
             self._pending_sql.append((
@@ -357,6 +412,7 @@ class TelemetryRingBuffer:
                 "interfaces": ifaces_out,
                 "nft_sets": list(self._cached_sets),
                 "services": dict(self._cached_services),
+                "xdp": xdp_snap,
                 "wan_rx_bps": wan_rx_bps,
                 "wan_tx_bps": wan_tx_bps,
             }
@@ -532,6 +588,13 @@ class EngineDaemon:
             "package_install": self._h_package_install,
             "package_remove": self._h_package_remove,
             "package_job_status": self._h_package_job_status,
+            "xdp_status": self._h_xdp_status,
+            "xdp_build": self._h_xdp_build,
+            "xdp_apply": self._h_xdp_apply,
+            "xdp_detach": self._h_xdp_detach,
+            "xdp_sync_maps": self._h_xdp_sync_maps,
+            "xdp_update_entry": self._h_xdp_update_entry,
+            "xdp_read_stats": self._h_xdp_read_stats,
             "get_telemetry_snapshot": self._h_telemetry_snapshot,
             "get_telemetry_history": self._h_telemetry_history,
             "reset_traffic_history": self._h_reset_traffic_history,
@@ -1098,6 +1161,54 @@ class EngineDaemon:
     def _h_package_job_status(self, _p: Any, _actor: str) -> dict[str, Any]:
         with self._pkg_lock:
             return dict(self._pkg_job)
+
+    def _h_xdp_status(self, _p: Any, _actor: str) -> dict[str, Any]:
+        return {
+            "toolchain": detect_xdp_toolchain(),
+            "stats": read_xdp_stats_direct(),
+        }
+
+    def _h_xdp_build(self, _p: Any, actor: str) -> dict[str, Any]:
+        res = build_xdp_object()
+        self._audit(actor, "xdp_build", f"ok={res.get('ok')} size={res.get('size_bytes', 0)}")
+        return res
+
+    def _h_xdp_apply(self, p: Any, actor: str) -> dict[str, Any]:
+        res = apply_xdp_direct(
+            enabled=bool(p.enabled),
+            mode=str(p.mode),
+            dry_run=bool(p.dry_run),
+            interfaces=list(p.interfaces),
+            syn_guard_enabled=bool(p.syn_guard_enabled),
+            syn_pps_limit=int(p.syn_pps_limit),
+            drop_malformed=bool(p.drop_malformed),
+        )
+        self._audit(actor, "xdp_apply", f"enabled={p.enabled} mode={p.mode} ok={res.get('ok')}")
+        self.telemetry._last_slow_mono = 0.0
+        return res
+
+    def _h_xdp_detach(self, p: Any, actor: str) -> dict[str, Any]:
+        res = detach_xdp_direct(list(p.interfaces) or None)
+        self._audit(actor, "xdp_detach", f"detached={','.join(res.get('detached') or [])}")
+        self.telemetry._last_slow_mono = 0.0
+        return res
+
+    def _h_xdp_sync_maps(self, p: Any, actor: str) -> dict[str, Any]:
+        res = sync_xdp_maps_direct(
+            whitelist_cidrs=list(p.whitelist_cidrs),
+            blacklist_exact=list(p.blacklist_exact),
+            blacklist_cidrs=list(p.blacklist_cidrs),
+            source_tag=str(p.source_tag),
+            replace=bool(p.replace),
+        )
+        self._audit(actor, "xdp_sync_maps", f"ok={res.get('ok')} hash={res.get('blacklist_hash', 0)} lpm={res.get('blacklist_lpm', 0)}")
+        return res
+
+    def _h_xdp_update_entry(self, p: Any, _actor: str) -> dict[str, Any]:
+        return update_xdp_entry_direct(str(p.op), str(p.target), list_type=str(p.list_type), source_tag=str(p.source_tag))
+
+    def _h_xdp_read_stats(self, _p: Any, _actor: str) -> dict[str, Any]:
+        return read_xdp_stats_direct()
 
     def _h_telemetry_snapshot(self, p: Any, _actor: str) -> dict[str, Any]:
         return self.telemetry.get_snapshot(window_seconds=int(p.window_seconds))

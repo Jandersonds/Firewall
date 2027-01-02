@@ -154,4 +154,45 @@ def render_prometheus_metrics(snapshot: dict[str, Any], engine_up: bool = True) 
             val = 1 if state.lower() == "active" else 0
             lines.append(f'fw_service_up{{service="{_escape_label(unit)}"}} {val}')
 
+    # eBPF / XDP Fast-Path edge metrics (Phase 3)
+    xdp = snapshot.get("xdp") or {}
+    attached = xdp.get("attached") or {}
+    xdp_on = 1 if attached else 0
+    lines.extend([
+        "# HELP fw_xdp_enabled Whether the eBPF/XDP edge filter is attached to at least one NIC (1=active, 0=inactive).",
+        "# TYPE fw_xdp_enabled gauge",
+        f"fw_xdp_enabled {xdp_on}",
+        "# HELP fw_xdp_attached_interfaces Number of interfaces with an active XDP program attached.",
+        "# TYPE fw_xdp_attached_interfaces gauge",
+        f"fw_xdp_attached_interfaces {len(attached)}",
+        "# HELP fw_xdp_drop_pps Instantaneous packets per second dropped at XDP layer.",
+        "# TYPE fw_xdp_drop_pps gauge",
+        f"fw_xdp_drop_pps {int(xdp.get('drop_pps') or 0)}",
+        "# HELP fw_xdp_drops_total Total packets dropped at the XDP edge filter.",
+        "# TYPE fw_xdp_drops_total counter",
+        f"fw_xdp_drops_total {int(xdp.get('total_drops') or 0)}",
+    ])
+    counters = xdp.get("counters") or {}
+    if counters:
+        lines.extend([
+            "# HELP fw_xdp_packets_total Total packets processed per XDP action.",
+            "# TYPE fw_xdp_packets_total counter",
+            "# HELP fw_xdp_bytes_total Total bytes processed per XDP action.",
+            "# TYPE fw_xdp_bytes_total counter",
+        ])
+        for action_name, vals in counters.items():
+            if not isinstance(vals, dict):
+                continue
+            lbl = _escape_label(action_name)
+            lines.append(f'fw_xdp_packets_total{{action="{lbl}"}} {int(vals.get("packets") or 0)}')
+            lines.append(f'fw_xdp_bytes_total{{action="{lbl}"}} {int(vals.get("bytes") or 0)}')
+    map_entries = xdp.get("map_entries") or {}
+    if map_entries:
+        lines.extend([
+            "# HELP fw_xdp_map_entries Active entry count inside pinned eBPF/XDP maps.",
+            "# TYPE fw_xdp_map_entries gauge",
+        ])
+        for mname, count in map_entries.items():
+            lines.append(f'fw_xdp_map_entries{{map="{_escape_label(mname)}"}} {int(count or 0)}')
+
     return "\n".join(lines) + "\n"

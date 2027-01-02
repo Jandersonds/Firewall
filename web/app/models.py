@@ -1557,10 +1557,36 @@ class NftSetElementRequest(BaseModel):
         return validated
 
 
+# --- v8.0 Phase 3: eBPF / XDP Fast-Path & Anti-DDoS ---
 
 
+class XdpSettingsUpdate(BaseModel):
+    enabled: bool = False
+    dry_run: bool = False
+    mode: Literal["auto", "drv", "generic"] = "auto"
+    interfaces: list[str] = Field(default_factory=list)
+    sync_ips_bans: bool = True
+    sync_ips_feeds: bool = True
+    sync_geoip: bool = True
+    sync_crowdsec: bool = True
+    syn_guard_enabled: bool = False
+    syn_pps_limit: int = Field(default=5000, ge=100, le=10_000_000)
+    drop_malformed: bool = True
+
+    @field_validator("interfaces")
+    @classmethod
+    def check_ifaces(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in values:
+            s = (raw or "").strip()
+            if not s:
+                continue
+            if not re.match(r"^[a-zA-Z0-9._-]{1,15}$", s):
+                raise ValueError(f"Interface inválida: '{raw}'")
+            if s not in out:
+                out.append(s)
+        return out
 
 
-
-
-
+class XdpDetachRequest(BaseModel):
+    interfaces: list[str] = Field(default_factory=list)

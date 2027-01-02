@@ -907,6 +907,12 @@
 
     $("traffic-kpi-pps").textContent = `${Number(s.total_pps || 0).toFixed(0)} pkt/s`;
     $("traffic-kpi-health").textContent = `${s.total_errors || 0} erros · ${s.total_drops || 0} drops`;
+    const xdpPpsEl = $("traffic-kpi-xdp-drops");
+    const xdpSubEl = $("traffic-kpi-xdp-sub");
+    if (xdpPpsEl && xdpSubEl) {
+      xdpPpsEl.textContent = `${Number(s.xdp_drop_pps || 0).toFixed(0)} pkt/s`;
+      xdpSubEl.textContent = `${s.xdp_active ? "XDP ativo" : "XDP inativo"} · ${Number(s.xdp_total_drops || 0).toLocaleString("pt-BR")} total`;
+    }
 
     // Build quick sensor selector tabs
     const allTabs = [data.wan_aggregate, ...(data.interfaces || [])].filter(Boolean);
@@ -5074,6 +5080,7 @@
         <article class="cc-card">
           <div class="cc-card-header"><h3>Firewall, IPS &amp; Suricata</h3><button class="btn btn-ghost btn-xs" data-goto="ids">Abrir Suricata</button></div>
           <div class="cc-stat-list">
+            <div class="cc-stat-row"><span>eBPF / XDP (Borda)</span><strong style="cursor:pointer" data-goto="ngfw">${data.xdp?.active ? `${data.xdp.total_drops || 0} drops (${data.xdp.drop_pps || 0} pps)` : "INATIVO"}</strong></div>
             <div class="cc-stat-row"><span>IPs Banidos</span><strong>${ips.banned_count || 0}</strong></div>
             <div class="cc-stat-row"><span>Entradas em Feeds/GeoIP</span><strong>${ips.feed_entries || 0}</strong></div>
             <div class="cc-stat-row"><span>Alertas Suricata (SIEM)</span><strong style="cursor:pointer" data-goto="ids">${idsEng.alerts_total || 0} (${idsEng.alerts_critical || 0} crít.)</strong></div>
@@ -6226,15 +6233,16 @@
   // --- FW v7.0: NGFW 4-Layer Architecture (App-ID L7, DNSBL, CrowdSec, Zeek, SIEM) ---
 
   function switchNgfwTab(tab) {
-    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem"].includes(tab) ? tab : "l7";
+    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem", "xdp"].includes(tab) ? tab : "l7";
     document.querySelectorAll("#ngfw-tabs .ids-tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.ngfwTab === state.ngfwTab);
     });
-    ["l7", "crowdsec", "zeek", "siem"].forEach((t) => {
+    ["l7", "crowdsec", "zeek", "siem", "xdp"].forEach((t) => {
       const pane = $(`ngfw-pane-${t}`);
       if (pane) pane.classList.toggle("hidden", t !== state.ngfwTab);
     });
     if (state.ngfwTab === "zeek") loadZeekLogs();
+    if (state.ngfwTab === "xdp") loadXdpStatus();
   }
 
   function renderNgfwLayersBar(data) {
@@ -6745,6 +6753,180 @@
     });
   }
 
+  // --- FW v8.0 Phase 3: eBPF / XDP Fast-Path & Anti-DDoS ---
+
+  function renderXdpPane(data) {
+    if (!data) return;
+    const cfg = data.config || {};
+    const tc = data.toolchain || {};
+    const st = data.stats || {};
+    const attached = st.attached || {};
+    const counters = st.counters || {};
+    const maps = st.map_entries || {};
+    const ifacesList = Object.values(attached);
+
+    if ($("xdp-kpi-state")) {
+      $("xdp-kpi-state").textContent = data.active ? (cfg.dry_run ? "MONITOR" : "ATIVO") : "INATIVO";
+      const modes = [...new Set(ifacesList.map((i) => String(i.mode || "generic").toUpperCase()))].join("/");
+      $("xdp-kpi-mode").textContent = data.active
+        ? `Acoplado em ${ifacesList.length} NIC(s) · ${modes || cfg.mode}`
+        : `Modo configurado: ${cfg.mode || "auto"}`;
+    }
+    if ($("xdp-kpi-drops")) {
+      $("xdp-kpi-drops").textContent = Number(st.total_drops || 0).toLocaleString("pt-BR");
+      $("xdp-kpi-drop-bytes").textContent = `${formatBytes(Number(st.drop_bytes || 0))} descartados na NIC`;
+    }
+    if ($("xdp-kpi-pps")) {
+      $("xdp-kpi-pps").textContent = `${Number(st.drop_pps || 0).toLocaleString("pt-BR")} pkt/s`;
+      $("xdp-kpi-pass").textContent = `${Number(counters.pass?.packets || 0).toLocaleString("pt-BR")} pkt liberados (XDP_PASS)`;
+    }
+    if ($("xdp-kpi-maps")) {
+      const mTotal = Number(maps.blacklist_hash || 0) + Number(maps.blacklist_lpm || 0) + Number(maps.whitelist_lpm || 0);
+      $("xdp-kpi-maps").textContent = mTotal.toLocaleString("pt-BR");
+      $("xdp-kpi-maps-sub").textContent = `${maps.blacklist_hash || 0} hash · ${maps.blacklist_lpm || 0} LPM · ${maps.whitelist_lpm || 0} WL`;
+    }
+
+    const pills = $("xdp-toolchain-pills");
+    if (pills) {
+      const chip = (ok, label) => `<span class="prtg-status-pill ${ok ? "up" : "down"}">● ${escapeHtml(label)}</span>`;
+      pills.innerHTML = [
+        chip(tc.clang_installed, "clang"),
+        chip(tc.llvm_installed, "llvm"),
+        chip(tc.bpftool_installed, "bpftool"),
+        chip(tc.libbpf_headers, "libbpf-dev"),
+        chip(tc.bpffs_available, "/sys/fs/bpf"),
+        chip(tc.object_exists, "fw_xdp.o"),
+      ].join("");
+    }
+
+    if ($("xdp-enabled")) $("xdp-enabled").checked = Boolean(cfg.enabled);
+    if ($("xdp-dry-run")) $("xdp-dry-run").checked = Boolean(cfg.dry_run);
+    if ($("xdp-mode")) $("xdp-mode").value = cfg.mode || "auto";
+    if ($("xdp-interfaces")) $("xdp-interfaces").value = (cfg.interfaces || []).join(", ");
+    if ($("xdp-sync-crowdsec")) $("xdp-sync-crowdsec").checked = cfg.sync_crowdsec !== false;
+    if ($("xdp-sync-bans")) $("xdp-sync-bans").checked = cfg.sync_ips_bans !== false;
+    if ($("xdp-sync-feeds")) $("xdp-sync-feeds").checked = cfg.sync_ips_feeds !== false;
+    if ($("xdp-sync-geoip")) $("xdp-sync-geoip").checked = cfg.sync_geoip !== false;
+    if ($("xdp-syn-guard")) $("xdp-syn-guard").checked = Boolean(cfg.syn_guard_enabled);
+    if ($("xdp-syn-limit")) $("xdp-syn-limit").value = String(cfg.syn_pps_limit || 5000);
+    if ($("xdp-drop-malformed")) $("xdp-drop-malformed").checked = cfg.drop_malformed !== false;
+
+    const metaEl = $("xdp-last-meta");
+    if (metaEl) {
+      const parts = [];
+      if (cfg.last_build_at) parts.push(`build: ${cfg.last_build_at}`);
+      if (cfg.last_sync_at) parts.push(`sync: ${cfg.last_sync_at}`);
+      if (cfg.last_error) parts.push(`erro: ${cfg.last_error}`);
+      metaEl.textContent = parts.length ? parts.join(" · ") : `Kernel ${tc.kernel || "—"} · Alvos auto: ${(data.resolved_interfaces || []).join(", ") || "nenhum"}`;
+    }
+
+    const tbody = $("xdp-attached-tbody");
+    if (tbody) {
+      tbody.innerHTML = ifacesList.length
+        ? ifacesList
+            .map(
+              (it) =>
+                `<tr><td class="mono"><strong>${escapeHtml(it.interface)}</strong></td><td><span class="badge ${it.mode === "drv" ? "badge-accept" : "badge-neutral"}">${escapeHtml(String(it.mode || "generic").toUpperCase())}</span></td><td class="mono">${escapeHtml(String(it.id ?? "—"))}</td><td class="mono">${escapeHtml(it.name || "fw_xdp")}</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="4" class="empty-cell">Nenhuma interface acoplada ao XDP.</td></tr>`;
+    }
+
+    const cntEl = $("xdp-counters-list");
+    if (cntEl) {
+      const labels = [
+        ["rx_total", "Total RX (inspecionados)"],
+        ["pass", "XDP_PASS (liberados)"],
+        ["whitelist", "Whitelist Bypass"],
+        ["drop_hash", "DROP Hash /32 (CrowdSec/Suricata)"],
+        ["drop_lpm", "DROP LPM CIDR (Feeds/GeoIP)"],
+        ["drop_syn", "DROP SYN-Flood (borda)"],
+        ["drop_malformed", "DROP IPv4 Malformado"],
+      ];
+      cntEl.innerHTML = labels
+        .map(([k, lbl]) => {
+          const c = counters[k] || { packets: 0, bytes: 0 };
+          return `<div class="cc-stat-row"><span>${escapeHtml(lbl)}</span><strong class="mono">${Number(c.packets || 0).toLocaleString("pt-BR")} pkt · ${formatBytes(Number(c.bytes || 0))}</strong></div>`;
+        })
+        .join("");
+    }
+  }
+
+  async function loadXdpStatus() {
+    try {
+      const data = await api("/api/xdp");
+      renderXdpPane(data);
+    } catch (err) {
+      toast(err.message || "Falha ao consultar eBPF/XDP.", "error");
+    }
+  }
+
+  function bindXdpEvents() {
+    $("xdp-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const rawIfs = ($("xdp-interfaces")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const body = {
+          enabled: Boolean($("xdp-enabled")?.checked),
+          dry_run: Boolean($("xdp-dry-run")?.checked),
+          mode: $("xdp-mode")?.value || "auto",
+          interfaces: rawIfs,
+          sync_crowdsec: Boolean($("xdp-sync-crowdsec")?.checked),
+          sync_ips_bans: Boolean($("xdp-sync-bans")?.checked),
+          sync_ips_feeds: Boolean($("xdp-sync-feeds")?.checked),
+          sync_geoip: Boolean($("xdp-sync-geoip")?.checked),
+          syn_guard_enabled: Boolean($("xdp-syn-guard")?.checked),
+          syn_pps_limit: Number($("xdp-syn-limit")?.value || 5000),
+          drop_malformed: Boolean($("xdp-drop-malformed")?.checked),
+        };
+        const res = await api("/api/xdp/settings", { method: "PUT", body: JSON.stringify(body) });
+        renderXdpPane(res.status);
+        if (res.result?.ok) {
+          toast(body.enabled ? "eBPF/XDP acoplado e sincronizado!" : "eBPF/XDP desativado com sucesso.", "success");
+        } else {
+          toast(res.result?.error || "Configuração salva com aviso no XDP.", "warning");
+        }
+      } catch (err) {
+        toast(err.message || "Erro ao aplicar XDP.", "error");
+      }
+    });
+
+    $("btn-xdp-build")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/xdp/build", { method: "POST" });
+        toast(`fw_xdp.o compilado (${res.size_bytes || 0} bytes).`, "success");
+        await loadXdpStatus();
+      } catch (err) {
+        toast(err.message || "Falha ao compilar fw_xdp.c.", "error");
+      }
+    });
+
+    $("btn-xdp-sync")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/xdp/sync", { method: "POST" });
+        renderXdpPane(res.status);
+        toast(
+          res.sync?.ok
+            ? `Mapas sincronizados (${res.sync.blacklist_hash || 0} hash, ${res.sync.blacklist_lpm || 0} LPM).`
+            : res.sync?.reason || "Mapas XDP ainda não ativos.",
+          res.sync?.ok ? "success" : "warning"
+        );
+      } catch (err) {
+        toast(err.message || "Erro ao sincronizar BPF Maps.", "error");
+      }
+    });
+
+    $("btn-xdp-detach")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/xdp/detach", { method: "POST", body: JSON.stringify({ interfaces: [] }) });
+        renderXdpPane(res.status);
+        toast("XDP desacoplado das interfaces.", "success");
+      } catch (err) {
+        toast(err.message || "Erro ao desacoplar XDP.", "error");
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
@@ -6752,6 +6934,7 @@
     bindV5Events();
     bindV51Events();
     bindV7Events();
+    bindXdpEvents();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

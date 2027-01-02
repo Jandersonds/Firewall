@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 MAX_RPC_MESSAGE_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap per NDJSON frame
 DEFAULT_ENGINE_SOCKET = "/run/fw/engine.sock"
 
-# Immutable allowlist of the exact 29 packages catalogued in packages_manager.py.
+# Immutable allowlist of the exact 33 packages catalogued in packages_manager.py.
 # Independently enforced inside fw-engine so a compromised fw-web can never pass
 # arbitrary package names or apt-get flags.
 ALLOWED_PACKAGES: frozenset[str] = frozenset({
@@ -44,6 +44,10 @@ ALLOWED_PACKAGES: frozenset[str] = frozenset({
     "python3-venv",
     "python3-pip",
     "git",
+    "clang",
+    "llvm",
+    "bpftool",
+    "libbpf-dev",
 })
 
 ESSENTIAL_PACKAGES: frozenset[str] = frozenset({
@@ -546,6 +550,75 @@ class PackageNameParams(StrictModel):
         return name
 
 
+# --- eBPF / XDP Fast-Path & Anti-DDoS (Phase 3) ---
+
+class XdpApplyParams(StrictModel):
+    enabled: bool = True
+    mode: Literal["auto", "drv", "generic"] = "auto"
+    dry_run: bool = False
+    interfaces: list[str] = Field(default_factory=list, max_length=16)
+    syn_guard_enabled: bool = False
+    syn_pps_limit: int = Field(default=5000, ge=100, le=10_000_000)
+    drop_malformed: bool = True
+
+    @field_validator("interfaces")
+    @classmethod
+    def _chk_ifaces(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for ifc in v:
+            s = (ifc or "").strip()
+            if not _IFACE_RE.match(s):
+                raise ValueError(f"Interface inválida: {ifc!r}")
+            out.append(s)
+        return out
+
+
+class XdpDetachParams(StrictModel):
+    interfaces: list[str] = Field(default_factory=list, max_length=16)
+
+    @field_validator("interfaces")
+    @classmethod
+    def _chk_ifaces(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for ifc in v:
+            s = (ifc or "").strip()
+            if not _IFACE_RE.match(s):
+                raise ValueError(f"Interface inválida: {ifc!r}")
+            out.append(s)
+        return out
+
+
+class XdpSyncMapsParams(StrictModel):
+    whitelist_cidrs: list[str] = Field(default_factory=list, max_length=4096)
+    blacklist_exact: list[str] = Field(default_factory=list, max_length=65536)
+    blacklist_cidrs: list[str] = Field(default_factory=list, max_length=100000)
+    source_tag: Literal["manual", "crowdsec", "suricata", "feed", "geoip", "ips", "soar"] = "ips"
+    replace: bool = True
+
+    @field_validator("whitelist_cidrs", "blacklist_exact", "blacklist_cidrs")
+    @classmethod
+    def _chk_v4_list(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            net = ipaddress.ip_network((raw or "").strip(), strict=False)
+            if net.version != 4:
+                continue
+            out.append(str(net.network_address) if net.prefixlen == 32 else str(net))
+        return out
+
+
+class XdpUpdateEntryParams(StrictModel):
+    op: Literal["add", "delete"]
+    target: str
+    list_type: Literal["whitelist", "blacklist"] = "blacklist"
+    source_tag: Literal["manual", "crowdsec", "suricata", "feed", "geoip", "ips", "soar"] = "manual"
+
+    @field_validator("target")
+    @classmethod
+    def _chk_target(cls, v: str) -> str:
+        return _validate_ip_or_cidr(v)
+
+
 # --- Telemetry Ring-Buffer ---
 
 class TelemetrySnapshotParams(StrictModel):
@@ -603,6 +676,13 @@ ACTION_SCHEMAS: dict[str, type[StrictModel]] = {
     "package_install": PackageNameParams,
     "package_remove": PackageNameParams,
     "package_job_status": EmptyParams,
+    "xdp_status": EmptyParams,
+    "xdp_build": EmptyParams,
+    "xdp_apply": XdpApplyParams,
+    "xdp_detach": XdpDetachParams,
+    "xdp_sync_maps": XdpSyncMapsParams,
+    "xdp_update_entry": XdpUpdateEntryParams,
+    "xdp_read_stats": EmptyParams,
     "get_telemetry_snapshot": TelemetrySnapshotParams,
     "get_telemetry_history": TelemetryHistoryParams,
     "reset_traffic_history": EmptyParams,

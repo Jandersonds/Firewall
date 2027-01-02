@@ -339,6 +339,11 @@
               <strong id="traffic-kpi-pps" class="metric-value mono">0 pkt/s</strong>
               <span id="traffic-kpi-health" class="metric-sub mono">0 erros · 0 drops</span>
             </article>
+            <article class="metric-card">
+              <span class="metric-label">eBPF / XDP Drops</span>
+              <strong id="traffic-kpi-xdp-drops" class="metric-value mono">0 pkt/s</strong>
+              <span id="traffic-kpi-xdp-sub" class="metric-sub mono">XDP inativo · 0 total</span>
+            </article>
           </div>
 
           <section class="panel">
@@ -2180,6 +2185,7 @@
               <button type="button" class="ids-tab" data-ngfw-tab="crowdsec">CrowdSec (Reputação)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="zeek">Zeek (Forense Passiva)</button>
               <button type="button" class="ids-tab" data-ngfw-tab="siem">SIEM (Graylog / Wazuh)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="xdp">eBPF / XDP (Borda)</button>
             </div>
             <div class="action-row">
               <button type="button" id="btn-ngfw-refresh" class="btn btn-ghost btn-sm">Atualizar</button>
@@ -2556,6 +2562,126 @@
                   </div>
                 </div>
                 <pre id="ngfw-siem-preview" class="ids-code-preview"></pre>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 5: eBPF / XDP Fast-Path & Anti-DDoS (FW v8.0 Fase 3) -->
+          <div id="ngfw-pane-xdp" class="ids-pane form-stack hidden">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">Status eBPF / XDP</span>
+                <strong id="xdp-kpi-state" class="metric-value mono">INATIVO</strong>
+                <span id="xdp-kpi-mode" class="metric-sub">Modo: auto (drv → generic)</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Pacotes Descartados</span>
+                <strong id="xdp-kpi-drops" class="metric-value mono">0</strong>
+                <span id="xdp-kpi-drop-bytes" class="metric-sub mono">0 B descartados na NIC</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Taxa de Descarte</span>
+                <strong id="xdp-kpi-pps" class="metric-value mono">0 pkt/s</strong>
+                <span id="xdp-kpi-pass" class="metric-sub mono">0 pkt liberados (XDP_PASS)</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Entradas BPF Maps</span>
+                <strong id="xdp-kpi-maps" class="metric-value mono">0</strong>
+                <span id="xdp-kpi-maps-sub" class="metric-sub mono">0 hash · 0 LPM · 0 WL</span>
+              </article>
+            </div>
+
+            <div id="xdp-toolchain-note" class="ids-notice">
+              <div>
+                <strong>Camada de Borda Pré-Kernel (<code>XDP_DROP</code>):</strong> Descarta IPs do CrowdSec, Auto-Ban do Suricata, Threat Intel e GeoIP antes mesmo da alocação de <code>sk_buff</code>.
+                <div id="xdp-toolchain-pills" class="prtg-pill-row" style="margin-top:8px"></div>
+              </div>
+            </div>
+
+            <div class="split-grid">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Configuração XDP &amp; Anti-DDoS</h2>
+                    <p class="panel-subtitle">Gerenciado exclusivamente pelo <code>fw-engine</code> (root) via JSON-RPC. Fallback automático para <code>xdpgeneric</code> em NICs virtuais (<code>virtio</code>).</p>
+                  </div>
+                </div>
+                <form id="xdp-settings-form" class="form-stack">
+                  <div class="suri-eve-toggles">
+                    <label class="toggle-inline">
+                      <input type="checkbox" id="xdp-enabled" />
+                      <span>Ativar XDP Fast-Path</span>
+                    </label>
+                    <label class="toggle-inline" title="Conta os descartes sem bloquear pacotes (teste seguro)">
+                      <input type="checkbox" id="xdp-dry-run" />
+                      <span>Modo Monitor (Dry-Run)</span>
+                    </label>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="xdp-mode">Modo de Acoplamento</label>
+                      <select id="xdp-mode">
+                        <option value="auto">Automático (drv → generic)</option>
+                        <option value="drv">Nativo Driver (xdpdrv)</option>
+                        <option value="generic">Genérico SKB (xdpgeneric)</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label for="xdp-interfaces">Interfaces (vazio = WAN1/WAN2)</label>
+                      <input type="text" id="xdp-interfaces" class="mono" placeholder="ens4, ens5" />
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label>Fontes Sincronizadas nos BPF Maps</label>
+                    <div class="suri-eve-toggles">
+                      <label class="checkbox-inline"><input type="checkbox" id="xdp-sync-crowdsec" checked /><span>CrowdSec</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="xdp-sync-bans" checked /><span>IPS / Suricata Bans</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="xdp-sync-feeds" checked /><span>Threat Intel Feeds</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" id="xdp-sync-geoip" checked /><span>GeoIP</span></label>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <label class="checkbox-inline">
+                      <input type="checkbox" id="xdp-syn-guard" />
+                      <span>Anti SYN-Flood na Borda</span>
+                    </label>
+                    <div class="form-group">
+                      <label for="xdp-syn-limit">Limite SYN (pkt/s)</label>
+                      <input type="number" id="xdp-syn-limit" min="100" max="10000000" value="5000" class="mono" />
+                    </div>
+                  </div>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="xdp-drop-malformed" checked />
+                    <span>Descartar pacotes IPv4 malformados / IHL inválido</span>
+                  </label>
+                  <div class="action-row" style="flex-wrap:wrap">
+                    <button type="submit" class="btn btn-primary btn-sm">Aplicar &amp; Acoplar XDP</button>
+                    <button type="button" id="btn-xdp-build" class="btn btn-secondary btn-sm">Compilar fw_xdp.c</button>
+                    <button type="button" id="btn-xdp-sync" class="btn btn-secondary btn-sm">Sincronizar BPF Maps</button>
+                    <button type="button" id="btn-xdp-detach" class="btn btn-ghost btn-sm">Desacoplar XDP</button>
+                  </div>
+                  <p id="xdp-last-meta" class="panel-subtitle mono" style="margin-top:4px">—</p>
+                </form>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Interfaces Acopladas &amp; Contadores Per-CPU</h2>
+                    <p class="panel-subtitle">Telemetria direta de <code>fw_xdp_stats</code> via <code>bpftool</code>.</p>
+                  </div>
+                </div>
+                <div class="table-wrap" style="margin-bottom:14px">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>Interface</th><th>Modo</th><th>Prog ID</th><th>Nome</th></tr>
+                    </thead>
+                    <tbody id="xdp-attached-tbody">
+                      <tr><td colspan="4" class="empty-cell">Nenhuma interface acoplada ao XDP.</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div id="xdp-counters-list" class="cc-stat-list"></div>
               </section>
             </div>
           </div>

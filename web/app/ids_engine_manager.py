@@ -146,7 +146,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "severity": 2,
         "name": "SMB Port 445 External Probe",
         "description": "Tentativa externa de conexão ao compartilhamento SMB (445/TCP).",
-        "rule": 'alert tcp $EXTERNAL_NET any -> $HOME_NET 445 (msg:"FW-IDS Sondagem Externa SMB 445"; flags:S; classtype:attempted-recon; sid:9000007; rev:1;)',
+        "rule": 'alert tcp $EXTERNAL_NET any -> $HOME_NET 445 (msg:"FW-IDS Sondagem Externa SMB 445"; flow:to_server; flags:S; classtype:attempted-recon; sid:9000007; rev:1;)',
     },
     {
         "sid": 9000008,
@@ -154,7 +154,7 @@ BUILTIN_SIGNATURES: list[dict[str, Any]] = [
         "severity": 2,
         "name": "RDP Port 3389 External Probe",
         "description": "Tentativa externa de acesso direto ao Windows RDP (3389/TCP).",
-        "rule": 'alert tcp $EXTERNAL_NET any -> $HOME_NET 3389 (msg:"FW-IDS Sondagem Externa RDP 3389"; flags:S; classtype:attempted-recon; sid:9000008; rev:1;)',
+        "rule": 'alert tcp $EXTERNAL_NET any -> $HOME_NET 3389 (msg:"FW-IDS Sondagem Externa RDP 3389"; flow:to_server; flags:S; classtype:attempted-recon; sid:9000008; rev:1;)',
     },
     {
         "sid": 9000009,

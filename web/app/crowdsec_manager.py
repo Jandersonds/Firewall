@@ -240,6 +240,8 @@ class CrowdSecManager:
         res = self._run(["cscli", "decisions", "add", "--ip", ip_val, "--duration", dur, "--reason", clean_reason], timeout=12)
         if res.returncode != 0:
             raise CrowdSecError((res.stderr or res.stdout or "Falha ao adicionar banimento CrowdSec.").strip()[:200])
+        if getattr(self, "xdp_manager", None) is not None:
+            self.xdp_manager.sync_single_ban("add", ip_val, source_tag="crowdsec")
         self.firewall.log_audit(actor, "crowdsec_ban", f"{ip_val} por {dur}: {clean_reason}")
         return {"ok": True, "status": self.get_status()}
 
@@ -250,6 +252,8 @@ class CrowdSecManager:
         res = self._run(["cscli", "decisions", "delete", "--ip", ip_val], timeout=12)
         if res.returncode != 0:
             raise CrowdSecError((res.stderr or res.stdout or "Falha ao remover decisão CrowdSec.").strip()[:200])
+        if getattr(self, "xdp_manager", None) is not None:
+            self.xdp_manager.sync_single_ban("delete", ip_val, source_tag="crowdsec")
         self.firewall.log_audit(actor, "crowdsec_unban", ip_val)
         return {"ok": True, "status": self.get_status()}
 

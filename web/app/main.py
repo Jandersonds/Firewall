@@ -73,6 +73,8 @@ from .models import (
     VlanCreate,
     VpnPeerCreate,
     VpnSettingsUpdate,
+    XdpDetachRequest,
+    XdpSettingsUpdate,
     ZeekSiemSettingsUpdate,
     ZonesApplyRequest,
 )
@@ -92,6 +94,7 @@ from .system_monitor import SystemMonitor
 from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
 from .vpn_manager import VpnError, VpnManager
+from .xdp_manager import XdpError, XdpManager
 from .zeek_siem_manager import ZeekSiemError, ZeekSiemManager
 from .zones_manager import ZonesManager
 
@@ -147,6 +150,9 @@ def create_app(
     ngfw_l7 = NgfwL7Manager(cfg, fw)
     crowdsec_mgr = CrowdSecManager(cfg, fw)
     zeek_siem = ZeekSiemManager(cfg, fw, zones_manager=zones)
+    xdp_mgr = XdpManager(cfg, fw, zones_manager=zones, ips_manager=ips, crowdsec_manager=crowdsec_mgr)
+    ips.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
+    crowdsec_mgr.xdp_manager = xdp_mgr  # type: ignore[attr-defined]
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
     objects_mgr = ObjectsManager(cfg, fw)
@@ -162,7 +168,7 @@ def create_app(
     app = FastAPI(
         title="FW",
         version="8.0.0",
-        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Fase 2: nftables inet atômico + separação de privilégios fw-engine/fw-web + Ring-Buffer + Prometheus /metrics).",
+        description="Appliance NGFW Enterprise de Alta Performance (v8.0 Fase 3: nftables inet + Split-Privilege + eBPF/XDP Fast-Path + Prometheus /metrics).",
     )
 
     app.state.settings = cfg
@@ -173,6 +179,7 @@ def create_app(
     app.state.ids_engines = ids_engines
     app.state.ngfw_l7 = ngfw_l7
     app.state.crowdsec = crowdsec_mgr
+    app.state.xdp = xdp_mgr
     app.state.zeek_siem = zeek_siem
     app.state.network = net
     app.state.firewall = fw
@@ -1267,6 +1274,9 @@ def create_app(
         ids_cfg = ids_st.get("config", {})
         ids_bins = ids_st.get("binaries", {})
         ids_sum = ids_st.get("alerts_summary", {})
+        xdp_st = xdp_mgr.get_status()
+        xdp_cfg = xdp_st.get("config") or {}
+        xdp_stats = xdp_st.get("stats") or {}
 
         return {
             "firewall": fw_ov,
@@ -1282,6 +1292,15 @@ def create_app(
                 "banned_count": ips_st["totals"]["banned_count"],
                 "feed_entries": ips_st["totals"]["feed_entries"] + ips_st["totals"]["geoip_entries"],
                 "drops": ips_st["totals"]["drops"],
+            },
+            "xdp": {
+                "enabled": bool(xdp_cfg.get("enabled", False)),
+                "active": bool(xdp_st.get("active", False)),
+                "mode": xdp_cfg.get("mode", "auto"),
+                "attached": xdp_stats.get("attached") or {},
+                "total_drops": int(xdp_stats.get("total_drops") or 0),
+                "drop_pps": int(xdp_stats.get("drop_pps") or 0),
+                "map_entries": xdp_stats.get("map_entries") or {},
             },
             "ids_engines": {
                 "suricata_enabled": bool(ids_cfg.get("suricata_enabled", False)),
@@ -1317,6 +1336,12 @@ def create_app(
             },
             "objects_count": objects_mgr.list_status()["total"],
             "ngfw_layers": {
+                "edge_xdp": {
+                    "enabled": bool(xdp_cfg.get("enabled", False)),
+                    "active": bool(xdp_st.get("active", False)),
+                    "attached_count": len(xdp_stats.get("attached") or {}),
+                    "total_drops": int(xdp_stats.get("total_drops") or 0),
+                },
                 "wan_suricata": {
                     "enabled": bool(ids_cfg.get("suricata_enabled", False)),
                     "mode": ids_cfg.get("suricata_mode", "ids"),
@@ -1687,12 +1712,54 @@ def create_app(
                         for s in (fw_ov.get("sets") or [])
                     ],
                     "services": h.get("services") or [],
+                    "xdp": xdp_mgr.get_stats_only(),
                 }
             except Exception:
                 snapshot = {}
 
         body = render_prometheus_metrics(snapshot, engine_up=engine_up)
         return Response(content=body, media_type=PROMETHEUS_CONTENT_TYPE)
+
+    # --- v8.0 Phase 3: eBPF / XDP Fast-Path & Anti-DDoS ---
+
+    @app.get("/api/xdp")
+    def get_xdp_status(user: str = require_user):
+        return xdp_mgr.get_status()
+
+    @app.get("/api/xdp/stats")
+    def get_xdp_stats(user: str = require_user):
+        return xdp_mgr.get_stats_only()
+
+    @app.put("/api/xdp/settings")
+    def update_xdp_settings(body: XdpSettingsUpdate, user: str = require_user):
+        try:
+            return xdp_mgr.apply_settings(body.model_dump(), actor=user)
+        except (XdpError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/xdp/build")
+    def build_xdp(user: str = require_user):
+        try:
+            res = xdp_mgr.build(actor=user)
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=res.get("error") or "Falha ao compilar fw_xdp.c.")
+            return res
+        except XdpError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/xdp/sync")
+    def sync_xdp(user: str = require_user):
+        try:
+            return {"sync": xdp_mgr.sync_maps(actor=user, replace=True), "status": xdp_mgr.get_status()}
+        except XdpError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/xdp/detach")
+    def detach_xdp(body: Optional[XdpDetachRequest] = None, user: str = require_user):
+        try:
+            return xdp_mgr.detach(actor=user, interfaces=(body.interfaces if body else None))
+        except XdpError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     return app
 

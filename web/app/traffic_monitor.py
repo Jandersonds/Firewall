@@ -321,9 +321,15 @@ class InterfaceTrafficMonitor:
             })
 
         agg_points = [
-            {"ts": p.get("ts"), "rx_bps": int(p.get("wan_rx_bps") or 0), "tx_bps": int(p.get("wan_tx_bps") or 0)}
+            {
+                "ts": p.get("ts"),
+                "rx_bps": int(p.get("wan_rx_bps") or 0),
+                "tx_bps": int(p.get("wan_tx_bps") or 0),
+                "xdp_drop_pps": int(p.get("xdp_drop_pps") or 0),
+            }
             for p in (snap.get("points") or [])
         ]
+        xdp_info = dict(snap.get("xdp") or {})
         wan_rx_series = [p["rx_bps"] for p in agg_points]
         wan_tx_series = [p["tx_bps"] for p in agg_points]
         wan_nics = [i for i in ifaces_out if i["is_wan"]]
@@ -334,6 +340,7 @@ class InterfaceTrafficMonitor:
             "window_seconds": window_seconds,
             "since": snap.get("since") or self._since,
             "source": "fw-engine-ringbuffer",
+            "xdp": xdp_info,
             "summary": {
                 "wan_rx_bps": wan_rx_bps,
                 "wan_tx_bps": wan_tx_bps,
@@ -352,6 +359,9 @@ class InterfaceTrafficMonitor:
                 "total_pps": 0.0,
                 "total_errors": sum(i["stats"]["rx_errors"] + i["stats"]["tx_errors"] for i in ifaces_out),
                 "total_drops": sum(i["stats"]["rx_drops"] + i["stats"]["tx_drops"] for i in ifaces_out),
+                "xdp_drop_pps": int(xdp_info.get("drop_pps") or 0),
+                "xdp_total_drops": int(xdp_info.get("total_drops") or 0),
+                "xdp_active": bool(xdp_info.get("attached")),
             },
             "wan_aggregate": {
                 "name": "__wan_total__",

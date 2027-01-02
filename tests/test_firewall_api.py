@@ -2235,7 +2235,7 @@ def test_v7_ngfw_4layers_api_and_parsers(tmp_path: Path):
     # Central de Pacotes lists all 30 packages including NGFW & SIEM
     pkgs = client.get("/api/packages", headers=headers).json()["packages"]
     names = {p["name"] for p in pkgs}
-    assert len(pkgs) == 29
+    assert len(pkgs) == 33
     assert {"nftables", "crowdsec", "crowdsec-firewall-bouncer-nftables", "zeek-lts", "wazuh-agent"}.issubset(names)
 
 
@@ -2342,8 +2342,8 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
     from app.engine_daemon import EngineDaemon, is_peer_authorized
     from app.engine_protocol import ALLOWED_PACKAGES, ESSENTIAL_PACKAGES, validate_rpc_request
 
-    # 1. Immutable 29-package allowlist & zero arbitrary shell actions
-    assert len(ALLOWED_PACKAGES) == 29
+    # 1. Immutable 33-package allowlist & zero arbitrary shell actions
+    assert len(ALLOWED_PACKAGES) == 33
     assert "nftables" in ESSENTIAL_PACKAGES
     for forbidden_action in ("exec_cmd", "run_shell", "bash", "apt_exec"):
         with pytest.raises(ValueError):
@@ -2415,7 +2415,7 @@ def test_v8_phase2_rpc_allowlist_peercred_and_unix_socket(tmp_path: Path):
         ping = client.ping()
         assert ping["status"] == "ok"
         assert ping["phase"] == 2
-        assert ping["allowed_packages_count"] == 29
+        assert ping["allowed_packages_count"] == 33
 
         snap = client.call("get_telemetry_snapshot", {"window_seconds": 300})
         assert snap["max_samples"] == 900
@@ -2525,3 +2525,147 @@ def test_v8_phase2_pbkdf2_env_strip_and_systemd_hardening(tmp_path: Path):
 
     assert "/run/fw 0750 root fw-ui" in tmpfiles
 
+
+def test_v8_phase3_xdp_helpers_rpc_metrics_and_api(tmp_path: Path):
+    import json as _json
+    import struct as _struct
+    from app.engine_protocol import ALLOWED_PACKAGES, validate_rpc_request
+    from app.ids_engine_manager import BUILTIN_SIGNATURES
+    from app.metrics_exporter import render_prometheus_metrics
+    from app.packages_manager import FIREWALL_PACKAGES
+    from app.xdp_manager import (
+        encode_ipv4_hash_key_hex,
+        encode_lpm_v4_key_hex,
+        parse_bpftool_net_attached,
+        parse_bpftool_stats_dump,
+        split_ipv4_targets,
+    )
+
+    # 1. Immutable allowlist parity (33 packages incl. eBPF/XDP toolchain)
+    pkg_names = {p["name"] for p in FIREWALL_PACKAGES}
+    assert ALLOWED_PACKAGES == pkg_names
+    assert {"clang", "llvm", "bpftool", "libbpf-dev"}.issubset(ALLOWED_PACKAGES)
+
+    # 2. BPF key encoders & IPv4/CIDR splitter
+    assert encode_lpm_v4_key_hex("198.51.100.0/24") == ["18", "00", "00", "00", "c6", "33", "64", "00"]
+    assert encode_ipv4_hash_key_hex("203.0.113.10/32") == ["cb", "00", "71", "0a"]
+    exact, cidrs = split_ipv4_targets(["203.0.113.10", "203.0.113.10/32", "198.51.100.0/24", "2001:db8::1", "bad-ip"])
+    assert exact == ["203.0.113.10"]
+    assert cidrs == ["198.51.100.0/24"]
+
+    # 3. bpftool stats dump parser (raw hex + BTF formatted formats)
+    raw_dump = _json.dumps([
+        {
+            "key": ["01", "00", "00", "00"],
+            "values": [
+                {"cpu": 0, "value": [f"{b:02x}" for b in _struct.pack("<QQ", 120, 9600)]},
+                {"cpu": 1, "value": [f"{b:02x}" for b in _struct.pack("<QQ", 80, 6400)]},
+            ],
+        },
+        {
+            "formatted": {
+                "key": 2,
+                "values": [{"cpu": 0, "value": {"packets": 55, "bytes": 4400}}],
+            }
+        },
+        {
+            "formatted": {
+                "key": 0,
+                "values": [{"cpu": 0, "value": {"packets": 1000, "bytes": 640000}}],
+            }
+        },
+    ])
+    parsed_stats = parse_bpftool_stats_dump(raw_dump)
+    assert parsed_stats["available"] is True
+    assert parsed_stats["counters"]["drop_hash"] == {"packets": 200, "bytes": 16000}
+    assert parsed_stats["counters"]["drop_lpm"] == {"packets": 55, "bytes": 4400}
+    assert parsed_stats["total_drops"] == 255
+    assert parsed_stats["drop_bytes"] == 20400
+
+    # 4. bpftool net list parser
+    net_json = _json.dumps([
+        {"xdp": [{"devname": "ens4", "mode": "driver", "id": 42, "name": "fw_xdp_edge_filter"}]},
+        {"xdp": [{"devname": "ens5", "mode": "generic", "id": 42, "name": "fw_xdp_edge_filter"}]},
+    ])
+    attached = parse_bpftool_net_attached(net_json)
+    assert attached["ens4"]["mode"] == "drv"
+    assert attached["ens5"]["mode"] == "generic"
+
+    # 5. Strict Pydantic RPC validation for xdp_* actions
+    req, params = validate_rpc_request({
+        "id": "x1",
+        "action": "xdp_apply",
+        "params": {"enabled": True, "mode": "auto", "interfaces": ["ens4", "ens5"], "syn_guard_enabled": True, "syn_pps_limit": 2500},
+    })
+    assert req.action == "xdp_apply" and params.syn_pps_limit == 2500
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "x2", "action": "xdp_apply", "params": {"interfaces": ["eth0;id"]}})
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "x3", "action": "xdp_update_entry", "params": {"op": "add", "target": "not-an-ip"}})
+    with pytest.raises(ValueError):
+        validate_rpc_request({"id": "x4", "action": "xdp_status", "params": {"extra": 1}})
+
+    # 6. Prometheus exporter renders fw_xdp_* metrics
+    prom = render_prometheus_metrics({
+        "health": {"cpu_pct": 12.5, "memory": {"pct": 33.0}, "conntrack": {"count": 10, "max": 1000}},
+        "xdp": {
+            "attached": attached,
+            "drop_pps": 140,
+            "total_drops": 255,
+            "counters": parsed_stats["counters"],
+            "map_entries": {"whitelist_lpm": 3, "blacklist_hash": 120, "blacklist_lpm": 450},
+        },
+    })
+    assert "fw_xdp_enabled 1" in prom
+    assert "fw_xdp_attached_interfaces 2" in prom
+    assert "fw_xdp_drop_pps 140" in prom
+    assert "fw_xdp_drops_total 255" in prom
+    assert 'fw_xdp_packets_total{action="drop_hash"} 200' in prom
+    assert 'fw_xdp_map_entries{map="blacklist_lpm"} 450' in prom
+
+    # 7. REST API, Control Center, and /metrics integration
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    st = client.get("/api/xdp", headers=headers)
+    assert st.status_code == 200
+    assert "toolchain" in st.json() and "stats" in st.json()
+
+    upd = client.put("/api/xdp/settings", json={"enabled": False, "mode": "auto", "dry_run": True, "syn_guard_enabled": True, "syn_pps_limit": 3000}, headers=headers)
+    assert upd.status_code == 200
+    assert upd.json()["status"]["config"]["syn_pps_limit"] == 3000
+
+    assert client.put("/api/xdp/settings", json={"interfaces": ["ens4;rm"]}, headers=headers).status_code == 422
+
+    cc = client.get("/api/control-center", headers=headers).json()
+    assert "xdp" in cc and "edge_xdp" in cc["ngfw_layers"]
+
+    metrics = client.get("/metrics", headers=headers)
+    assert metrics.status_code == 200
+    assert "fw_xdp_enabled" in metrics.text
+
+    # 8. Suricata 9000007 / 9000008 have flow:to_server; (zero warnings)
+    for sid in (9000007, 9000008):
+        sig = next(s for s in BUILTIN_SIGNATURES if s["sid"] == sid)
+        assert "flow:to_server;" in sig["rule"]
+
+    # 9. Phase 3 systemd hardening directives (fw-web SAFE + fw-engine CAP_BPF)
+    root = Path(__file__).resolve().parent.parent
+    eng_unit = (root / "systemd" / "fw-engine.service").read_text(encoding="utf-8")
+    web_unit = (root / "systemd" / "fw-web.service").read_text(encoding="utf-8")
+    for cap in ("CAP_BPF", "CAP_PERFMON", "CAP_SYS_RESOURCE"):
+        assert cap in eng_unit
+    for d in (
+        "PrivateDevices=yes",
+        "ProtectHostname=yes",
+        "ProtectClock=yes",
+        "ProtectProc=invisible",
+        "RestrictNamespaces=yes",
+        "RestrictRealtime=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "LockPersonality=yes",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+    ):
+        assert d in web_unit, f"Missing {d} in fw-web.service"
+    assert (root / "web" / "app" / "ebpf" / "fw_xdp.c").exists()
