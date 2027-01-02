@@ -5,33 +5,48 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from urllib.parse import urlparse
+
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .access_control_manager import AccessControlError, AccessControlManager
 from .auth import (
+    AuthError,
+    LoginThrottle,
     SESSION_COOKIE_NAME,
+    change_admin_password,
     create_token,
     extract_token_from_request,
+    get_effective_admin_user,
+    is_using_default_password,
     make_auth_dependency,
     verify_credentials,
     verify_token,
 )
+from .backup_manager import BackupError, BackupManager
 from .config import Settings, load_settings
 from .dhcp_manager import DhcpError, DhcpHostManager
+from .ips_manager import IpsError, IpsManager
 from .iptables_manager import IptablesError, IptablesManager
 from .models import (
     AccessControlSettingsUpdate,
+    AlertSettingsUpdate,
     AllowedMacCreate,
     ChainCreate,
     DhcpPoolsUpdateRequest,
     DhcpReservation,
+    DiagRequest,
     FlushRequest,
+    FullBackupImportRequest,
     HostBlockRequest,
     IpForwardUpdate,
+    IpsBanCreate,
+    IpsSettingsUpdate,
     LoginRequest,
     MasqueradeCreate,
+    PasswordChangeRequest,
     PolicyUpdate,
     PortForwardCreate,
     PortalLoginRequest,
@@ -40,18 +55,25 @@ from .models import (
     ProxyGroupCreate,
     ProxySettingsUpdate,
     ProxyUserCreate,
+    QosRuleCreate,
+    QosSettingsUpdate,
     RawRestoreRequest,
     RuleCreate,
     RuleMoveRequest,
     SnapshotCreate,
     StaticRouteCreate,
     VlanCreate,
+    VpnPeerCreate,
+    VpnSettingsUpdate,
     ZonesApplyRequest,
 )
 from .network_manager import NetworkError, NetworkManager
 from .proxy_manager import ProxyError, ProxyManager
+from .qos_manager import QosError, QosManager
+from .system_monitor import SystemMonitor
 from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
+from .vpn_manager import VpnError, VpnManager
 from .zones_manager import ZonesManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -67,6 +89,10 @@ def create_app(
     proxy_manager: Optional[ProxyManager] = None,
     traffic_monitor: Optional[InterfaceTrafficMonitor] = None,
     access_control_manager: Optional[AccessControlManager] = None,
+    ips_manager: Optional[IpsManager] = None,
+    qos_manager: Optional[QosManager] = None,
+    vpn_manager: Optional[VpnManager] = None,
+    system_monitor: Optional[SystemMonitor] = None,
 ) -> FastAPI:
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
@@ -78,12 +104,31 @@ def create_app(
     traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
     access_control = access_control_manager or AccessControlManager(cfg, net, fw, zones, vlans, dhcp, proxy)
     proxy.access_control = access_control
+    vpn = vpn_manager or VpnManager(cfg, fw, zones)
+    sys_mon = system_monitor or SystemMonitor(
+        cfg,
+        fw,
+        proxy_manager=proxy,
+        dhcp_manager=dhcp,
+        access_control_manager=access_control,
+        vpn_manager=vpn,
+        traffic_monitor=traffic,
+    )
+    ips = ips_manager or IpsManager(cfg, net, fw, zones, alert_callback=sys_mon.dispatch_alert)
+    qos = qos_manager or QosManager(cfg, fw, zones)
+    backup = BackupManager(cfg, fw)
+    zones.alert_callback = sys_mon.dispatch_alert
+    login_throttle = LoginThrottle(
+        max_attempts=cfg.login_max_attempts,
+        window_seconds=300,
+        lockout_seconds=cfg.login_lockout_seconds,
+    )
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
         title="FW",
-        version="2.0.0",
-        description="Servidor web completo de gerenciamento de firewall iptables para Debian Linux.",
+        version="3.0.0",
+        description="Appliance web completo de gerenciamento de firewall Debian Linux (IPTables, IPS, QoS, WireGuard, Proxy/SNI e Dual-WAN).",
     )
 
     app.state.settings = cfg
@@ -95,6 +140,12 @@ def create_app(
     app.state.proxy = proxy
     app.state.traffic = traffic
     app.state.access_control = access_control
+    app.state.ips = ips
+    app.state.qos = qos
+    app.state.vpn = vpn
+    app.state.system_monitor = sys_mon
+    app.state.backup = backup
+    app.state.login_throttle = login_throttle
 
     # Start background Dual-WAN failover watcher if previously enabled in persisted config
     try:
@@ -130,14 +181,36 @@ def create_app(
                 proxy.sync_transparent_identities()
         except Exception:
             pass
+    if ips_manager is None and iptables_manager is None:
+        try:
+            i_cfg = ips.load_config()
+            if i_cfg.get("enabled"):
+                ips.sync_firewall(i_cfg)
+            ips.start_background_tasks()
+        except Exception:
+            pass
+    if system_monitor is None and iptables_manager is None:
+        try:
+            sys_mon.start()
+        except Exception:
+            pass
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-    # Captive Portal redirect middleware for HTTP port 80 requests redirected by iptables
+    # Security headers, CSRF Origin validation, and Captive Portal redirect middleware
     @app.middleware("http")
-    async def captive_portal_redirect_middleware(request: Request, call_next):
+    async def security_and_portal_middleware(request: Request, call_next):
         path = request.url.path or "/"
+        # Reject cross-origin mutating requests when Origin header is explicitly provided
+        if request.method in ("POST", "PUT", "DELETE", "PATCH") and path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            if origin and not request.headers.get("authorization", "").startswith("Bearer "):
+                origin_host = (urlparse(origin).netloc or "").lower()
+                req_netloc = (request.headers.get("host") or "").lower()
+                if origin_host and req_netloc and origin_host != req_netloc:
+                    return PlainTextResponse("Origem cross-site bloqueada.", status_code=403)
+
         if not path.startswith(("/api/", "/static/", "/portal", "/wpad.dat", "/proxy.pac")):
             req_host = (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
             if req_host and req_host != "testserver":
@@ -150,6 +223,10 @@ def create_app(
                         status_code=status.HTTP_302_FOUND,
                     )
         response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
@@ -178,10 +255,27 @@ def create_app(
 
     @app.post("/portal/login")
     def captive_portal_login(body: PortalLoginRequest, request: Request):
-        client_ip = request.client.host if request.client else ""
+        client_ip = request.client.host if request.client else "unknown"
+        throttle_key = f"portal:{client_ip}"
+        allowed, retry_after = login_throttle.check(throttle_key)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Muitas tentativas inválidas. Aguarde {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
         try:
-            return access_control.portal_login(client_ip, body.username, body.password)
+            res = access_control.portal_login(client_ip, body.username, body.password)
+            login_throttle.record_success(throttle_key)
+            return res
         except (AccessControlError, IptablesError) as exc:
+            locked, lock_secs = login_throttle.record_failure(throttle_key)
+            if locked:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Bloqueado temporariamente por tentativas inválidas ({lock_secs}s).",
+                    headers={"Retry-After": str(lock_secs)},
+                ) from exc
             raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     @app.post("/portal/logout")
@@ -209,9 +303,9 @@ def create_app(
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "hostname": net.get_hostname()}
+        return {"status": "ok", "version": "3.0.0", "hostname": net.get_hostname()}
 
-    # --- Authentication ---
+    # --- Authentication & Hardening ---
 
     @app.get("/api/auth/me")
     def auth_me(request: Request):
@@ -222,33 +316,87 @@ def create_app(
         return {
             "authenticated": True,
             "username": user,
-            "using_default_password": cfg.using_default_password,
+            "effective_admin_user": get_effective_admin_user(cfg),
+            "using_default_password": is_using_default_password(cfg),
+            "tls_enabled": cfg.tls_enabled,
             "rollback_timeout_seconds": cfg.rollback_timeout_seconds,
             "panel_port": cfg.port,
         }
 
     @app.post("/api/auth/login")
-    def login(body: LoginRequest, response: Response):
+    def login(body: LoginRequest, request: Request, response: Response):
+        client_ip = request.client.host if request.client else "unknown"
+        throttle_key = f"admin:{client_ip}"
+        allowed, retry_after = login_throttle.check(throttle_key)
+        if not allowed:
+            fw.log_audit(body.username, "login_locked", f"IP {client_ip} bloqueado ({retry_after}s)", status="denied")
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Muitas tentativas inválidas. Aguarde {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
         if not verify_credentials(body.username, body.password, cfg):
-            fw.log_audit(body.username, "login_failed", "Credenciais inválidas", status="denied")
+            newly_locked, lock_secs = login_throttle.record_failure(throttle_key)
+            fw.log_audit(body.username, "login_failed", f"Credenciais inválidas ({client_ip})", status="denied")
+            if newly_locked:
+                if client_ip not in ("unknown", "testclient"):
+                    ips.auto_ban_if_enabled(client_ip, "Brute-force no login do painel FW", source="login_bruteforce")
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=f"Conta bloqueada temporariamente por {lock_secs}s após múltiplas falhas.",
+                    headers={"Retry-After": str(lock_secs)},
+                )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Usuário ou senha inválidos.",
             )
+
+        login_throttle.record_success(throttle_key)
         token = create_token(body.username, cfg)
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=token,
             httponly=True,
+            secure=cfg.tls_enabled,
             samesite="lax",
             max_age=cfg.session_ttl_seconds,
         )
-        fw.log_audit(body.username, "login", "Sessão iniciada")
+        fw.log_audit(body.username, "login", f"Sessão iniciada ({client_ip})")
         return {
             "authenticated": True,
             "username": body.username,
             "token": token,
-            "using_default_password": cfg.using_default_password,
+            "using_default_password": is_using_default_password(cfg),
+        }
+
+    @app.post("/api/auth/change-password")
+    def change_password(body: PasswordChangeRequest, response: Response, user: str = require_user):
+        try:
+            updated = change_admin_password(
+                current_password=body.current_password,
+                new_password=body.new_password,
+                settings=cfg,
+                new_username=body.new_username,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        new_token = create_token(updated["username"], cfg)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=new_token,
+            httponly=True,
+            secure=cfg.tls_enabled,
+            samesite="lax",
+            max_age=cfg.session_ttl_seconds,
+        )
+        fw.log_audit(user, "password_changed", f"Credenciais atualizadas (usuário '{updated['username']}', sessões antigas revogadas)")
+        return {
+            "ok": True,
+            "username": updated["username"],
+            "token": new_token,
+            "using_default_password": False,
         }
 
     @app.post("/api/auth/logout")
@@ -261,9 +409,22 @@ def create_app(
     @app.get("/api/overview")
     def overview(user: str = require_user):
         try:
+            ips_st = ips.get_status()
+            vpn_st = vpn.get_status()
             return {
                 "firewall": fw.get_overview(),
                 "system": net.get_system_info(),
+                "health": sys_mon.get_health(),
+                "ips_summary": {
+                    "enabled": ips_st["config"].get("enabled", False),
+                    "banned_count": ips_st["totals"]["banned_count"],
+                    "drops_total": ips_st["totals"]["drops"]["total"],
+                },
+                "vpn_summary": {
+                    "enabled": vpn_st["config"].get("enabled", False),
+                    "total_peers": len(vpn_st["peers"]),
+                    "connected_peers": vpn_st["connected_peers"],
+                },
                 "interfaces": net.get_interfaces(),
                 "zones": zones.get_zones_status(),
                 "recent_audit": fw.get_audit_log(limit=12),
@@ -772,6 +933,171 @@ def create_app(
     @app.get("/api/audit")
     def get_audit(limit: int = Query(default=100, ge=1, le=500), user: str = require_user):
         return {"entries": fw.get_audit_log(limit=limit)}
+
+    # --- IPS & Threat Defense ---
+
+    @app.get("/api/ips")
+    def get_ips(user: str = require_user):
+        return ips.get_status()
+
+    @app.put("/api/ips/settings")
+    def update_ips_settings(body: IpsSettingsUpdate, user: str = require_user):
+        try:
+            return ips.update_settings(body, actor=user)
+        except (IpsError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ips/bans", status_code=status.HTTP_201_CREATED)
+    def add_ips_ban(body: IpsBanCreate, user: str = require_user):
+        try:
+            return ips.ban_ip(body, source="manual", actor=user)
+        except (IpsError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/ips/bans/{ip:path}")
+    def remove_ips_ban(ip: str, user: str = require_user):
+        try:
+            return ips.unban_ip(ip, actor=user)
+        except (IpsError, IptablesError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/ips/feeds/refresh")
+    def refresh_ips_feeds(user: str = require_user):
+        try:
+            return ips.refresh_feeds_and_geoip(actor=user)
+        except IpsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- QoS & Traffic Shaping ---
+
+    @app.get("/api/qos")
+    def get_qos(user: str = require_user):
+        return qos.get_status()
+
+    @app.put("/api/qos/settings")
+    def update_qos_settings(body: QosSettingsUpdate, user: str = require_user):
+        try:
+            return qos.update_settings(body, actor=user)
+        except QosError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/qos/rules", status_code=status.HTTP_201_CREATED)
+    def upsert_qos_rule(body: QosRuleCreate, user: str = require_user):
+        try:
+            return qos.upsert_rule(body, actor=user)
+        except QosError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/qos/rules/{rule_id}")
+    def delete_qos_rule(rule_id: str, user: str = require_user):
+        try:
+            return qos.delete_rule(rule_id, actor=user)
+        except QosError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- WireGuard VPN Server ---
+
+    @app.get("/api/vpn")
+    def get_vpn(user: str = require_user):
+        return vpn.get_status()
+
+    @app.put("/api/vpn/settings")
+    def update_vpn_settings(body: VpnSettingsUpdate, user: str = require_user):
+        try:
+            return vpn.update_settings(body, actor=user)
+        except VpnError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vpn/peers", status_code=status.HTTP_201_CREATED)
+    def add_vpn_peer(body: VpnPeerCreate, user: str = require_user):
+        try:
+            return vpn.add_peer(body, actor=user)
+        except VpnError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vpn/peers/{peer_id}/toggle")
+    def toggle_vpn_peer(peer_id: str, enabled: bool = Query(...), user: str = require_user):
+        try:
+            return vpn.toggle_peer(peer_id, enabled=enabled, actor=user)
+        except VpnError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/vpn/peers/{peer_id}")
+    def delete_vpn_peer(peer_id: str, user: str = require_user):
+        try:
+            return vpn.delete_peer(peer_id, actor=user)
+        except VpnError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/vpn/peers/{peer_id}/config")
+    def get_vpn_peer_config(peer_id: str, user: str = require_user):
+        try:
+            return vpn.get_peer_bundle(peer_id)
+        except VpnError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- System Health, SQLite History, Watchdog, Alerts & Diagnostics ---
+
+    @app.get("/api/system/health")
+    def get_system_health(user: str = require_user):
+        return {
+            **sys_mon.get_health(),
+            "login_throttle": login_throttle.snapshot(),
+        }
+
+    @app.get("/api/system/history")
+    def get_system_history(hours: int = Query(default=24, ge=1, le=168), user: str = require_user):
+        return sys_mon.get_history(hours=hours)
+
+    @app.get("/api/system/alerts")
+    def get_system_alerts(limit: int = Query(default=60, ge=1, le=200), user: str = require_user):
+        return {
+            "config": sys_mon.public_config(),
+            "log": sys_mon.get_alerts_log(limit=limit),
+        }
+
+    @app.put("/api/system/alerts/settings")
+    def update_alert_settings(body: AlertSettingsUpdate, user: str = require_user):
+        return {"config": sys_mon.update_config(body, actor=user)}
+
+    @app.post("/api/system/alerts/test")
+    def test_alerts(user: str = require_user):
+        return sys_mon.dispatch_alert(
+            "test",
+            "Teste de Notificação FW",
+            f"Alerta de teste disparado manualmente por '{user}'.",
+            force=True,
+        )
+
+    @app.post("/api/system/watchdog/run")
+    def run_watchdog(user: str = require_user):
+        actions = sys_mon.run_watchdog_once()
+        return {"actions": actions, "services": sys_mon.get_services_status()}
+
+    @app.post("/api/system/diag")
+    def run_diagnostic(body: DiagRequest, user: str = require_user):
+        return sys_mon.run_diagnostic(body)
+
+    # --- Full Appliance Backup & Restore ---
+
+    @app.get("/api/backup/export-full")
+    def export_full_backup(include_secrets: bool = Query(default=False), user: str = require_user):
+        try:
+            return backup.export_full(include_secrets=include_secrets, actor=user)
+        except BackupError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/backup/import-full")
+    def import_full_backup(body: FullBackupImportRequest, user: str = require_user):
+        try:
+            return backup.import_full(
+                bundle=body.bundle,
+                apply_firewall=body.apply_firewall,
+                safe_mode=body.safe_mode,
+                actor=user,
+            )
+        except (BackupError, IptablesError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app
 

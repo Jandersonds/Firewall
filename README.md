@@ -69,18 +69,19 @@ http://<IP_DO_SERVIDOR>:8080
 ## Funcionalidades Completas
 
 - **Tráfego WAN & Placas (Estilo PRTG)**: dashboard em tempo real (amostragem a cada 2s via `/proc/net/dev` e `/sys/class/net`) com gráfico interativo de **Download e Upload** para **WAN Agregado (`WAN1 + WAN2`)** e cada interface física/VLAN, janelas de `2m / 5m / 15m / 30m`, tooltip detalhado no gráfico, cards de sensores com status **UP / ALERTA / QUEDA**, sparklines ao vivo, pico, média, taxa de pacotes (`pkt/s`), erros e drops.
-- **Portas & Zonas (4 Interfaces)**: auto-detecção ou seleção manual de placas, DHCP/Estático, `interfaces.d`, NAT Dual-WAN automático e Failover `WAN1 → WAN2` com failback.
+- **Portas, Dual-WAN (Failover & Load Balance ECMP) & PBR**: auto-detecção ou seleção manual de placas, DHCP/Estático, `interfaces.d`, NAT Dual-WAN automático, Failover `WAN1 → WAN2` com failback, **Load Balance ECMP com pesos proporcionais** e **Roteamento por Política (PBR)** via `fwmark` / tabelas `101`/`102`.
+- **Segurança & IPS (Threat Defense)**: motor baseado em `ipset` + `iptables` com descarte de `INVALID`, Anti Port-Scan (`NULL/XMAS/FIN/SYN+FIN`), Anti SYN/ICMP Flood (`hashlimit`), **Threat Intelligence Feeds** (Spamhaus DROP, Feodo Tracker, Emerging Threats, FireHOL L1 + URLs customizadas), **Bloqueio GeoIP por país** (IPDeny), **whitelist protegida** e **Auto-Ban** com TTL (integrado à proteção contra força bruta no login).
+- **QoS & Controle de Banda (`tc HTB`)**: controle real de banda de Upload (WAN) e Download (LAN) com **`fq_codel`** e **`CAKE`** (anti-bufferbloat), prioridade automática para **VoIP** (DSCP EF / SIP `5060`) e regras por IP/CIDR com taxa garantida, teto e prioridade (1 a 4).
+- **VPN WireGuard**: servidor `wg0` completo com geração de chaves Curve25519, gestão de Peers (Full Tunnel ou Split Tunnel), regras `iptables` automáticas, exportação `.conf`, **QR Code SVG** (`qrencode`) e telemetria ao vivo (`handshake`, `endpoint`, `RX/TX`).
+- **Sistema, SQLite, Watchdog, Alertas & Diagnóstico**: painel de saúde (CPU, RAM, Disco, Conntrack, temperatura, serviços), histórico persistente em **SQLite (7 dias)**, **Watchdog** auto-cura para `squid` e `dnsmasq`, central de alertas via **Webhook**, **Telegram** e **SMTP** (com teste instantâneo e cooldown), além de caixa de diagnóstico segura (`ping`, `traceroute`, `dig`, teste TCP).
+- **Hardening do Painel**: troca de senha/usuário direto na interface (hash PBKDF2-HMAC-SHA256 com revogação imediata de sessões antigas), rate limiting / lockout contra força bruta (HTTP `429`), validação CSRF de origem, cabeçalhos de segurança HTTP e **HTTPS opcional (`FIREWALL_TLS=1`)**.
+- **Backup Completo do Appliance**: exporte e importe em 1 clique um único bundle `.json` com todas as configurações (`interfaces`, `vlans`, `dhcp`, `proxy`, `access_control`, `ips`, `qos`, `vpn`, `alerts`) + `rules.v4`, com redação opcional de segredos e snapshot pré-restore automático.
+- **UX Moderna (`Ctrl+K` & Tema Claro/Escuro)**: **Command Palette global (`Ctrl+K`)** para navegação e ações rápidas em qualquer tela e alternador **Claro / Escuro** persistido no navegador.
 - **VLANs (802.1Q)**: crie múltiplas subinterfaces VLAN sobre a mesma porta Trunk (ex.: `ens5.10`, `ens5.20`, `ens5.30`) direto pelo painel web — sem precisar de novas placas físicas — com persistência em `/etc/network/interfaces.d/99-fw-vlans`, módulo `8021q` no boot, liberação automática de Internet e opção de isolamento entre redes internas (Visitantes/IoT/DMZ).
 - **Servidor DHCP (`dnsmasq`)**: pools DHCP independentes para `LAN`, `LAN_BACKUP` e cada **VLAN** (com faixa sugerida automaticamente, DNS, gateway, lease time e reservas estáticas MAC → IP fixo), validado com `dnsmasq --test` e bloqueado automaticamente nas portas WAN.
-- **Monitoramento de Hosts & Ranking de Consumo**: inventário unificado em tempo real combinando leases DHCP, tabela ARP do kernel e reservas estáticas — com **consumo individual de Download e Upload** (volume acumulado e velocidade em tempo real via `iptables/mangle`, cobrindo NAT e Proxy), **Ranking Top 10 de consumo de banda** com barras proporcionais, atualização automática a cada 5s, verificação de disponibilidade/latência via Ping, fixação de IP em 1 clique, liberação rápida de MAC e **bloqueio/desbloqueio instantâneo de hosts** em `filter/FORWARD`.
-- **Controle de Acesso Sem Proxy no Windows (MAC com Grupo + Portal Cativo + Filtro DNS)**: libere acesso à Internet **somente por endereço MAC autorizado** (vinculando cada MAC diretamente a um **Grupo de Regras**) ou combine com **Portal Cativo** (redirecionamento HTTP automático no Windows/Android/iPhone para tela web `/portal` com login e senha, sem configurar `inetcpl.cpl`), além de **Filtro de Sites & Categorias via DNS (`dnsmasq`)** com redirecionamento forçado da porta `53`.
-- **Inspeção Transparente HTTP/HTTPS SNI & Proxy (`squid-openssl`)**: suporta **Modo Transparente Zero-Config (HTTP `3129` + HTTPS SNI Peek & Splice `3130`)** — intercepta e filtra domínios/categorias **por pessoa** (sessão do Portal Cativo) e **por grupo** (grupo do usuário ou do MAC) **sem configurar proxy no Windows e sem instalar certificado CA nos dispositivos** (com bloqueio automático de QUIC `UDP/443` e logs enriquecidos com domínio SNI, pessoa e grupo). Também mantém o modo **Proxy Explícito Autenticado** (`3128`, `basic_ncsa_auth`, WPAD DHCP 252 e diagnóstico HTTP `407`).
-- **Regras IPTables (`filter`, `nat`, `mangle`)**: criação com prévia ao vivo do comando, reordenação, chains customizadas, políticas padrão (`ACCEPT`/`DROP`) e contadores de pacotes/bytes.
-- **NAT & Port Forwarding**: assistentes dedicados para DNAT (`PREROUTING` + `FORWARD`) e `MASQUERADE`.
-- **Proteção Anti-Lockout e Modo Seguro (Auto-Rollback)**: protege `lo`, `ESTABLISHED,RELATED` e a porta do painel web, e reverte alterações críticas automaticamente em 60s se não forem confirmadas.
-- **Templates de Segurança**: Hardening Base, Anti-SYN Flood, Anti-Port Scan, Roteador NAT e Reset Aberto.
-- **Rede & Diagnóstico**: interfaces (`ip addr`), rotas estáticas IPv4, toggle de `net.ipv4.ip_forward`, conexões ativas (`conntrack`) e logs de pacotes do kernel (`-j LOG` via `journalctl -k` / `dmesg`).
-- **Backup, Snapshots e Auditoria**: persistência no boot (`/etc/fw/rules.v4`), snapshots nomeados, editor raw com validação `iptables-restore --test` e log completo de ações.
+- **Monitoramento de Hosts & Ranking de Consumo**: inventário unificado em tempo real combinando leases DHCP, tabela ARP do kernel e reservas estáticas — com consumo individual de Download e Upload, Ranking Top 10, Ping, fixação de IP em 1 clique, liberação rápida de MAC e bloqueio/desbloqueio instantâneo.
+- **Controle de Acesso Sem Proxy no Windows (MAC com Grupo + Portal Cativo + Filtro DNS)** e **Inspeção Transparente HTTP/HTTPS SNI (`squid-openssl`)**: filtragem por pessoa e por grupo sem configurar proxy no Windows e sem instalar CA nos dispositivos.
+- **Regras IPTables (`filter`, `nat`, `mangle`)**, **NAT & Port Forwarding**, **Proteção Anti-Lockout & Modo Seguro (Auto-Rollback)**, **Templates de Segurança**, **Rede & Conexões (`conntrack`)** e **Auditoria**.
 
 ---
 
@@ -91,21 +92,22 @@ http://<IP_DO_SERVIDOR>:8080
 sudo systemctl status fw
 sudo journalctl -u fw -f
 
-# Editar porta, usuário ou senha e reiniciar
+# Editar porta, usuário, senha ou TLS e reiniciar
 sudo nano /etc/fw/fw.env
 sudo systemctl restart fw
 
 # Atualizar preservando senha, interfaces e regras salvas
-cd ~/fw && git pull && sudo bash install.sh
+cd ~/fw && git pull origin main && sudo bash install.sh
 ```
 
 | Variável (`/etc/fw/fw.env`) | Padrão | Descrição |
 | :--- | :--- | :--- |
 | `FIREWALL_HOST` | `0.0.0.0` | Endereço de escuta do servidor web |
-| `FIREWALL_PORT` | `8080` | Porta HTTP do painel web |
-| `FIREWALL_USER` | `admin` | Usuário administrador |
-| `FIREWALL_PASSWORD` | `firewall123` | Senha do administrador |
-| `FIREWALL_DATA_DIR` | `/etc/fw` | Diretório de `rules.v4`, `interfaces.json`, snapshots e auditoria |
+| `FIREWALL_PORT` | `8080` | Porta HTTP/HTTPS do painel web |
+| `FIREWALL_USER` | `admin` | Usuário administrador inicial |
+| `FIREWALL_PASSWORD` | `firewall123` | Senha inicial (pode ser alterada pelo painel; salva em `admin_auth.json` com PBKDF2) |
+| `FIREWALL_TLS` | `0` | Defina `1` para ativar HTTPS com `/etc/fw/panel-tls.{crt,key}` |
+| `FIREWALL_DATA_DIR` | `/etc/fw` | Diretório de configs, `rules.v4`, `telemetry.db`, snapshots e auditoria |
 | `FIREWALL_ROLLBACK_TIMEOUT` | `60` | Segundos até rollback automático no Modo Seguro |
 
 ---
@@ -114,13 +116,13 @@ cd ~/fw && git pull && sudo bash install.sh
 
 ```text
 fw/
-├── install.sh                 # Instalador completo para Debian
+├── install.sh                 # Instalador completo para Debian 12/13
 ├── systemd/
-│   └── fw.service             # Serviço systemd + restore no boot
+│   └── fw.service             # Serviço systemd (fw-restore.sh + fw-start.sh)
 ├── web/
 │   ├── requirements.txt
-│   ├── app/                   # Backend FastAPI, motor IPTables e Dual-WAN
-│   └── static/                # Interface Web (HTML/CSS/JS)
+│   ├── app/                   # FastAPI, IPTables, Dual-WAN/PBR, IPS, QoS, VPN, Proxy/SNI, Watchdog
+│   └── static/                # Interface Web v3.0 (HTML/CSS/JS, Dark/Light, Ctrl+K)
 └── tests/
     └── test_firewall_api.py   # Testes automatizados (pytest)
 ```

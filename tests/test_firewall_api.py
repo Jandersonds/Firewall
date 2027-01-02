@@ -1312,6 +1312,298 @@ def test_transparent_sni_per_user_and_group(tmp_path: Path):
     assert by_ip["10.10.20.10"]["group"] == "administradores"
 
 
+# ============================================================
+# v3.0 Tests: Auth Hardening, IPS, QoS, VPN, ECMP/PBR, System, Backup
+# ============================================================
+
+def _make_v3_client(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_ip_forward.return_value = True
+    net.get_system_info.return_value = {"hostname": "fw-test", "os": "Debian 13", "kernel": "6.12", "ip_forward": True}
+    net.get_interfaces.return_value = [
+        {"name": "eth0", "state": "UP", "ipv4": ["203.0.113.2/24"], "mac": "00:11:22:33:44:01"},
+        {"name": "eth1", "state": "UP", "ipv4": ["198.51.100.2/24"], "mac": "00:11:22:33:44:02"},
+        {"name": "eth2", "state": "UP", "ipv4": ["10.10.20.1/24"], "mac": "00:11:22:33:44:03"},
+    ]
+    net.get_routes.return_value = [
+        {"dst": "default", "dev": "eth0", "gateway": "203.0.113.1"},
+        {"dst": "default", "dev": "eth1", "gateway": "198.51.100.1"},
+    ]
+
+    fw = IptablesManager(settings, net)
+    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": []})  # type: ignore[method-assign]
+    fw.export_rules = MagicMock(return_value="*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n")  # type: ignore[method-assign]
+    fw.restore_raw = MagicMock(return_value={"restored": True, "rollback": None})  # type: ignore[method-assign]
+
+    app = create_app(settings=settings, iptables_manager=fw, network_manager=net)
+    return TestClient(app), app, settings, fw
+
+
+def test_v3_security_headers_csrf_lockout_and_password_change(tmp_path: Path):
+    client, _app, settings, _fw = _make_v3_client(tmp_path)
+
+    # Security headers present on responses
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["version"] == "3.0.0"
+    assert r_health.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r_health.headers.get("X-Frame-Options") == "DENY"
+
+    # Cross-origin mutating API call rejected (CSRF protection)
+    r_csrf = client.post(
+        "/api/auth/logout",
+        headers={"Origin": "https://evil.example.com", "Host": "testserver"},
+    )
+    assert r_csrf.status_code == 403
+
+    # Brute-force lockout after 5 failed attempts -> HTTP 429
+    for _ in range(4):
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+    r_lock = client.post("/api/auth/login", json={"username": "admin", "password": "wrong"})
+    assert r_lock.status_code == 429
+    assert "Retry-After" in r_lock.headers
+
+    # Even valid password rejected while locked out
+    assert client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).status_code == 429
+
+    # Fresh app instance -> test password change invalidates old token immediately
+    client2, _app2, settings2, _fw2 = _make_v3_client(tmp_path / "pw")
+    login1 = client2.post("/api/auth/login", json={"username": "admin", "password": settings2.admin_password})
+    assert login1.status_code == 200
+    old_token = login1.json()["token"]
+
+    chg = client2.post(
+        "/api/auth/change-password",
+        json={"current_password": settings2.admin_password, "new_password": "new-strong-password-99"},
+        headers={"Authorization": f"Bearer {old_token}"},
+    )
+    assert chg.status_code == 200
+    new_token = chg.json()["token"]
+    assert settings2.admin_auth_file.exists()
+    raw_auth = settings2.admin_auth_file.read_text(encoding="utf-8")
+    assert "new-strong-password-99" not in raw_auth  # PBKDF2 hashed, never plaintext!
+
+    # Old token is now rejected, new token works
+    assert client2.get("/api/ips", headers={"Authorization": f"Bearer {old_token}"}).status_code == 401
+    assert client2.get("/api/ips", headers={"Authorization": f"Bearer {new_token}"}).status_code == 200
+
+
+def test_v3_ips_feeds_parser_bans_and_plan(tmp_path: Path):
+    from app.ips_manager import parse_ip_feed_text
+
+    parsed = parse_ip_feed_text(
+        "# comment\n; spamhaus\n203.0.113.0/24 ; SBL123\n198.51.100.7\n127.0.0.1/32\n0.0.0.0/0\nnot-an-ip\n"
+    )
+    assert parsed == ["203.0.113.0/24", "198.51.100.7"]
+
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res_cfg = client.put(
+        "/api/ips/settings",
+        json={
+            "enabled": True,
+            "drop_invalid": True,
+            "anti_scan_enabled": True,
+            "anti_syn_flood_enabled": True,
+            "syn_rate_limit": "50/sec",
+            "icmp_rate_limit": "10/sec",
+            "enabled_feeds": ["spamhaus_drop"],
+            "whitelist_cidrs": ["127.0.0.1/32", "10.0.0.0/8"],
+        },
+        headers=headers,
+    )
+    assert res_cfg.status_code == 200
+    assert res_cfg.json()["settings"]["config"]["enabled"] is True
+
+    # Auto-ban respects whitelist
+    app.state.ips.auto_ban_if_enabled("10.10.20.5", "should skip")
+    assert all(b["ip"] != "10.10.20.5" for b in client.get("/api/ips", headers=headers).json()["banned_ips"])
+
+    # Manual ban and unban work
+    ban = client.post("/api/ips/bans", json={"ip": "203.0.113.55", "reason": "scan", "ttl_minutes": 30}, headers=headers)
+    assert ban.status_code == 201
+    assert any(b["ip"] == "203.0.113.55" for b in client.get("/api/ips", headers=headers).json()["banned_ips"])
+    assert client.delete("/api/ips/bans/203.0.113.55", headers=headers).status_code == 200
+
+    plan = app.state.ips.build_iptables_plan(app.state.ips.load_config())
+    flat = " ".join(" ".join(c) for c in plan)
+    assert "FW_IPS_IN" in flat and "FW_IPS_FWD" in flat
+    assert "fw-ips-synflood" in flat and "fw-ips-scan-xmas" in flat
+
+
+def test_v3_qos_htb_cake_and_rules(tmp_path: Path):
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r = client.put(
+        "/api/qos/settings",
+        json={
+            "enabled": True,
+            "wan_interface": "eth0",
+            "lan_interface": "eth2",
+            "total_download_mbps": 200,
+            "total_upload_mbps": 100,
+            "qdisc": "fq_codel",
+            "voip_priority": True,
+            "rules": [],
+        },
+        headers=headers,
+    )
+    assert r.status_code == 200
+
+    r2 = client.post(
+        "/api/qos/rules",
+        json={"name": "Convidados", "target_cidr": "10.10.30.0/24", "download_mbps": 20, "upload_mbps": 5, "priority": 4},
+        headers=headers,
+    )
+    assert r2.status_code == 201
+    rid = r2.json()["rule"]["id"]
+
+    cmds = app.state.qos.build_tc_commands(app.state.qos.load_config())
+    text = "\n".join(" ".join(c) for c in cmds)
+    assert "htb default 30" in text
+    assert "10.10.30.0/24" in text
+    assert "dport 5060" in text  # VoIP SIP priority
+
+    assert client.delete(f"/api/qos/rules/{rid}", headers=headers).status_code == 200
+
+
+def test_v3_vpn_wireguard_keygen_peers_and_configs(tmp_path: Path):
+    import base64
+    from app.vpn_manager import generate_wireguard_keypair
+
+    priv, pub = generate_wireguard_keypair()
+    assert len(base64.b64decode(priv)) == 32
+    assert len(base64.b64decode(pub)) == 32
+    assert priv != pub
+
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r_cfg = client.put(
+        "/api/vpn/settings",
+        json={
+            "enabled": False,
+            "interface": "wg0",
+            "listen_port": 51820,
+            "address_cidr": "10.8.0.1/24",
+            "endpoint_host": "vpn.example.org",
+            "allowed_lan_subnets": ["10.10.20.0/24"],
+        },
+        headers=headers,
+    )
+    assert r_cfg.status_code == 200
+
+    p1 = client.post("/api/vpn/peers", json={"name": "Notebook", "full_tunnel": True}, headers=headers)
+    assert p1.status_code == 201
+    assert p1.json()["peer"]["tunnel_ip"] == "10.8.0.2"
+    pid = p1.json()["peer"]["id"]
+
+    p2 = client.post("/api/vpn/peers", json={"name": "Celular", "full_tunnel": False}, headers=headers)
+    assert p2.status_code == 201
+    assert p2.json()["peer"]["tunnel_ip"] == "10.8.0.3"
+
+    bundle = client.get(f"/api/vpn/peers/{pid}/config", headers=headers).json()
+    assert "Endpoint = vpn.example.org:51820" in bundle["config_text"]
+    assert "AllowedIPs = 0.0.0.0/0, ::/0" in bundle["config_text"]
+    assert "PresharedKey =" in bundle["config_text"]
+
+    p2_bundle = client.get(f"/api/vpn/peers/{p2.json()['peer']['id']}/config", headers=headers).json()
+    assert "10.10.20.0/24" in p2_bundle["config_text"]
+    assert "0.0.0.0/0" not in p2_bundle["config_text"]
+
+    assert client.post(f"/api/vpn/peers/{pid}/toggle?enabled=false", headers=headers).status_code == 200
+    assert client.delete(f"/api/vpn/peers/{pid}", headers=headers).status_code == 200
+
+
+def test_v3_dual_wan_ecmp_and_pbr(tmp_path: Path):
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    ecmp_cmd = app.state.zones.build_ecmp_route_cmd(
+        {"interface": "eth0", "gateway": "203.0.113.1"},
+        {"interface": "eth1", "gateway": "198.51.100.1"},
+        3,
+        1,
+    )
+    assert "nexthop" in ecmp_cmd and "weight" in ecmp_cmd and "3" in ecmp_cmd
+
+    r = client.put(
+        "/api/zones",
+        json={
+            "ports": [
+                {"role": "WAN1", "interface": "eth0", "mode": "dhcp"},
+                {"role": "WAN2", "interface": "eth1", "mode": "dhcp"},
+                {"role": "LAN", "interface": "eth2", "mode": "static", "address": "10.10.20.1/24"},
+                {"role": "LAN_BACKUP", "interface": None, "mode": "manual"},
+            ],
+            "apply_network": False,
+            "apply_firewall_rules": True,
+            "failover": {"enabled": False, "mode": "load_balance", "check_host": "1.1.1.1", "interval_seconds": 15, "wan1_weight": 2, "wan2_weight": 1},
+            "pbr_rules": [{"name": "Backup via WAN2", "source": "10.10.30.0/24", "target_wan": "WAN2"}],
+        },
+        headers=headers,
+    )
+    assert r.status_code == 200
+    assert r.json()["status"]["failover"]["mode"] == "load_balance"
+    assert len(r.json()["status"]["pbr_rules"]) == 1
+
+
+def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Health & overview enrichment
+    ov = client.get("/api/overview", headers=headers).json()
+    assert "health" in ov and "ips_summary" in ov and "vpn_summary" in ov
+
+    # SQLite sample persistence
+    app.state.system_monitor._record_sample(app.state.system_monitor.get_health())
+    hist = client.get("/api/system/history?hours=1", headers=headers).json()
+    assert len(hist["samples"]) >= 1
+
+    # Alert secret preservation
+    client.put(
+        "/api/system/alerts/settings",
+        json={"enabled": False, "telegram_bot_token": "SECRET_TG_TOKEN", "telegram_chat_id": "12345"},
+        headers=headers,
+    )
+    r_keep = client.put(
+        "/api/system/alerts/settings",
+        json={"enabled": False, "telegram_bot_token": "", "telegram_chat_id": "12345"},
+        headers=headers,
+    )
+    assert r_keep.json()["config"]["has_telegram_token"] is True
+    assert r_keep.json()["config"]["telegram_bot_token"] == ""
+
+    # Diagnostic rejects shell injection attempts
+    bad_diag = client.post("/api/system/diag", json={"tool": "ping", "target": "1.1.1.1; rm -rf /"}, headers=headers)
+    assert bad_diag.status_code == 422
+
+    # Full backup export redacts secrets by default & ignores disallowed filenames on import
+    bundle = client.get("/api/backup/export-full", headers=headers).json()
+    assert bundle["schema"] == "fw-backup/v3"
+    assert bundle["configs"]["alerts.json"]["telegram_bot_token"] is None
+
+    bundle["configs"]["../evil.json"] = {"hack": True}
+    imp = client.post("/api/backup/import-full", json={"bundle": bundle, "apply_firewall": True}, headers=headers)
+    assert imp.status_code == 200
+    assert "../evil.json" in imp.json()["skipped_files"]
+    assert imp.json()["firewall_applied"] is True
+    # Local telegram token survived redacted restore!
+    assert app.state.system_monitor.load_config()["telegram_bot_token"] == "SECRET_TG_TOKEN"
+
+
+
 
 
 

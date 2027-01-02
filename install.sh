@@ -39,12 +39,16 @@ echo "[1/6] Atualizando índices e instalando pacotes via apt-get..."
 apt-get update -qq
 apt-get install -y --no-install-recommends \
   iptables \
+  ipset \
   conntrack \
   iproute2 \
   iputils-ping \
+  traceroute \
   vlan \
   dnsmasq \
   squid-openssl \
+  wireguard-tools \
+  qrencode \
   openssl \
   apache2-utils \
   procps \
@@ -58,8 +62,8 @@ apt-get install -y --no-install-recommends \
   python3-venv \
   python3-pip
 
-# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid
-echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid..."
+# 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard
+echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid/ipset/wireguard..."
 if [ -d /run/systemd/system ]; then
   for svc in ufw firewalld; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
@@ -79,8 +83,9 @@ if [ -d /run/systemd/system ]; then
     echo "      squid-openssl instalado (será ativado ao habilitar o Proxy/Inspeção no painel)."
   fi
 fi
-mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists
-chmod 755 /etc/fw /etc/fw/proxy_lists
+mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists /etc/fw/ips_feeds /etc/wireguard
+chmod 755 /etc/fw /etc/fw/proxy_lists /etc/fw/ips_feeds
+chmod 700 /etc/wireguard
 
 # Certificado local descartável exigido pelo squid-openssl para inspecionar SNI (peek/splice) sem precisar instalar CA nos clientes
 if [ ! -f /etc/fw/squid-sni.pem ]; then
@@ -91,6 +96,15 @@ fi
 if [ -f /etc/fw/squid-sni.pem ]; then
   chown root:proxy /etc/fw/squid-sni.pem 2>/dev/null || true
   chmod 640 /etc/fw/squid-sni.pem 2>/dev/null || true
+fi
+
+# Certificado TLS autoassinado opcional para HTTPS no painel web (ativado com FIREWALL_TLS=1 em /etc/fw/fw.env)
+if [ ! -f /etc/fw/panel-tls.crt ] || [ ! -f /etc/fw/panel-tls.key ]; then
+  openssl req -new -x509 -nodes -days 3650 -newkey rsa:2048 \
+    -keyout /etc/fw/panel-tls.key -out /etc/fw/panel-tls.crt \
+    -subj "/CN=fw-appliance" >/dev/null 2>&1 || true
+  chmod 600 /etc/fw/panel-tls.key 2>/dev/null || true
+  chmod 644 /etc/fw/panel-tls.crt 2>/dev/null || true
 fi
 
 if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf; then
@@ -145,6 +159,7 @@ FIREWALL_USER=${FW_USER}
 FIREWALL_PASSWORD=${FW_PASS}
 FIREWALL_DATA_DIR=${DATA_DIR}
 FIREWALL_ROLLBACK_TIMEOUT=60
+FIREWALL_TLS=0
 EOF
   chmod 600 "${ENV_FILE}"
   echo "      Arquivo criado com usuário '${FW_USER}' na porta ${FW_PORT}."
@@ -164,6 +179,26 @@ if [ -s "${RULES_FILE}" ]; then
 fi
 EOF
 chmod +x "${RESTORE_HELPER}"
+
+# Launcher que suporta HTTPS opcional (FIREWALL_TLS=1 em /etc/fw/fw.env)
+cat > /usr/local/bin/fw-start.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+HOST="${FIREWALL_HOST:-0.0.0.0}"
+PORT="${FIREWALL_PORT:-8080}"
+DATA_DIR="${FIREWALL_DATA_DIR:-/etc/fw}"
+TLS_ENABLED="${FIREWALL_TLS:-0}"
+TLS_CERT="${FIREWALL_TLS_CERT:-${DATA_DIR}/panel-tls.crt}"
+TLS_KEY="${FIREWALL_TLS_KEY:-${DATA_DIR}/panel-tls.key}"
+EXTRA_ARGS=()
+if [ "${TLS_ENABLED}" = "1" ] || [ "${TLS_ENABLED}" = "true" ]; then
+  if [ -f "${TLS_CERT}" ] && [ -f "${TLS_KEY}" ]; then
+    EXTRA_ARGS+=(--ssl-certfile "${TLS_CERT}" --ssl-keyfile "${TLS_KEY}")
+  fi
+fi
+exec /opt/fw/.venv/bin/uvicorn app.main:app --host "${HOST}" --port "${PORT}" "${EXTRA_ARGS[@]}"
+EOF
+chmod +x /usr/local/bin/fw-start.sh
 
 # Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true

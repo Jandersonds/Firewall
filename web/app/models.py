@@ -511,9 +511,12 @@ class ZonePortConfig(BaseModel):
 
 class FailoverConfig(BaseModel):
     enabled: bool = False
+    mode: Literal["failover", "load_balance"] = "failover"
     check_host: str = "1.1.1.1"
     interval_seconds: int = Field(default=15, ge=5, le=300)
     failback: bool = True
+    wan1_weight: int = Field(default=1, ge=1, le=20)
+    wan2_weight: int = Field(default=1, ge=1, le=20)
 
     @field_validator("check_host")
     @classmethod
@@ -525,12 +528,29 @@ class FailoverConfig(BaseModel):
             raise ValueError(f"IP de monitoramento inválido: '{value}'") from exc
 
 
+class PbrRuleCreate(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=48)
+    source: str = Field(..., min_length=7, max_length=32)
+    target_wan: Literal["WAN1", "WAN2"] = "WAN2"
+    enabled: bool = True
+
+    @field_validator("source")
+    @classmethod
+    def check_source(cls, value: str) -> str:
+        validated = validate_ip_or_cidr(value, allow_negation=False)
+        if not validated:
+            raise ValueError("Origem PBR inválida.")
+        return validated
+
+
 class ZonesApplyRequest(BaseModel):
     ports: list[ZonePortConfig]
     allow_lan_to_backup: bool = True
     apply_network: bool = True
     apply_firewall_rules: bool = True
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
+    pbr_rules: list[PbrRuleCreate] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_unique_roles_and_interfaces(self) -> "ZonesApplyRequest":
@@ -1041,6 +1061,287 @@ class AccessControlSettingsUpdate(BaseModel):
 class PortalLoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)
+
+
+# --- v3.0: Hardened Auth, IPS, QoS, WireGuard VPN, Alerts, Diagnostics & Full Backup ---
+
+COUNTRY_CODE_RE = re.compile(r"^[A-Z]{2}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+DIAG_TARGET_RE = re.compile(r"^[A-Za-z0-9.\-:]{1,128}$")
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+    new_username: Optional[str] = Field(default=None, min_length=2, max_length=64)
+
+
+class IpsSettingsUpdate(BaseModel):
+    enabled: bool = False
+    drop_invalid: bool = True
+    anti_scan_enabled: bool = True
+    anti_syn_flood_enabled: bool = True
+    syn_rate_limit: str = "60/sec"
+    syn_burst: int = Field(default=120, ge=10, le=5000)
+    icmp_rate_limit: str = "15/sec"
+    icmp_burst: int = Field(default=30, ge=5, le=1000)
+    auto_ban_login_failures: bool = True
+    auto_ban_ttl_minutes: int = Field(default=60, ge=5, le=43200)
+    geoip_enabled: bool = False
+    geoip_blocked_countries: list[str] = Field(default_factory=list)
+    enabled_feeds: list[str] = Field(default_factory=list)
+    custom_feed_urls: list[str] = Field(default_factory=list)
+    whitelist_cidrs: list[str] = Field(default_factory=lambda: ["127.0.0.1/32"])
+
+    @field_validator("syn_rate_limit", "icmp_rate_limit")
+    @classmethod
+    def check_rate(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not LIMIT_RE.match(cleaned):
+            raise ValueError(f"Taxa inválida (use ex: 60/sec, 15/sec): '{value}'")
+        return cleaned
+
+    @field_validator("geoip_blocked_countries")
+    @classmethod
+    def check_countries(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for code in values:
+            c = code.strip().upper()
+            if not c:
+                continue
+            if not COUNTRY_CODE_RE.match(c):
+                raise ValueError(f"Código ISO de país inválido: '{code}'")
+            out.append(c)
+        return list(dict.fromkeys(out))
+
+    @field_validator("enabled_feeds")
+    @classmethod
+    def check_feeds(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for f in values:
+            s = f.strip().lower()
+            if not s:
+                continue
+            if not SAFE_ID_RE.match(s):
+                raise ValueError(f"ID de feed inválido: '{f}'")
+            out.append(s)
+        return list(dict.fromkeys(out))
+
+    @field_validator("custom_feed_urls")
+    @classmethod
+    def check_urls(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for u in values:
+            s = u.strip()
+            if not s:
+                continue
+            if not (s.startswith("https://") or s.startswith("http://")) or len(s) > 300:
+                raise ValueError(f"URL de feed inválida: '{u}'")
+            out.append(s)
+        return list(dict.fromkeys(out))[:10]
+
+    @field_validator("whitelist_cidrs")
+    @classmethod
+    def check_whitelist(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for v in values:
+            s = v.strip()
+            if not s:
+                continue
+            validated = validate_ip_or_cidr(s, allow_negation=False)
+            if validated:
+                out.append(validated)
+        return list(dict.fromkeys(out))
+
+
+class IpsBanCreate(BaseModel):
+    ip: str = Field(..., min_length=7, max_length=32)
+    reason: str = Field(default="Bloqueio manual via IPS", max_length=120)
+    ttl_minutes: int = Field(default=60, ge=0, le=525600)
+
+    @field_validator("ip")
+    @classmethod
+    def check_ip(cls, value: str) -> str:
+        validated = validate_ip_or_cidr(value, allow_negation=False)
+        if not validated:
+            raise ValueError("IP/CIDR inválido.")
+        return validated
+
+
+class QosRuleCreate(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=48)
+    target_cidr: str = Field(..., min_length=7, max_length=32)
+    download_mbps: float = Field(default=10.0, ge=0.1, le=10000.0)
+    upload_mbps: float = Field(default=5.0, ge=0.1, le=10000.0)
+    priority: int = Field(default=3, ge=1, le=4)
+    guaranteed_pct: int = Field(default=30, ge=5, le=100)
+    enabled: bool = True
+
+    @field_validator("target_cidr")
+    @classmethod
+    def check_target(cls, value: str) -> str:
+        validated = validate_ip_or_cidr(value, allow_negation=False)
+        if not validated:
+            raise ValueError("IP/CIDR de destino QoS inválido.")
+        return validated
+
+
+class QosSettingsUpdate(BaseModel):
+    enabled: bool = False
+    wan_interface: Optional[str] = None
+    lan_interface: Optional[str] = None
+    total_download_mbps: float = Field(default=100.0, ge=1.0, le=10000.0)
+    total_upload_mbps: float = Field(default=50.0, ge=1.0, le=10000.0)
+    qdisc: Literal["fq_codel", "cake"] = "fq_codel"
+    voip_priority: bool = True
+    rules: list[QosRuleCreate] = Field(default_factory=list)
+
+    @field_validator("wan_interface", "lan_interface")
+    @classmethod
+    def check_iface(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        s = value.strip()
+        if not IFACE_RE.match(s) or s.startswith("!"):
+            raise ValueError(f"Interface inválida: '{value}'")
+        return s
+
+
+class VpnSettingsUpdate(BaseModel):
+    enabled: bool = False
+    interface: str = Field(default="wg0", min_length=2, max_length=15)
+    listen_port: int = Field(default=51820, ge=1024, le=65535)
+    address_cidr: str = "10.8.0.1/24"
+    endpoint_host: Optional[str] = Field(default=None, max_length=128)
+    dns_servers: str = "1.1.1.1, 8.8.8.8"
+    allowed_lan_subnets: list[str] = Field(default_factory=lambda: ["0.0.0.0/0"])
+    mtu: int = Field(default=1420, ge=1280, le=1500)
+
+    @field_validator("interface")
+    @classmethod
+    def check_iface(cls, value: str) -> str:
+        s = value.strip()
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{1,14}$", s):
+            raise ValueError("Nome de interface WireGuard inválido (ex: wg0).")
+        return s
+
+    @field_validator("address_cidr")
+    @classmethod
+    def check_addr(cls, value: str) -> str:
+        s = value.strip()
+        try:
+            iface = ipaddress.IPv4Interface(s)
+        except ValueError as exc:
+            raise ValueError(f"CIDR do servidor VPN inválido: '{value}'") from exc
+        if not (8 <= iface.network.prefixlen <= 30):
+            raise ValueError("Prefixo da rede VPN deve estar entre /8 e /30.")
+        return str(iface)
+
+    @field_validator("endpoint_host")
+    @classmethod
+    def check_endpoint(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        s = value.strip()
+        if not DIAG_TARGET_RE.match(s):
+            raise ValueError(f"Endpoint público inválido: '{value}'")
+        return s
+
+    @field_validator("allowed_lan_subnets")
+    @classmethod
+    def check_subnets(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for v in values:
+            s = v.strip()
+            if not s:
+                continue
+            validated = validate_ip_or_cidr(s, allow_negation=False)
+            if validated:
+                out.append(validated)
+        return list(dict.fromkeys(out)) or ["0.0.0.0/0"]
+
+
+class VpnPeerCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=40)
+    tunnel_ip: Optional[str] = None
+    full_tunnel: bool = True
+    allowed_ips_extra: Optional[str] = None
+    keepalive: int = Field(default=25, ge=0, le=300)
+    enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not re.match(r"^[A-Za-z0-9._\- ]{2,40}$", cleaned):
+            raise ValueError("Nome do peer deve conter apenas letras, números, espaço, '.', '_' ou '-'.")
+        return cleaned
+
+    @field_validator("tunnel_ip")
+    @classmethod
+    def check_ip(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        try:
+            return str(ipaddress.IPv4Address(value.strip()))
+        except ValueError as exc:
+            raise ValueError(f"IP do peer inválido: '{value}'") from exc
+
+
+class AlertSettingsUpdate(BaseModel):
+    enabled: bool = False
+    watchdog_enabled: bool = True
+    watchdog_interval_seconds: int = Field(default=60, ge=15, le=600)
+    cpu_threshold_pct: int = Field(default=90, ge=50, le=99)
+    ram_threshold_pct: int = Field(default=90, ge=50, le=99)
+    disk_threshold_pct: int = Field(default=90, ge=50, le=99)
+    conntrack_threshold_pct: int = Field(default=85, ge=50, le=99)
+    notify_wan_failover: bool = True
+    notify_ips_ban: bool = True
+    notify_watchdog_restart: bool = True
+    webhook_url: Optional[str] = Field(default=None, max_length=300)
+    telegram_bot_token: Optional[str] = Field(default=None, max_length=120)
+    telegram_chat_id: Optional[str] = Field(default=None, max_length=64)
+    smtp_host: Optional[str] = Field(default=None, max_length=128)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: Optional[str] = Field(default=None, max_length=128)
+    smtp_password: Optional[str] = Field(default=None, max_length=128)
+    smtp_from: Optional[str] = Field(default=None, max_length=128)
+    smtp_to: Optional[str] = Field(default=None, max_length=128)
+    smtp_tls: bool = True
+
+    @field_validator("webhook_url")
+    @classmethod
+    def check_webhook(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        s = value.strip()
+        if not (s.startswith("https://") or s.startswith("http://")):
+            raise ValueError("Webhook URL deve iniciar com http:// ou https://.")
+        return s
+
+
+class DiagRequest(BaseModel):
+    tool: Literal["ping", "traceroute", "dns", "tcp_port"] = "ping"
+    target: str = Field(..., min_length=1, max_length=128)
+    port: Optional[int] = Field(default=None, ge=1, le=65535)
+    count: int = Field(default=4, ge=1, le=8)
+
+    @field_validator("target")
+    @classmethod
+    def check_target(cls, value: str) -> str:
+        s = value.strip()
+        if not DIAG_TARGET_RE.match(s) or s.startswith("-"):
+            raise ValueError(f"Alvo inválido para diagnóstico: '{value}'")
+        return s
+
+
+class FullBackupImportRequest(BaseModel):
+    bundle: dict
+    apply_firewall: bool = False
+    safe_mode: bool = True
+
 
 
 

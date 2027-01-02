@@ -10,15 +10,19 @@
   const VIEW_TITLES = {
     overview: "Visão Geral",
     traffic: "Tráfego WAN & Placas (PRTG)",
-    zones: "Portas & Zonas (2 WAN · LAN · Backup)",
+    zones: "Portas & Dual-WAN",
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
     hosts: "Monitor de Hosts",
+    qos: "QoS & Controle de Banda",
+    ips: "Segurança & IPS",
     access: "Proxy, Portal Cativo & Filtro Web",
     proxy: "Proxy, Portal Cativo & Filtro Web",
+    vpn: "VPN WireGuard",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
+    system: "Sistema & Alertas",
     network: "Rede & Conexões",
     backup: "Backup & Snapshots",
     audit: "Auditoria",
@@ -49,6 +53,14 @@
     logFilter: "all",
     rollbackInterval: null,
     rollbackExpiresAt: null,
+    pbrRules: [],
+    ipsData: null,
+    qosData: null,
+    vpnData: null,
+    currentVpnConf: { name: "peer", text: "" },
+    sysHours: 1,
+    cmdkActiveIdx: 0,
+    cmdkItems: [],
   };
 
   // --- Helpers ---
@@ -302,6 +314,8 @@
       sec.classList.toggle("hidden", sec.id !== `view-${resolved}`);
     });
     $("sidebar").classList.remove("open");
+    window.scrollTo({ top: 0, behavior: "instant" });
+    document.querySelector(".content")?.scrollTo({ top: 0, behavior: "instant" });
     loadView(resolved);
     syncHostsPolling();
   }
@@ -314,10 +328,14 @@
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
       else if (viewName === "hosts") await renderHostsView();
+      else if (viewName === "qos") await renderQosView();
+      else if (viewName === "ips") await renderIpsView();
       else if (viewName === "access" || viewName === "proxy") await renderProxyView();
+      else if (viewName === "vpn") await renderVpnView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
+      else if (viewName === "system") await renderSystemView();
       else if (viewName === "network") await renderNetworkView();
       else if (viewName === "backup") await renderBackupView();
       else if (viewName === "audit") await renderAuditView();
@@ -353,6 +371,8 @@
     $("metric-kernel").textContent = `kernel ${sys.kernel}`;
     const upCount = data.interfaces.filter((i) => i.state === "UP" || i.name === "lo").length;
     $("metric-interfaces").textContent = `${upCount}/${data.interfaces.length}`;
+
+    renderOverviewHealthStrip(data.health, data.ips_summary, data.vpn_summary);
 
     const filterChains = fw.tables.filter?.chains || [];
     const inputChain = filterChains.find((c) => c.name === "INPUT");
@@ -1000,15 +1020,56 @@
       .join("");
   }
 
+  function drawPbrRules() {
+    const container = $("pbr-rules-list");
+    if (!container) return;
+    if (!state.pbrRules.length) {
+      container.innerHTML = `<p class="panel-subtitle">Nenhuma regra PBR cadastrada. Todo tráfego segue a rota padrão Dual-WAN.</p>`;
+      return;
+    }
+    container.innerHTML = state.pbrRules
+      .map(
+        (r, idx) => `
+      <div class="pbr-row" data-pbr-idx="${idx}">
+        <input type="text" class="pbr-name" value="${escapeHtml(r.name || "")}" placeholder="Nome (ex: Servidores)" />
+        <input type="text" class="pbr-source mono" value="${escapeHtml(r.source || "")}" placeholder="10.10.30.0/24" />
+        <select class="pbr-wan">
+          <option value="WAN1" ${r.target_wan === "WAN1" ? "selected" : ""}>Sair por WAN1</option>
+          <option value="WAN2" ${r.target_wan === "WAN2" ? "selected" : ""}>Sair por WAN2</option>
+        </select>
+        <button type="button" class="btn btn-danger btn-xs" data-pbr-del="${idx}">Remover</button>
+      </div>`
+      )
+      .join("");
+  }
+
+  function syncPbrFromDom() {
+    const rows = [...document.querySelectorAll(".pbr-row")];
+    state.pbrRules = rows
+      .map((row, idx) => ({
+        id: state.pbrRules[idx]?.id || `pbr_${idx + 1}`,
+        name: row.querySelector(".pbr-name")?.value.trim() || `Regra ${idx + 1}`,
+        source: row.querySelector(".pbr-source")?.value.trim() || "",
+        target_wan: row.querySelector(".pbr-wan")?.value || "WAN2",
+        enabled: true,
+      }))
+      .filter((r) => Boolean(r.source));
+  }
+
   async function renderZonesView() {
     const data = await api("/api/zones");
     drawZonesCards(data.ports, data.available_interfaces);
     $("zones-allow-lan-backup").checked = Boolean(data.allow_lan_to_backup);
     const fo = data.failover || {};
     $("failover-enabled").checked = Boolean(fo.enabled);
+    if ($("failover-mode")) $("failover-mode").value = fo.mode || "failover";
     $("failover-check-host").value = fo.check_host || "1.1.1.1";
     $("failover-interval").value = fo.interval_seconds || 15;
+    if ($("failover-w1-weight")) $("failover-w1-weight").value = fo.wan1_weight || 1;
+    if ($("failover-w2-weight")) $("failover-w2-weight").value = fo.wan2_weight || 1;
     $("failover-failback").checked = fo.failback !== false;
+    state.pbrRules = Array.isArray(data.pbr_rules) ? data.pbr_rules.map((r) => ({ ...r })) : [];
+    drawPbrRules();
     drawFailoverLive(data.failover_state);
   }
 
@@ -1027,6 +1088,7 @@
         metric: metricRaw ? Number(metricRaw) : null,
       };
     });
+    syncPbrFromDom();
     return {
       ports,
       allow_lan_to_backup: $("zones-allow-lan-backup").checked,
@@ -1034,10 +1096,14 @@
       apply_firewall_rules: $("zones-apply-firewall").checked,
       failover: {
         enabled: $("failover-enabled").checked,
+        mode: $("failover-mode")?.value || "failover",
         check_host: $("failover-check-host").value.trim() || "1.1.1.1",
         interval_seconds: Number($("failover-interval").value || 15),
         failback: $("failover-failback").checked,
+        wan1_weight: Number($("failover-w1-weight")?.value || 1),
+        wan2_weight: Number($("failover-w2-weight")?.value || 1),
       },
+      pbr_rules: state.pbrRules,
     };
   }
 
@@ -3908,8 +3974,844 @@
     });
   }
 
+  // ============================================================
+  // FW v3.0 — Health, IPS, QoS, VPN, System, Backup, Theme, Ctrl+K
+  // ============================================================
+
+  function healthBarClass(pct) {
+    const n = Number(pct || 0);
+    if (n >= 85) return "crit";
+    if (n >= 65) return "warn";
+    return "ok";
+  }
+
+  function formatUptime(seconds) {
+    const s = Number(seconds || 0);
+    if (!s) return "—";
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return d > 0 ? `${d}d ${h}h ${m}m` : `${h}h ${m}m`;
+  }
+
+  function renderOverviewHealthStrip(health, ipsSummary, vpnSummary) {
+    const el = $("overview-health-strip");
+    if (!el || !health) return;
+    const cpu = Number(health.cpu_pct || 0);
+    const ram = Number(health.memory?.pct || 0);
+    const disk = Number(health.disk?.pct || 0);
+    const ct = Number(health.conntrack?.pct || 0);
+    const ipsTxt = ipsSummary?.enabled ? `ATIVO (${ipsSummary.banned_count} bans)` : "Inativo";
+    const vpnTxt = vpnSummary?.enabled ? `${vpnSummary.connected_peers}/${vpnSummary.total_peers} online` : "Inativa";
+
+    el.innerHTML = `
+      <div class="health-card">
+        <div class="health-card-top"><span>CPU</span><strong>${cpu.toFixed(1)}%</strong></div>
+        <div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(cpu)}" style="width:${Math.min(100, cpu)}%"></div></div>
+        <small class="panel-subtitle">Load: ${(health.load_avg || []).map((v) => Number(v).toFixed(2)).join(" / ")}</small>
+      </div>
+      <div class="health-card">
+        <div class="health-card-top"><span>Memória RAM</span><strong>${ram.toFixed(1)}%</strong></div>
+        <div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(ram)}" style="width:${Math.min(100, ram)}%"></div></div>
+        <small class="panel-subtitle">${health.memory?.used_mb || 0} / ${health.memory?.total_mb || 0} MB</small>
+      </div>
+      <div class="health-card">
+        <div class="health-card-top"><span>Disco /</span><strong>${disk.toFixed(1)}%</strong></div>
+        <div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(disk)}" style="width:${Math.min(100, disk)}%"></div></div>
+        <small class="panel-subtitle">${health.disk?.used_gb || 0} / ${health.disk?.total_gb || 0} GB</small>
+      </div>
+      <div class="health-card">
+        <div class="health-card-top"><span>Conntrack</span><strong>${health.conntrack?.available ? ct.toFixed(1) + "%" : "—"}</strong></div>
+        <div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(ct)}" style="width:${Math.min(100, ct)}%"></div></div>
+        <small class="panel-subtitle">${health.conntrack?.count || 0} / ${health.conntrack?.max || 0}</small>
+      </div>
+      <div class="health-card" style="cursor:pointer" data-goto="ips">
+        <div class="health-card-top"><span>IPS / Ameaças</span><strong>${ipsSummary?.drops_total || 0}</strong></div>
+        <small class="panel-subtitle">${escapeHtml(ipsTxt)} · drops acumulados</small>
+      </div>
+      <div class="health-card" style="cursor:pointer" data-goto="vpn">
+        <div class="health-card-top"><span>VPN WireGuard</span><strong>${escapeHtml(vpnTxt)}</strong></div>
+        <small class="panel-subtitle">Uptime: ${escapeHtml(formatUptime(health.uptime_seconds))}</small>
+      </div>
+    `;
+  }
+
+  // --- View: IPS & Threat Defense ---
+
+  async function renderIpsView() {
+    const data = await api("/api/ips");
+    state.ipsData = data;
+    const cfg = data.config || {};
+    const totals = data.totals || {};
+    const drops = totals.drops || {};
+
+    $("ips-kpi-state").textContent = cfg.enabled ? "ATIVO" : "DESATIVADO";
+    $("ips-kpi-ipset").textContent = data.ipset_available ? "ipset disponível" : "fallback iptables";
+    $("ips-kpi-bans").textContent = String(totals.banned_count || 0);
+    $("ips-kpi-feeds").textContent = String((totals.feed_entries || 0) + (totals.geoip_entries || 0));
+    $("ips-kpi-drops").textContent = String(drops.total || 0);
+
+    $("ips-enabled").checked = Boolean(cfg.enabled);
+    $("ips-drop-invalid").checked = cfg.drop_invalid !== false;
+    $("ips-anti-scan").checked = cfg.anti_scan_enabled !== false;
+    $("ips-anti-syn").checked = cfg.anti_syn_flood_enabled !== false;
+    $("ips-autoban-login").checked = cfg.auto_ban_login_failures !== false;
+    $("ips-autoban-ttl").value = cfg.auto_ban_ttl_minutes || 60;
+    $("ips-syn-limit").value = cfg.syn_rate_limit || "60/sec";
+    $("ips-icmp-limit").value = cfg.icmp_rate_limit || "15/sec";
+    $("ips-whitelist").value = (cfg.whitelist_cidrs || []).join(", ");
+    $("ips-geoip-enabled").checked = Boolean(cfg.geoip_enabled);
+    $("ips-custom-feeds").value = (cfg.custom_feed_urls || []).join("\n");
+    $("ips-last-feed-update").textContent = cfg.last_feed_update
+      ? `Atualizado: ${new Date(cfg.last_feed_update).toLocaleString("pt-BR")}`
+      : "Nunca atualizado";
+
+    const enabledFeeds = new Set(cfg.enabled_feeds || []);
+    const feedStats = data.feed_stats || {};
+    $("ips-feeds-grid").innerHTML = (data.builtin_feeds || [])
+      .map((f) => {
+        const st = feedStats[f.id];
+        const countTxt = st ? ` · ${st.count} entradas` : "";
+        return `
+        <label class="feed-card">
+          <input type="checkbox" name="ips-feed" value="${escapeHtml(f.id)}" ${enabledFeeds.has(f.id) ? "checked" : ""} />
+          <div class="feed-card-body">
+            <strong>${escapeHtml(f.label)}${escapeHtml(countTxt)}</strong>
+            <span>${escapeHtml(f.description)}</span>
+          </div>
+        </label>`;
+      })
+      .join("");
+
+    const blockedCountries = new Set(cfg.geoip_blocked_countries || []);
+    const geoStats = data.geoip_stats || {};
+    $("ips-geoip-grid").innerHTML = (data.geoip_countries || [])
+      .map((c) => {
+        const st = geoStats[c.code];
+        const suffix = st ? ` (${st.count})` : "";
+        return `
+        <label class="country-pill">
+          <input type="checkbox" name="ips-geoip-country" value="${escapeHtml(c.code)}" ${blockedCountries.has(c.code) ? "checked" : ""} />
+          <span>${escapeHtml(c.code)} — ${escapeHtml(c.name)}${escapeHtml(suffix)}</span>
+        </label>`;
+      })
+      .join("");
+
+    const bans = data.banned_ips || [];
+    $("ips-bans-tbody").innerHTML = bans.length
+      ? bans
+          .map(
+            (b) => `
+          <tr>
+            <td class="mono">${escapeHtml(b.ip)}</td>
+            <td><span class="badge badge-neutral">${escapeHtml(b.source || "manual")}</span></td>
+            <td>${escapeHtml(b.reason || "—")}</td>
+            <td class="mono">${b.expires_at ? escapeHtml(new Date(b.expires_at).toLocaleString("pt-BR")) : "Permanente"}</td>
+            <td><button class="btn btn-ghost btn-xs" data-ips-unban="${escapeHtml(b.ip)}">Desbanir</button></td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Nenhum IP banido no momento.</td></tr>`;
+  }
+
+  // --- View: QoS ---
+
+  async function renderQosView() {
+    const data = await api("/api/qos");
+    state.qosData = data;
+    const cfg = data.config || {};
+    $("qos-enabled").checked = Boolean(cfg.enabled);
+    $("qos-voip").checked = cfg.voip_priority !== false;
+    $("qos-qdisc").value = cfg.qdisc || "fq_codel";
+    $("qos-total-dl").value = cfg.total_download_mbps ?? 100;
+    $("qos-total-ul").value = cfg.total_upload_mbps ?? 50;
+    if (cfg.wan_interface) $("qos-wan-if").value = cfg.wan_interface;
+    if (cfg.lan_interface) $("qos-lan-if").value = cfg.lan_interface;
+
+    const prioLabels = data.priority_labels || {};
+    const rules = cfg.rules || [];
+    $("qos-rules-tbody").innerHTML = rules.length
+      ? rules
+          .map(
+            (r) => `
+          <tr>
+            <td><strong>${escapeHtml(r.name)}</strong></td>
+            <td class="mono">${escapeHtml(r.target_cidr)}</td>
+            <td class="mono">${escapeHtml(r.download_mbps)} Mbps</td>
+            <td class="mono">${escapeHtml(r.upload_mbps)} Mbps</td>
+            <td><span class="prio-pill prio-${escapeHtml(r.priority)}">${escapeHtml(prioLabels[r.priority] || "P" + r.priority)}</span></td>
+            <td><button class="btn btn-danger btn-xs" data-qos-del="${escapeHtml(r.id)}">Remover</button></td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">Nenhuma regra por host/sub-rede cadastrada.</td></tr>`;
+
+    const preview = (data.command_preview || []).join("\n") || "# QoS desativado.";
+    const stats = [data.live_stats?.wan, data.live_stats?.lan].filter(Boolean).join("\n\n");
+    $("qos-cmd-preview").textContent = stats ? `${preview}\n\n# --- Status ao vivo ---\n${stats}` : preview;
+  }
+
+  // --- View: VPN WireGuard ---
+
+  async function renderVpnView() {
+    const data = await api("/api/vpn");
+    state.vpnData = data;
+    const cfg = data.config || {};
+    const peers = data.peers || [];
+
+    $("vpn-kpi-state").textContent = cfg.enabled ? "ATIVA" : "INATIVA";
+    $("vpn-kpi-bin").textContent = data.wireguard_available ? "wg/wg-quick ok" : "aguardando pacote wg";
+    $("vpn-kpi-total").textContent = String(peers.length);
+    $("vpn-kpi-online").textContent = String(data.connected_peers || 0);
+    $("vpn-kpi-port").textContent = String(cfg.listen_port || 51820);
+    $("vpn-kpi-cidr").textContent = cfg.address_cidr || "10.8.0.1/24";
+
+    $("vpn-enabled").checked = Boolean(cfg.enabled);
+    $("vpn-endpoint").value = cfg.endpoint_host || "";
+    $("vpn-port").value = cfg.listen_port || 51820;
+    $("vpn-cidr").value = cfg.address_cidr || "10.8.0.1/24";
+    $("vpn-dns").value = cfg.dns_servers || "1.1.1.1, 8.8.8.8";
+    $("vpn-lan-subnets").value = (cfg.allowed_lan_subnets || []).join(", ");
+    $("vpn-pubkey").value = cfg.server_public_key || "";
+
+    $("vpn-peers-tbody").innerHTML = peers.length
+      ? peers
+          .map(
+            (p) => `
+          <tr>
+            <td><strong>${escapeHtml(p.name)}</strong><br><small class="mono" style="color:var(--text-muted)">${p.full_tunnel ? "Full Tunnel" : "Split Tunnel"}</small></td>
+            <td class="mono">${escapeHtml(p.tunnel_ip)}/32</td>
+            <td><span class="badge ${p.connected ? "badge-accept" : p.enabled ? "badge-neutral" : "badge-drop"}">${p.connected ? "ONLINE" : p.enabled ? "OFFLINE" : "PAUSADO"}</span></td>
+            <td class="mono">${p.last_handshake ? escapeHtml(new Date(p.last_handshake).toLocaleString("pt-BR")) : "—"}${p.endpoint ? `<br><small>${escapeHtml(p.endpoint)}</small>` : ""}</td>
+            <td class="mono">↓ ${formatBytes(p.rx_bytes)}<br>↑ ${formatBytes(p.tx_bytes)}</td>
+            <td class="action-row">
+              <button class="btn btn-primary btn-xs" data-vpn-qr="${escapeHtml(p.id)}">QR / .conf</button>
+              <button class="btn btn-ghost btn-xs" data-vpn-toggle="${escapeHtml(p.id)}" data-vpn-next="${p.enabled ? "false" : "true"}">${p.enabled ? "Pausar" : "Ativar"}</button>
+              <button class="btn btn-danger btn-xs" data-vpn-del="${escapeHtml(p.id)}">Excluir</button>
+            </td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">Nenhum peer WireGuard cadastrado.</td></tr>`;
+  }
+
+  // --- View: System, Watchdog, Alerts, Diagnostics ---
+
+  function renderSparklineSvg(title, samples, key, color, unit = "%") {
+    const vals = samples.map((s) => Number(s[key] || 0));
+    const latest = vals.length ? vals[vals.length - 1] : 0;
+    const maxVal = unit === "%" ? 100 : Math.max(1, ...vals);
+    const w = 320;
+    const h = 80;
+    let d = "";
+    if (vals.length > 1) {
+      d = vals
+        .map((v, i) => {
+          const x = (i / (vals.length - 1)) * w;
+          const y = h - (Math.min(maxVal, v) / maxVal) * (h - 10) - 4;
+          return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(" ");
+    }
+    return `
+      <div class="sparkline-box">
+        <div class="health-card-top"><span>${escapeHtml(title)}</span><strong>${latest.toFixed(1)}${escapeHtml(unit)}</strong></div>
+        <svg class="sparkline-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+          ${d ? `<path d="${d}" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" />` : `<text x="50%" y="50%" text-anchor="middle" fill="var(--text-muted)" font-size="11">Aguardando amostras…</text>`}
+        </svg>
+      </div>`;
+  }
+
+  async function renderSystemView() {
+    const [health, hist, alerts] = await Promise.all([
+      api("/api/system/health"),
+      api(`/api/system/history?hours=${state.sysHours}`),
+      api("/api/system/alerts"),
+    ]);
+
+    const tempTxt = health.temperature_c != null ? ` · Temp: ${health.temperature_c}°C` : "";
+    const lockedCount = health.login_throttle?.locked_clients?.length || 0;
+    $("sys-uptime-label").textContent = `Uptime: ${formatUptime(health.uptime_seconds)} · Load: ${(health.load_avg || []).map((v) => Number(v).toFixed(2)).join(" / ")} · ${health.cpu_count || 1} vCPU${tempTxt}${lockedCount ? ` · ${lockedCount} IP(s) em lockout` : ""}`;
+
+    const cpu = Number(health.cpu_pct || 0);
+    const ram = Number(health.memory?.pct || 0);
+    const disk = Number(health.disk?.pct || 0);
+    const ct = Number(health.conntrack?.pct || 0);
+    $("sys-health-grid").innerHTML = `
+      <div class="health-card"><div class="health-card-top"><span>CPU</span><strong>${cpu.toFixed(1)}%</strong></div><div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(cpu)}" style="width:${Math.min(100, cpu)}%"></div></div></div>
+      <div class="health-card"><div class="health-card-top"><span>RAM (${health.memory?.used_mb || 0}/${health.memory?.total_mb || 0} MB)</span><strong>${ram.toFixed(1)}%</strong></div><div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(ram)}" style="width:${Math.min(100, ram)}%"></div></div></div>
+      <div class="health-card"><div class="health-card-top"><span>Disco (${health.disk?.used_gb || 0}/${health.disk?.total_gb || 0} GB)</span><strong>${disk.toFixed(1)}%</strong></div><div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(disk)}" style="width:${Math.min(100, disk)}%"></div></div></div>
+      <div class="health-card"><div class="health-card-top"><span>Conntrack (${health.conntrack?.count || 0}/${health.conntrack?.max || 0})</span><strong>${health.conntrack?.available ? ct.toFixed(1) + "%" : "—"}</strong></div><div class="health-bar-track"><div class="health-bar-fill ${healthBarClass(ct)}" style="width:${Math.min(100, ct)}%"></div></div></div>
+    `;
+
+    $("sys-services-grid").innerHTML = (health.services || [])
+      .map(
+        (s) => `
+      <div class="svc-chip">
+        <span><span class="svc-dot ${escapeHtml(s.state)}"></span>${escapeHtml(s.label)}</span>
+        <span class="badge ${s.state === "active" ? "badge-accept" : "badge-neutral"}">${escapeHtml(s.state)}</span>
+      </div>`
+      )
+      .join("");
+
+    const samples = hist.samples || [];
+    $("sys-history-charts").innerHTML =
+      renderSparklineSvg("Histórico de CPU", samples, "cpu_pct", "var(--accent)", "%") +
+      renderSparklineSvg("Histórico de RAM", samples, "ram_pct", "var(--cyan)", "%");
+
+    const tlsBadge = health.tls_enabled ? "HTTPS (TLS) ATIVO neste painel." : "HTTPS opcional: defina FIREWALL_TLS=1 em /etc/fw/fw.env e reinicie o serviço fw.";
+    $("sys-tls-info").textContent = tlsBadge;
+
+    const ac = alerts.config || {};
+    $("al-enabled").checked = Boolean(ac.enabled);
+    $("al-watchdog").checked = ac.watchdog_enabled !== false;
+    $("al-interval").value = ac.watchdog_interval_seconds || 60;
+    $("al-webhook").value = ac.webhook_url || "";
+    $("al-tg-token").value = "";
+    $("al-tg-token").placeholder = ac.has_telegram_token ? "Token salvo (vazio mantém)" : "123456:ABC-DEF...";
+    $("al-tg-chat").value = ac.telegram_chat_id || "";
+    $("al-smtp-host").value = ac.smtp_host || "";
+    $("al-smtp-user").value = ac.smtp_user || "";
+    $("al-smtp-to").value = ac.smtp_to || "";
+    $("al-cpu").value = ac.cpu_threshold_pct || 90;
+    $("al-ram").value = ac.ram_threshold_pct || 90;
+    $("al-ct").value = ac.conntrack_threshold_pct || 85;
+
+    const alLog = alerts.log || [];
+    $("alerts-log-tbody").innerHTML = alLog.length
+      ? alLog
+          .map(
+            (a) => `
+          <tr>
+            <td class="mono">${escapeHtml(new Date(a.ts).toLocaleString("pt-BR"))}</td>
+            <td><span class="badge badge-neutral">${escapeHtml(a.kind)}</span></td>
+            <td><strong>${escapeHtml(a.title)}</strong></td>
+            <td>${escapeHtml(a.message)}</td>
+            <td class="mono">${escapeHtml(a.channels)}</td>
+            <td><span class="badge ${a.status === "sent" ? "badge-accept" : a.status === "error" ? "badge-drop" : "badge-neutral"}">${escapeHtml(a.status)}</span></td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted)">Nenhum alerta registrado ainda.</td></tr>`;
+  }
+
+  // --- Theme & Command Palette (Ctrl+K) ---
+
+  function applySavedTheme() {
+    const saved = localStorage.getItem("fw_theme") || "dark";
+    document.documentElement.dataset.theme = saved;
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    const next = cur === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem("fw_theme", next);
+    toast(`Tema alterado para ${next === "light" ? "Claro" : "Escuro"}.`, "info");
+  }
+
+  function buildCmdkCatalog() {
+    const items = Object.entries(VIEW_TITLES)
+      .filter(([k]) => k !== "access")
+      .map(([k, label]) => ({
+        label: `Ir para: ${label}`,
+        hint: "Navegação",
+        run: () => switchView(k),
+      }));
+    items.push(
+      { label: "Ação: Salvar Regras Persistentes", hint: "IPTables", run: () => $("btn-save-persistent")?.click() },
+      { label: "Ação: Alternar Tema Claro / Escuro", hint: "Aparência", run: toggleTheme },
+      { label: "Ação: Exportar Backup Completo (.json)", hint: "Backup", run: () => downloadFullBackup() },
+      { label: "Ação: Executar Watchdog de Serviços", hint: "Sistema", run: () => runWatchdogNow() },
+      { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
+    );
+    return items;
+  }
+
+  function renderCmdkList(query = "") {
+    const q = query.trim().toLowerCase();
+    const all = buildCmdkCatalog();
+    state.cmdkItems = q ? all.filter((i) => i.label.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q)) : all;
+    state.cmdkActiveIdx = 0;
+    const list = $("cmdk-list");
+    list.innerHTML = state.cmdkItems.length
+      ? state.cmdkItems
+          .map(
+            (i, idx) => `
+          <button type="button" class="cmdk-item ${idx === 0 ? "active" : ""}" data-cmdk-idx="${idx}">
+            <span>${escapeHtml(i.label)}</span>
+            <small>${escapeHtml(i.hint)}</small>
+          </button>`
+          )
+          .join("")
+      : `<div style="padding:14px;color:var(--text-muted);text-align:center">Nenhum resultado encontrado.</div>`;
+  }
+
+  function openCmdk() {
+    $("cmdk-modal")?.classList.remove("hidden");
+    const inp = $("cmdk-input");
+    if (inp) {
+      inp.value = "";
+      renderCmdkList("");
+      setTimeout(() => inp.focus(), 20);
+    }
+  }
+
+  function closeCmdk() {
+    $("cmdk-modal")?.classList.add("hidden");
+  }
+
+  async function downloadFullBackup() {
+    try {
+      const includeSecrets = Boolean($("full-export-secrets")?.checked);
+      const bundle = await api(`/api/backup/export-full?include_secrets=${includeSecrets ? "true" : "false"}`);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `fw-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("Backup completo exportado com sucesso.", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function runWatchdogNow() {
+    try {
+      const res = await api("/api/system/watchdog/run", { method: "POST" });
+      toast(
+        res.actions?.length
+          ? `Watchdog reiniciou ${res.actions.length} serviço(s).`
+          : "Watchdog verificado: todos os serviços ativos estão saudáveis.",
+        "success"
+      );
+      if (state.currentView === "system") await renderSystemView();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  function bindV3Events() {
+    applySavedTheme();
+
+    $("btn-theme-toggle")?.addEventListener("click", toggleTheme);
+    $("btn-cmdk")?.addEventListener("click", openCmdk);
+    $("cmdk-modal")?.addEventListener("click", (e) => {
+      if (e.target === $("cmdk-modal")) closeCmdk();
+      const itemBtn = e.target.closest("[data-cmdk-idx]");
+      if (itemBtn) {
+        const idx = Number(itemBtn.dataset.cmdkIdx);
+        const item = state.cmdkItems[idx];
+        closeCmdk();
+        item?.run();
+      }
+    });
+    $("cmdk-input")?.addEventListener("input", (e) => renderCmdkList(e.target.value));
+    $("cmdk-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeCmdk();
+      else if (e.key === "Enter" && state.cmdkItems[state.cmdkActiveIdx]) {
+        e.preventDefault();
+        const item = state.cmdkItems[state.cmdkActiveIdx];
+        closeCmdk();
+        item?.run();
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if ($("cmdk-modal")?.classList.contains("hidden")) openCmdk();
+        else closeCmdk();
+      }
+    });
+
+    // Overview shortcut cards
+    $("overview-health-strip")?.addEventListener("click", (e) => {
+      const target = e.target.closest("[data-goto]");
+      if (target) switchView(target.dataset.goto);
+    });
+
+    // PBR rules
+    $("btn-pbr-add")?.addEventListener("click", () => {
+      syncPbrFromDom();
+      state.pbrRules.push({ id: `pbr_${Date.now()}`, name: "Nova Regra", source: "", target_wan: "WAN2", enabled: true });
+      drawPbrRules();
+    });
+    $("pbr-rules-list")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pbr-del]");
+      if (btn) {
+        syncPbrFromDom();
+        state.pbrRules.splice(Number(btn.dataset.pbrDel), 1);
+        drawPbrRules();
+      }
+    });
+
+    // IPS events
+    $("ips-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const feeds = [...document.querySelectorAll('input[name="ips-feed"]:checked')].map((i) => i.value);
+        const countries = [...document.querySelectorAll('input[name="ips-geoip-country"]:checked')].map((i) => i.value);
+        const whitelist = ($("ips-whitelist").value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const customUrls = ($("ips-custom-feeds").value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+        await api("/api/ips/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("ips-enabled").checked,
+            drop_invalid: $("ips-drop-invalid").checked,
+            anti_scan_enabled: $("ips-anti-scan").checked,
+            anti_syn_flood_enabled: $("ips-anti-syn").checked,
+            auto_ban_login_failures: $("ips-autoban-login").checked,
+            auto_ban_ttl_minutes: Number($("ips-autoban-ttl").value || 60),
+            syn_rate_limit: $("ips-syn-limit").value.trim() || "60/sec",
+            icmp_rate_limit: "15/sec",
+            whitelist_cidrs: whitelist.length ? whitelist : ["127.0.0.1/32"],
+            enabled_feeds: feeds,
+            custom_feed_urls: customUrls,
+            geoip_enabled: $("ips-geoip-enabled").checked,
+            geoip_blocked_countries: countries,
+          }),
+        });
+        toast("Configurações IPS salvas e aplicadas.", "success");
+        await renderIpsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btn-ips-refresh-feeds")?.addEventListener("click", async () => {
+      const btn = $("btn-ips-refresh-feeds");
+      btn.disabled = true;
+      btn.textContent = "Atualizando...";
+      try {
+        const res = await api("/api/ips/feeds/refresh", { method: "POST" });
+        const errs = res.errors?.length || 0;
+        toast(errs ? `Feeds atualizados com ${errs} aviso(s).` : "Feeds & GeoIP atualizados!", errs ? "info" : "success");
+        await renderIpsView();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Atualizar Feeds & GeoIP";
+      }
+    });
+    $("ips-ban-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/ips/bans", {
+          method: "POST",
+          body: JSON.stringify({
+            ip: $("ips-ban-ip").value.trim(),
+            reason: $("ips-ban-reason").value.trim() || "Bloqueio manual via IPS",
+            ttl_minutes: Number($("ips-ban-ttl").value || 60),
+          }),
+        });
+        $("ips-ban-ip").value = "";
+        $("ips-ban-reason").value = "";
+        toast("IP adicionado à lista de bloqueio.", "success");
+        await renderIpsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("ips-bans-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-ips-unban]");
+      if (!btn) return;
+      try {
+        await api(`/api/ips/bans/${encodeURIComponent(btn.dataset.ipsUnban)}`, { method: "DELETE" });
+        toast("IP desbanido.", "info");
+        await renderIpsView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // QoS events
+    $("qos-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/qos/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("qos-enabled").checked,
+            wan_interface: $("qos-wan-if").value || null,
+            lan_interface: $("qos-lan-if").value || null,
+            total_download_mbps: Number($("qos-total-dl").value || 100),
+            total_upload_mbps: Number($("qos-total-ul").value || 50),
+            qdisc: $("qos-qdisc").value,
+            voip_priority: $("qos-voip").checked,
+            rules: state.qosData?.config?.rules || [],
+          }),
+        });
+        const warnCount = res.warnings?.length || 0;
+        toast(warnCount ? `QoS salvo (${warnCount} aviso(s) tc).` : "QoS salvo e aplicado.", warnCount ? "info" : "success");
+        await renderQosView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btn-qos-preset-voip")?.addEventListener("click", () => {
+      $("qos-enabled").checked = true;
+      $("qos-voip").checked = true;
+      $("qos-qdisc").value = "cake";
+      toast("Preset VoIP + Anti-Bufferbloat (CAKE) carregado — clique em 'Salvar & Aplicar QoS'.", "info");
+    });
+    $("qos-rule-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/qos/rules", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("qos-r-name").value.trim(),
+            target_cidr: $("qos-r-cidr").value.trim(),
+            download_mbps: Number($("qos-r-dl").value || 15),
+            upload_mbps: Number($("qos-r-ul").value || 5),
+            priority: Number($("qos-r-prio").value || 3),
+          }),
+        });
+        e.target.reset();
+        toast("Regra QoS adicionada.", "success");
+        await renderQosView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("qos-rules-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-qos-del]");
+      if (!btn) return;
+      try {
+        await api(`/api/qos/rules/${encodeURIComponent(btn.dataset.qosDel)}`, { method: "DELETE" });
+        toast("Regra QoS removida.", "info");
+        await renderQosView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // VPN WireGuard events
+    $("vpn-settings-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const subnets = ($("vpn-lan-subnets").value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        await api("/api/vpn/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("vpn-enabled").checked,
+            endpoint_host: $("vpn-endpoint").value.trim() || null,
+            listen_port: Number($("vpn-port").value || 51820),
+            address_cidr: $("vpn-cidr").value.trim() || "10.8.0.1/24",
+            dns_servers: $("vpn-dns").value.trim() || "1.1.1.1, 8.8.8.8",
+            allowed_lan_subnets: subnets.length ? subnets : ["0.0.0.0/0"],
+          }),
+        });
+        toast("Servidor WireGuard atualizado.", "success");
+        await renderVpnView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("vpn-peer-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/vpn/peers", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("vpn-peer-name").value.trim(),
+            tunnel_ip: $("vpn-peer-ip").value.trim() || null,
+            full_tunnel: $("vpn-peer-full").checked,
+          }),
+        });
+        $("vpn-peer-name").value = "";
+        $("vpn-peer-ip").value = "";
+        toast("Peer WireGuard criado! Clique em 'QR / .conf' para importar.", "success");
+        await renderVpnView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("vpn-peers-tbody")?.addEventListener("click", async (e) => {
+      const qrBtn = e.target.closest("[data-vpn-qr]");
+      if (qrBtn) {
+        try {
+          const bundle = await api(`/api/vpn/peers/${encodeURIComponent(qrBtn.dataset.vpnQr)}/config`);
+          state.currentVpnConf = { name: bundle.name, text: bundle.config_text };
+          $("modal-vpn-qr-title").textContent = `WireGuard — ${bundle.name} (${bundle.tunnel_ip})`;
+          $("vpn-conf-text").value = bundle.config_text;
+          const qrBox = $("vpn-qr-box");
+          if (bundle.qr_svg) {
+            qrBox.innerHTML = bundle.qr_svg;
+            $("vpn-qr-hint").textContent = "Escaneie com o app WireGuard (iOS / Android).";
+          } else {
+            qrBox.textContent = "Instale 'qrencode' para exibir QR SVG.";
+            $("vpn-qr-hint").textContent = "Use o botão 'Baixar .conf' ao lado.";
+          }
+          $("modal-vpn-qr").classList.remove("hidden");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      const tgBtn = e.target.closest("[data-vpn-toggle]");
+      if (tgBtn) {
+        try {
+          await api(`/api/vpn/peers/${encodeURIComponent(tgBtn.dataset.vpnToggle)}/toggle?enabled=${tgBtn.dataset.vpnNext}`, { method: "POST" });
+          await renderVpnView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
+      const delBtn = e.target.closest("[data-vpn-del]");
+      if (delBtn) {
+        if (!confirm("Remover este peer WireGuard?")) return;
+        try {
+          await api(`/api/vpn/peers/${encodeURIComponent(delBtn.dataset.vpnDel)}`, { method: "DELETE" });
+          toast("Peer removido.", "info");
+          await renderVpnView();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }
+    });
+    $("btn-vpn-copy-conf")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(state.currentVpnConf.text || "");
+        toast("Configuração .conf copiada.", "success");
+      } catch {
+        $("vpn-conf-text").select();
+        document.execCommand("copy");
+        toast("Configuração copiada.", "success");
+      }
+    });
+    $("btn-vpn-download-conf")?.addEventListener("click", () => {
+      const safeName = (state.currentVpnConf.name || "peer").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+      const blob = new Blob([state.currentVpnConf.text || ""], { type: "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `fw-wg-${safeName}.conf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    // System, Alerts, Watchdog, Diagnostics & Password
+    $("btn-sys-refresh")?.addEventListener("click", () => renderSystemView());
+    $("btn-sys-watchdog-run")?.addEventListener("click", runWatchdogNow);
+    document.querySelectorAll("[data-sys-hours]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("[data-sys-hours]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.sysHours = Number(btn.dataset.sysHours || 1);
+        renderSystemView();
+      });
+    });
+    $("diag-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("btn-diag-run");
+      btn.disabled = true;
+      btn.textContent = "Executando...";
+      $("diag-output").textContent = "Aguardando resposta…";
+      try {
+        const res = await api("/api/system/diag", {
+          method: "POST",
+          body: JSON.stringify({
+            tool: $("diag-tool").value,
+            target: $("diag-target").value.trim(),
+            port: $("diag-port").value ? Number($("diag-port").value) : null,
+          }),
+        });
+        $("diag-output").textContent = `[${res.ok ? "OK" : "FALHA"} · ${res.elapsed_ms}ms]\n${res.output}`;
+      } catch (err) {
+        $("diag-output").textContent = `Erro: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Executar Teste";
+      }
+    });
+    $("pw-change-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api("/api/auth/change-password", {
+          method: "POST",
+          body: JSON.stringify({
+            current_password: $("pw-current").value,
+            new_password: $("pw-new").value,
+            new_username: $("pw-user").value.trim() || null,
+          }),
+        });
+        e.target.reset();
+        $("default-pw-banner")?.classList.add("hidden");
+        toast(`Senha alterada com sucesso para '${res.username}'! Outras sessões foram revogadas.`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("alerts-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/system/alerts/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: $("al-enabled").checked,
+            watchdog_enabled: $("al-watchdog").checked,
+            watchdog_interval_seconds: Number($("al-interval").value || 60),
+            webhook_url: $("al-webhook").value.trim() || null,
+            telegram_bot_token: $("al-tg-token").value.trim() || null,
+            telegram_chat_id: $("al-tg-chat").value.trim() || null,
+            smtp_host: $("al-smtp-host").value.trim() || null,
+            smtp_user: $("al-smtp-user").value.trim() || null,
+            smtp_to: $("al-smtp-to").value.trim() || null,
+            cpu_threshold_pct: Number($("al-cpu").value || 90),
+            ram_threshold_pct: Number($("al-ram").value || 90),
+            conntrack_threshold_pct: Number($("al-ct").value || 85),
+          }),
+        });
+        toast("Alertas e Watchdog salvos.", "success");
+        await renderSystemView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btn-alerts-test")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/system/alerts/test", { method: "POST" });
+        toast(
+          res.sent ? `Alerta de teste enviado via: ${res.channels.join(", ")}` : `Teste registrado (nenhum canal externo enviado).`,
+          res.sent ? "success" : "info"
+        );
+        await renderSystemView();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Full Appliance Backup
+    $("btn-full-export")?.addEventListener("click", downloadFullBackup);
+    $("input-full-import")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const bundle = JSON.parse(text);
+        const applyFw = Boolean($("full-import-apply-fw")?.checked);
+        const res = await api("/api/backup/import-full", {
+          method: "POST",
+          body: JSON.stringify({ bundle, apply_firewall: applyFw, safe_mode: isSafeMode() }),
+        });
+        if (res.rollback) updateRollbackUI(res.rollback);
+        toast(`Backup restaurado (${res.restored_files.length} módulos).`, "success");
+        await renderBackupView();
+      } catch (err) {
+        toast(`Erro ao importar backup: ${err.message}`, "error");
+      } finally {
+        e.target.value = "";
+      }
+    });
+  }
+
   try {
     bindEvents();
+    bindV3Events();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

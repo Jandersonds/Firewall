@@ -10,7 +10,7 @@ WorkingDirectory=/opt/fw
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EnvironmentFile=-/etc/fw/fw.env
 ExecStartPre=/usr/local/bin/fw-restore.sh
-ExecStart=/opt/fw/.venv/bin/uvicorn app.main:app --host ${FIREWALL_HOST} --port ${FIREWALL_PORT}
+ExecStart=/usr/local/bin/fw-start.sh
 Restart=always
 RestartSec=3
 

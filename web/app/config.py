@@ -27,6 +27,20 @@ class Settings:
     iptables_restore_bin: str
     ip_bin: str
     conntrack_bin: str
+    admin_auth_file: Path = None  # type: ignore[assignment]
+    tls_enabled: bool = False
+    tls_cert_file: Path = None  # type: ignore[assignment]
+    tls_key_file: Path = None  # type: ignore[assignment]
+    login_max_attempts: int = 5
+    login_lockout_seconds: int = 300
+
+    def __post_init__(self) -> None:
+        if self.admin_auth_file is None:
+            object.__setattr__(self, "admin_auth_file", self.data_dir / "admin_auth.json")
+        if self.tls_cert_file is None:
+            object.__setattr__(self, "tls_cert_file", self.data_dir / "panel-tls.crt")
+        if self.tls_key_file is None:
+            object.__setattr__(self, "tls_key_file", self.data_dir / "panel-tls.key")
 
 
 def _load_or_create_secret(data_dir: Path) -> str:
@@ -47,6 +61,13 @@ def _load_or_create_secret(data_dir: Path) -> str:
         return generated
     except OSError:
         return secrets.token_hex(32)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
 
 
 def load_settings() -> Settings:
@@ -78,4 +99,10 @@ def load_settings() -> Settings:
         iptables_restore_bin=os.getenv("IPTABLES_RESTORE_BIN", "iptables-restore"),
         ip_bin=os.getenv("IP_BIN", "ip"),
         conntrack_bin=os.getenv("CONNTRACK_BIN", "conntrack"),
+        admin_auth_file=data_dir / "admin_auth.json",
+        tls_enabled=_env_bool("FIREWALL_TLS", False),
+        tls_cert_file=Path(os.getenv("FIREWALL_TLS_CERT", str(data_dir / "panel-tls.crt"))),
+        tls_key_file=Path(os.getenv("FIREWALL_TLS_KEY", str(data_dir / "panel-tls.key"))),
+        login_max_attempts=max(3, int(os.getenv("FIREWALL_LOGIN_MAX_ATTEMPTS", "5"))),
+        login_lockout_seconds=max(30, int(os.getenv("FIREWALL_LOGIN_LOCKOUT_SECONDS", "300"))),
     )

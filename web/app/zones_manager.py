@@ -71,8 +71,10 @@ class ZonesManager:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self.alert_callback: Optional[Any] = None
         self._failover_state: dict[str, Any] = {
             "active_wan": None,
+            "mode": "failover",
             "last_check": None,
             "wans": {
                 "WAN1": {"status": "unknown", "interface": None, "gateway": None, "latency_ms": None},
@@ -139,10 +141,14 @@ class ZonesManager:
             "allow_lan_to_backup": True,
             "failover": {
                 "enabled": False,
+                "mode": "failover",
                 "check_host": "1.1.1.1",
                 "interval_seconds": 15,
                 "failback": True,
+                "wan1_weight": 1,
+                "wan2_weight": 1,
             },
+            "pbr_rules": [],
             "auto_detected": True,
         }
 
@@ -202,7 +208,8 @@ class ZonesManager:
         return {
             "ports": enriched_ports,
             "allow_lan_to_backup": cfg.get("allow_lan_to_backup", True),
-            "failover": cfg.get("failover", FailoverConfig().model_dump()),
+            "failover": {**FailoverConfig().model_dump(), **(cfg.get("failover") or {})},
+            "pbr_rules": cfg.get("pbr_rules", []),
             "failover_state": self._failover_state,
             "available_interfaces": self._detect_candidate_interfaces(),
             "persisted": self.config_file.exists(),
@@ -423,12 +430,70 @@ class ZonesManager:
 
         return executed
 
+    def apply_pbr_rules(self, ports: list[ZonePortConfig], pbr_rules: list[Any]) -> list[str]:
+        """Configure Policy-Based Routing (fwmark + routing tables 101/102) per source CIDR."""
+        executed: list[str] = []
+        by_role = {p.role: p for p in ports if p.interface}
+
+        # Clear existing fw-pbr-* mangle rules & ip rules
+        try:
+            mdata = self.firewall.list_table("mangle")
+            for c in mdata.get("chains", []):
+                nums = [r["num"] for r in c.get("rules", []) if (r.get("comment") or "").startswith("fw-pbr-")]
+                for num in sorted(nums, reverse=True):
+                    self.firewall._exec_iptables("mangle", ["-D", c["name"], str(num)])
+        except IptablesError:
+            pass
+
+        for table_id, mark_hex in (("101", "0x101"), ("102", "0x102")):
+            while self._run([self.settings.ip_bin, "rule", "del", "fwmark", mark_hex, "table", table_id]).returncode == 0:
+                pass
+
+        active_rules = [r for r in pbr_rules if (r.enabled if hasattr(r, "enabled") else r.get("enabled", True))]
+        if not active_rules:
+            return executed
+
+        # Setup routing tables 101 (WAN1) and 102 (WAN2)
+        for role, table_id, mark_hex in (("WAN1", "101", "0x101"), ("WAN2", "102", "0x102")):
+            p = by_role.get(role)
+            if not p or not p.interface:
+                continue
+            gw = self._find_gateway_for_iface(p.interface, p.gateway)
+            if gw:
+                self._run([self.settings.ip_bin, "route", "replace", "default", "via", gw, "dev", p.interface, "table", table_id])
+            self._run([self.settings.ip_bin, "rule", "add", "fwmark", mark_hex, "table", table_id, "priority", table_id])
+
+        for idx, r in enumerate(active_rules):
+            src = r.source if hasattr(r, "source") else r["source"]
+            target_wan = r.target_wan if hasattr(r, "target_wan") else r["target_wan"]
+            mark_hex = "0x101" if target_wan == "WAN1" else "0x102"
+            tag = f"fw-pbr-{idx}-{target_wan.lower()}"
+            args = [
+                "-A", "PREROUTING", "-s", src,
+                "-m", "comment", "--comment", tag,
+                "-j", "MARK", "--set-mark", mark_hex,
+            ]
+            try:
+                self.firewall._exec_iptables("mangle", args)
+                executed.append(f"iptables -t mangle {' '.join(args)}")
+            except IptablesError:
+                pass
+        return executed
+
     def apply_zones(self, req: ZonesApplyRequest, actor: str) -> dict[str, Any]:
         with self._lock:
+            pbr_list = []
+            for r in req.pbr_rules:
+                rd = r.model_dump()
+                if not rd.get("id"):
+                    rd["id"] = f"pbr_{len(pbr_list) + 1}"
+                pbr_list.append(rd)
+
             payload = {
                 "ports": [p.model_dump() for p in req.ports],
                 "allow_lan_to_backup": req.allow_lan_to_backup,
                 "failover": req.failover.model_dump(),
+                "pbr_rules": pbr_list,
                 "auto_detected": False,
             }
             self.save_config(payload)
@@ -445,13 +510,14 @@ class ZonesManager:
                     req.ports,
                     allow_lan_to_backup=req.allow_lan_to_backup,
                 )
+                firewall_commands.extend(self.apply_pbr_rules(req.ports, req.pbr_rules))
 
             self.firewall.log_audit(
                 actor,
                 "apply_zones",
                 f"{sum(1 for p in req.ports if p.interface)} portas configuradas "
-                f"(failover={'on' if req.failover.enabled else 'off'}, "
-                f"regras={len(firewall_commands)})",
+                f"(modo={req.failover.mode}, failover={'on' if req.failover.enabled else 'off'}, "
+                f"pbr={len(pbr_list)}, regras={len(firewall_commands)})",
             )
 
             # Sync background Dual-WAN monitor
@@ -467,7 +533,7 @@ class ZonesManager:
                 "status": self.get_zones_status(),
             }
 
-    # --- Dual-WAN Health Check & Failover ---
+    # --- Dual-WAN Health Check, Failover & ECMP Load Balance ---
 
     def _ping_via_interface(self, iface: str, target_ip: str) -> tuple[bool, Optional[float]]:
         res = self._run(["ping", "-I", iface, "-c", "1", "-W", "2", target_ip], timeout=4)
@@ -485,11 +551,27 @@ class ZonesManager:
                 return r["gateway"]
         return None
 
+    def build_ecmp_route_cmd(
+        self,
+        wan1: dict[str, Any],
+        wan2: dict[str, Any],
+        w1_weight: int = 1,
+        w2_weight: int = 1,
+    ) -> list[str]:
+        return [
+            self.settings.ip_bin, "route", "replace", "default",
+            "nexthop", "via", wan1["gateway"], "dev", wan1["interface"], "weight", str(max(1, int(w1_weight))),
+            "nexthop", "via", wan2["gateway"], "dev", wan2["interface"], "weight", str(max(1, int(w2_weight))),
+        ]
+
     def check_wans_once(self, apply_failover_switch: bool = False) -> dict[str, Any]:
         cfg = self.load_config()
         failover_cfg = cfg.get("failover", {})
+        mode = failover_cfg.get("mode", "failover")
         check_host = failover_cfg.get("check_host", "1.1.1.1")
         failback = failover_cfg.get("failback", True)
+        w1_weight = max(1, int(failover_cfg.get("wan1_weight", 1)))
+        w2_weight = max(1, int(failover_cfg.get("wan2_weight", 1)))
 
         ports_by_role = {p["role"]: p for p in cfg.get("ports", [])}
         wan_results: dict[str, dict[str, Any]] = {}
@@ -519,7 +601,16 @@ class ZonesManager:
         w1 = wan_results["WAN1"]
         w2 = wan_results["WAN2"]
 
-        if w1["status"] == "online" and (failback or prev_active is None or w2["status"] != "online"):
+        both_online = (
+            w1["status"] == "online"
+            and w2["status"] == "online"
+            and bool(w1.get("gateway"))
+            and bool(w2.get("gateway"))
+        )
+
+        if mode == "load_balance" and both_online:
+            active = f"ECMP ({w1_weight}:{w2_weight})"
+        elif w1["status"] == "online" and (failback or prev_active is None or w2["status"] != "online"):
             active = "WAN1"
         elif w2["status"] == "online":
             active = "WAN2"
@@ -527,51 +618,38 @@ class ZonesManager:
             active = "WAN1"
 
         if apply_failover_switch and active and active != prev_active:
-            target = wan_results[active]
-            if target["interface"] and target["gateway"]:
-                primary_metric = 100
-                secondary_metric = 200
-                other_role = "WAN2" if active == "WAN1" else "WAN1"
-                other = wan_results[other_role]
+            switched_msg = ""
+            if mode == "load_balance" and both_online:
+                cmd = self.build_ecmp_route_cmd(w1, w2, w1_weight, w2_weight)
+                self._run(cmd)
+                switched_msg = f"Balanceamento ECMP ativo ({w1['interface']}:{w1_weight} + {w2['interface']}:{w2_weight})"
+            elif active in ("WAN1", "WAN2"):
+                target = wan_results[active]
+                if target["interface"] and target["gateway"]:
+                    other_role = "WAN2" if active == "WAN1" else "WAN1"
+                    other = wan_results[other_role]
+                    self._run([
+                        self.settings.ip_bin, "route", "replace", "default",
+                        "via", target["gateway"], "dev", target["interface"], "metric", "100",
+                    ])
+                    if other["interface"] and other["gateway"]:
+                        self._run([
+                            self.settings.ip_bin, "route", "replace", "default",
+                            "via", other["gateway"], "dev", other["interface"], "metric", "200",
+                        ])
+                    switched_msg = f"Link ativo alterado para {active} ({target['interface']} via {target['gateway']})"
 
-                self._run(
-                    [
-                        self.settings.ip_bin,
-                        "route",
-                        "replace",
-                        "default",
-                        "via",
-                        target["gateway"],
-                        "dev",
-                        target["interface"],
-                        "metric",
-                        str(primary_metric),
-                    ]
-                )
-                if other["interface"] and other["gateway"]:
-                    self._run(
-                        [
-                            self.settings.ip_bin,
-                            "route",
-                            "replace",
-                            "default",
-                            "via",
-                            other["gateway"],
-                            "dev",
-                            other["interface"],
-                            "metric",
-                            str(secondary_metric),
-                        ]
-                    )
-                self.firewall.log_audit(
-                    "system",
-                    "wan_failover",
-                    f"Link ativo alterado para {active} ({target['interface']} via {target['gateway']})",
-                    status="ok",
-                )
+            if switched_msg:
+                self.firewall.log_audit("system", "wan_failover", switched_msg, status="ok")
+                if self.alert_callback:
+                    try:
+                        self.alert_callback("wan_failover", f"Dual-WAN: {active}", switched_msg)
+                    except Exception:
+                        pass
 
         self._failover_state = {
             "active_wan": active,
+            "mode": mode,
             "last_check": datetime.now(timezone.utc).isoformat(),
             "check_host": check_host,
             "wans": wan_results,
