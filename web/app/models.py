@@ -1488,6 +1488,43 @@ class IdsCustomRuleCreate(BaseModel):
     rule: str = Field(..., min_length=10, max_length=1200)
 
 
+# --- v7.0: NGFW 4-Layer Architecture (L7 App-ID/DNSBL, CrowdSec, Zeek, SIEM) ---
+
+
+class NgfwL7Update(BaseModel):
+    enabled: bool = False
+    blocked_apps: list[str] = Field(default_factory=list)
+    dnsbl_feeds: list[str] = Field(default_factory=list)
+    custom_blocked_domains: list[str] = Field(default_factory=list)
+    whitelist_domains: list[str] = Field(default_factory=list)
+    sinkhole_ip: Literal["0.0.0.0", "127.0.0.1"] = "0.0.0.0"
+
+
+class CrowdSecSettingsUpdate(BaseModel):
+    enabled: bool = False
+    acquire_suricata: bool = True
+    acquire_ssh: bool = True
+    acquire_squid: bool = False
+    default_ban_duration: str = "4h"
+
+
+class CrowdSecDecisionCreate(BaseModel):
+    ip: str = Field(..., min_length=3, max_length=64)
+    duration: str = Field(default="4h", max_length=12)
+    reason: str = Field(default="FW manual ban", max_length=80)
+
+
+class ZeekSiemSettingsUpdate(BaseModel):
+    zeek_enabled: bool = False
+    zeek_interface: str = "eth0"
+    siem_enabled: bool = False
+    siem_format: Literal["gelf", "syslog_json"] = "gelf"
+    siem_protocol: Literal["udp", "tcp"] = "udp"
+    siem_host: str = ""
+    siem_port: int = Field(default=12201, ge=1, le=65535)
+    siem_sources: list[str] = Field(default_factory=lambda: ["audit", "suricata", "crowdsec", "zeek", "dnsbl"])
+
+
 
 
 

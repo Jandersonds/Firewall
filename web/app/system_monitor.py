@@ -295,6 +295,10 @@ class SystemMonitor:
             ("squid", "Proxy / Inspeção SNI (Squid)"),
             ("dnsmasq", "DHCP / Filtro DNS (dnsmasq)"),
             ("suricata", "IDS/IPS Suricata"),
+            ("crowdsec", "CrowdSec Engine"),
+            ("crowdsec-firewall-bouncer", "CrowdSec Bouncer"),
+            ("zeek", "Zeek NSM (Forense)"),
+            ("wazuh-agent", "Wazuh Agent"),
             (f"wg-quick@{wg_if}", f"VPN WireGuard ({wg_if})"),
         ]
         out = []

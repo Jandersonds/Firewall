@@ -1592,7 +1592,7 @@ def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
 
     # Full backup export redacts secrets by default & ignores disallowed filenames on import
     bundle = client.get("/api/backup/export-full", headers=headers).json()
-    assert bundle["schema"] == "fw-backup/v6"
+    assert bundle["schema"] == "fw-backup/v7"
     assert bundle["configs"]["alerts.json"]["telegram_bot_token"] is None
 
     bundle["configs"]["../evil.json"] = {"hack": True}
@@ -1984,6 +1984,194 @@ def test_v51_packages_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyP
     job = client.get("/api/packages/job", headers=headers)
     assert job.status_code == 200
     assert job.json()["running"] is False
+
+
+# ============================================================
+# v7.0 Tests: NGFW 4-Layer Stack (L7/DNSBL, CrowdSec, Zeek, SIEM)
+# ============================================================
+
+
+def test_v7_ngfw_4layers_api_and_parsers(tmp_path: Path):
+    import socket as _socket
+
+    from app.crowdsec_manager import (
+        CrowdSecError,
+        parse_cscli_collections,
+        parse_cscli_decisions,
+        validate_ip_target,
+    )
+    from app.ngfw_l7_manager import NgfwL7Error, normalize_domain, parse_dnsbl_text
+    from app.zeek_siem_manager import (
+        format_siem_payload,
+        parse_zeek_json_logs,
+        send_siem_event,
+    )
+
+    # 1. DNSBL & domain normalization helpers
+    assert normalize_domain("https://www.Exemplo.COM/path") == "exemplo.com"
+    try:
+        normalize_domain("invalid domain; rm -rf /")
+        raise AssertionError("Expected NgfwL7Error for invalid domain")
+    except NgfwL7Error:
+        pass
+
+    raw_feed = "\n".join([
+        "# Comment",
+        "0.0.0.0 localhost",
+        "0.0.0.0 evil-c2.example",
+        "127.0.0.1 phishing.example # inline note",
+        "*.tracker.example",
+        "evil-c2.example",  # duplicate
+        "not_a_domain",
+    ])
+    parsed_feed = parse_dnsbl_text(raw_feed, max_entries=100)
+    assert parsed_feed == ["evil-c2.example", "phishing.example", "tracker.example"]
+
+    # 2. CrowdSec parsers & IP validation
+    assert validate_ip_target("203.0.113.5") == "203.0.113.5"
+    assert validate_ip_target("198.51.100.42/24") == "198.51.100.0/24"
+    try:
+        validate_ip_target("bad;ip")
+        raise AssertionError("Expected CrowdSecError")
+    except CrowdSecError:
+        pass
+
+    cs_decisions = parse_cscli_decisions(json.dumps([{
+        "id": 7,
+        "scenario": "crowdsecurity/ssh-bf",
+        "created_at": "2027-01-02T10:00:00Z",
+        "decisions": [{"id": 99, "value": "203.0.113.99", "type": "ban", "scope": "Ip", "origin": "crowdsec", "duration": "4h"}],
+    }]))
+    assert len(cs_decisions) == 1 and cs_decisions[0]["value"] == "203.0.113.99"
+    cs_cols = parse_cscli_collections(json.dumps({"collections": [{"name": "crowdsecurity/suricata", "status": "enabled", "local_version": "0.1"}]}))
+    assert cs_cols[0]["name"] == "crowdsecurity/suricata"
+
+    # 3. Zeek JSON log parser & SIEM payload formatter + real UDP loopback send
+    zeek_lines = [
+        json.dumps({"ts": 1767348000, "id.orig_h": "10.10.20.15", "id.resp_h": "1.1.1.1", "id.resp_p": 443, "proto": "tcp", "service": "ssl", "conn_state": "SF", "orig_bytes": 500, "resp_bytes": 2400}),
+    ]
+    z_conn = parse_zeek_json_logs(zeek_lines, log_type="conn")
+    assert z_conn[0]["src_ip"] == "10.10.20.15" and "ssl" in z_conn[0]["detail"]
+
+    z_dns = parse_zeek_json_logs([json.dumps({"ts": 1767348001, "id.orig_h": "10.10.20.15", "id.resp_h": "10.10.20.1", "id.resp_p": 53, "proto": "udp", "query": "corp.local", "qtype_name": "A", "rcode_name": "NOERROR"})], log_type="dns")
+    assert "corp.local" in z_dns[0]["detail"]
+
+    gelf_bytes = format_siem_payload({"source": "suricata", "severity": 2, "message": "ET Scan"}, fmt="gelf", hostname="fw-lab")
+    gelf_doc = json.loads(gelf_bytes.decode("utf-8"))
+    assert gelf_doc["version"] == "1.1" and gelf_doc["host"] == "fw-lab" and gelf_doc["_fw_source"] == "suricata"
+
+    syslog_bytes = format_siem_payload({"source": "dnsbl", "severity": 4, "message": "Blocked C2"}, fmt="syslog_json", hostname="fw-lab")
+    syslog_text = syslog_bytes.decode("utf-8")
+    assert syslog_text.startswith("<132>1 ") and "fw-ngfw" in syslog_text and "Blocked C2" in syslog_text
+
+    # Real UDP loopback delivery
+    rx = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    rx.settimeout(2.0)
+    udp_port = rx.getsockname()[1]
+    try:
+        send_res = send_siem_event(
+            {"siem_host": "127.0.0.1", "siem_port": udp_port, "siem_protocol": "udp", "siem_format": "gelf"},
+            {"source": "fw_test", "message": "Loopback SIEM OK"},
+            hostname="fw-test",
+        )
+        assert send_res["ok"] is True
+        raw_pkt, _ = rx.recvfrom(4096)
+        pkt_doc = json.loads(raw_pkt.decode("utf-8"))
+        assert pkt_doc["short_message"] == "Loopback SIEM OK"
+    finally:
+        rx.close()
+
+    # 4. API endpoints end-to-end
+    client, app, settings, _fw = _make_v3_client(tmp_path)
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # L7 update with whitelist override
+    app.state.ngfw_l7.dnsbl_dir.mkdir(parents=True, exist_ok=True)
+    (app.state.ngfw_l7.dnsbl_dir / "urlhaus.txt").write_text("bad.example\nallowed.example\n", encoding="utf-8")
+    l7_res = client.put(
+        "/api/ngfw/l7",
+        json={
+            "enabled": True,
+            "blocked_apps": ["gambling", "crypto_mining"],
+            "dnsbl_feeds": ["urlhaus"],
+            "custom_blocked_domains": ["custom-block.example", "allowed.example"],
+            "whitelist_domains": ["allowed.example"],
+            "sinkhole_ip": "0.0.0.0",
+        },
+        headers=headers,
+    )
+    assert l7_res.status_code == 200
+    l7_st = l7_res.json()["status"]
+    assert "bad.example" in l7_st["preview_head"]
+    assert "custom-block.example" in l7_st["preview_head"]
+    assert "allowed.example" not in l7_st["preview_head"]
+    assert l7_st["total_blocked_domains"] >= 20
+
+    # CrowdSec update
+    cs_res = client.put(
+        "/api/ngfw/crowdsec",
+        json={"enabled": True, "acquire_suricata": True, "acquire_ssh": True, "acquire_squid": False, "default_ban_duration": "12h"},
+        headers=headers,
+    )
+    assert cs_res.status_code == 200
+    assert "/var/log/suricata/eve.json" in cs_res.json()["status"]["acquis_yaml"]
+
+    # Bad CrowdSec duration rejected
+    assert client.put("/api/ngfw/crowdsec", json={"default_ban_duration": "bad"}, headers=headers).status_code == 400
+
+    # Zeek & SIEM update + logs + SIEM test endpoint
+    zk_log_dir = tmp_path / "zeek_logs"
+    zk_log_dir.mkdir(parents=True, exist_ok=True)
+    (zk_log_dir / "dns.log").write_text(
+        json.dumps({"ts": 1767348001, "id.orig_h": "10.10.20.9", "id.resp_h": "10.10.20.1", "id.resp_p": 53, "proto": "udp", "query": "test.local", "qtype_name": "A", "rcode_name": "NOERROR"}) + "\n",
+        encoding="utf-8",
+    )
+    zcfg = app.state.zeek_siem.load_config()
+    zcfg["zeek_log_dir"] = str(zk_log_dir)
+    app.state.zeek_siem.save_config(zcfg)
+
+    zk_res = client.put(
+        "/api/ngfw/zeek-siem",
+        json={
+            "zeek_enabled": True,
+            "zeek_interface": "ens6",
+            "siem_enabled": True,
+            "siem_format": "syslog_json",
+            "siem_protocol": "udp",
+            "siem_host": "127.0.0.1",
+            "siem_port": 514,
+            "siem_sources": ["audit", "suricata", "zeek"],
+        },
+        headers=headers,
+    )
+    assert zk_res.status_code == 200
+    assert "ens6" in zk_res.json()["status"]["local_zeek"]
+
+    logs_res = client.get("/api/ngfw/zeek/logs?log_type=dns&search=test.local", headers=headers)
+    assert logs_res.status_code == 200
+    assert logs_res.json()["total"] == 1
+
+    # Overview & Control Center ngfw_layers
+    ov = client.get("/api/ngfw/overview", headers=headers)
+    assert ov.status_code == 200
+    assert ov.json()["lan_l7"]["config"]["enabled"] is True
+
+    cc = client.get("/api/control-center", headers=headers)
+    assert cc.status_code == 200
+    nl = cc.json()["ngfw_layers"]
+    assert nl["lan_l7_dnsbl"]["enabled"] is True
+    assert nl["crowdsec"]["enabled"] is True
+    assert nl["zeek_siem"]["zeek_enabled"] is True
+    assert nl["zeek_siem"]["siem_format"] == "syslog_json"
+
+    # Central de Pacotes lists all 30 packages including NGFW & SIEM
+    pkgs = client.get("/api/packages", headers=headers).json()["packages"]
+    names = {p["name"] for p in pkgs}
+    assert len(pkgs) == 30
+    assert {"crowdsec", "crowdsec-firewall-bouncer-iptables", "zeek-lts", "wazuh-agent"}.issubset(names)
+
 
 
 

@@ -18,6 +18,7 @@
     qos: "QoS & Controle de Banda",
     ips: "Segurança & IPS",
     ids: "Suricata IDS/IPS & SIEM",
+    ngfw: "NGFW 4 Camadas",
     access: "Proxy, Portal Cativo & Filtro Web",
     proxy: "Proxy, Portal Cativo & Filtro Web",
     vpn: "VPN WireGuard",
@@ -63,6 +64,8 @@
     idsData: null,
     idsTab: "engine",
     idsAlertsTimer: null,
+    ngfwData: null,
+    ngfwTab: "l7",
     packagesData: null,
     pkgCategory: "ALL",
     pkgSearch: "",
@@ -364,6 +367,7 @@
       else if (viewName === "qos") await renderQosView();
       else if (viewName === "ips") await renderIpsView();
       else if (viewName === "ids") await renderIdsView();
+      else if (viewName === "ngfw") await renderNgfwView();
       else if (viewName === "access" || viewName === "proxy") await renderProxyView();
       else if (viewName === "vpn") await renderVpnView();
       else if (viewName === "objects") await renderObjectsView();
@@ -4379,6 +4383,10 @@
       { label: "Ação: Hot Reload do Suricata", hint: "Suricata", run: () => runSuricataHotReload() },
       { label: "Ação: Ver Alertas SIEM (Suricata)", hint: "Suricata", run: () => { switchView("ids"); switchIdsTab("alerts"); } },
       { label: "Ação: Ver Eventos EVE (DNS/HTTP/TLS)", hint: "Suricata", run: () => { switchView("ids"); switchIdsTab("events"); } },
+      { label: "Ação: Bloquear Apps L7 & DNSBL", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("l7"); } },
+      { label: "Ação: Gerenciar CrowdSec & Bouncer", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("crowdsec"); } },
+      { label: "Ação: Explorar Logs Forenses Zeek", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("zeek"); } },
+      { label: "Ação: Configurar SIEM (Graylog / Wazuh)", hint: "NGFW", run: () => { switchView("ngfw"); switchNgfwTab("siem"); } },
       { label: "Ação: Ver / Instalar Pacotes do Firewall", hint: "Sistema", run: () => switchView("packages") },
       { label: "Ação: Alterar Senha do Admin", hint: "Segurança", run: () => switchView("system") }
     );
@@ -4971,9 +4979,16 @@
             </div>`;
         })
         .join("");
+      const nl = data.ngfw_layers || {};
+      const ngfwOnCount = [
+        Boolean(nl.wan_suricata?.enabled),
+        Boolean(nl.lan_l7_dnsbl?.enabled),
+        Boolean(nl.crowdsec?.enabled),
+        Boolean(nl.zeek_siem?.zeek_enabled || nl.zeek_siem?.siem_enabled),
+      ].filter(Boolean).length;
       fpEl.innerHTML = `
         <div class="faceplate-brand">
-          <strong>FW APPLIANCE v6.0</strong>
+          <strong>FW APPLIANCE v7.0</strong>
           <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
         </div>
         <div class="faceplate-ports">${portsHtml}</div>
@@ -4981,6 +4996,7 @@
           <span class="fp-pill ${data.vlan_count ? "on" : ""}" data-goto="vlans">VLANs: ${data.vlan_count || 0}</span>
           <span class="fp-pill ${ips.enabled ? "on" : ""}" data-goto="ips">IPS: ${ips.enabled ? "ON" : "OFF"}</span>
           <span class="fp-pill ${idsEng.suricata_enabled ? "on" : ""}" data-goto="ids">Suricata: ${idsEng.suricata_enabled ? escapeHtml(String(idsEng.suricata_mode || "ids").toUpperCase()) : "OFF"}</span>
+          <span class="fp-pill ${ngfwOnCount > 0 ? "on" : ""}" data-goto="ngfw">NGFW: ${ngfwOnCount}/4</span>
           <span class="fp-pill ${vpn.enabled ? "on" : ""}" data-goto="vpn">VPN: ${vpn.connected_peers || 0}/${vpn.total_peers || 0}</span>
           <span class="fp-pill ${qos.enabled ? "on" : ""}" data-goto="qos">QoS: ${qos.enabled ? "ON" : "OFF"}</span>
           <span class="fp-pill" data-goto="packages">Pacotes</span>
@@ -6188,12 +6204,535 @@
     });
   }
 
+  // --- FW v7.0: NGFW 4-Layer Architecture (App-ID L7, DNSBL, CrowdSec, Zeek, SIEM) ---
+
+  function switchNgfwTab(tab) {
+    state.ngfwTab = ["l7", "crowdsec", "zeek", "siem"].includes(tab) ? tab : "l7";
+    document.querySelectorAll("#ngfw-tabs .ids-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ngfwTab === state.ngfwTab);
+    });
+    ["l7", "crowdsec", "zeek", "siem"].forEach((t) => {
+      const pane = $(`ngfw-pane-${t}`);
+      if (pane) pane.classList.toggle("hidden", t !== state.ngfwTab);
+    });
+    if (state.ngfwTab === "zeek") loadZeekLogs();
+  }
+
+  function renderNgfwLayersBar(data) {
+    const bar = $("ngfw-layers-bar");
+    if (!bar || !data) return;
+    const suri = data.wan_suricata || {};
+    const l7 = data.lan_l7 || {};
+    const l7Cfg = l7.config || {};
+    const cs = data.crowdsec || {};
+    const csCfg = cs.config || {};
+    const csSys = cs.system || {};
+    const zk = data.zeek_siem || {};
+    const zkCfg = zk.config || {};
+    const zkSys = zk.system || {};
+
+    const cards = [
+      {
+        step: "Camada 1 · WAN",
+        title: "Suricata IDS/IPS",
+        desc: suri.enabled
+          ? `Ativo (${String(suri.mode || "ids").toUpperCase()})`
+          : suri.installed
+          ? "Instalado · Inativo"
+          : "Aguardando instalação",
+        cls: suri.enabled ? "on" : suri.installed ? "partial" : "",
+        badge: suri.enabled ? "badge-accept" : "badge-neutral",
+        badgeText: suri.enabled ? "ON" : "OFF",
+        action: () => switchView("ids"),
+      },
+      {
+        step: "Camada 2 · LAN",
+        title: "App-ID L7 & DNSBL",
+        desc: l7Cfg.enabled
+          ? `${l7.total_blocked_domains || 0} domínios bloqueados`
+          : `${(l7Cfg.blocked_apps || []).length} apps selecionados`,
+        cls: l7Cfg.enabled ? "on" : (l7Cfg.blocked_apps || []).length ? "partial" : "",
+        badge: l7Cfg.enabled ? "badge-accept" : "badge-neutral",
+        badgeText: l7Cfg.enabled ? "ON" : "OFF",
+        action: () => switchNgfwTab("l7"),
+      },
+      {
+        step: "Camada 3 · Reputação",
+        title: "CrowdSec + Bouncer",
+        desc: csSys.engine_state === "active"
+          ? `${cs.decisions_count || 0} banimentos ativos`
+          : csSys.cscli_installed
+          ? "Instalado · Inativo"
+          : "Script opcional pronto",
+        cls: csSys.engine_state === "active" ? "on" : csSys.cscli_installed || csCfg.enabled ? "partial" : "",
+        badge: csSys.engine_state === "active" ? "badge-accept" : "badge-neutral",
+        badgeText: csSys.engine_state === "active" ? "ON" : "OFF",
+        action: () => switchNgfwTab("crowdsec"),
+      },
+      {
+        step: "Camada 4 · Forense",
+        title: "Zeek + SIEM",
+        desc: `${zkCfg.zeek_enabled && zkSys.zeek_installed ? "Zeek ON" : "Zeek OFF"} · ${zkCfg.siem_enabled ? String(zkCfg.siem_format || "gelf").toUpperCase() : "SIEM OFF"}`,
+        cls: zkCfg.siem_enabled && zkCfg.zeek_enabled ? "on" : zkCfg.siem_enabled || zkCfg.zeek_enabled ? "partial" : "",
+        badge: zkCfg.siem_enabled || zkCfg.zeek_enabled ? "badge-accept" : "badge-neutral",
+        badgeText: zkCfg.siem_enabled || zkCfg.zeek_enabled ? "ON" : "OFF",
+        action: () => switchNgfwTab(zkCfg.siem_enabled && !zkCfg.zeek_enabled ? "siem" : "zeek"),
+      },
+    ];
+
+    bar.innerHTML = cards
+      .map(
+        (c, idx) => `
+        <button type="button" class="ngfw-layer-card ${c.cls}" data-ngfw-layer="${idx}">
+          <div class="ngfw-layer-step">
+            <span>${escapeHtml(c.step)}</span>
+            <span class="badge ${c.badge}">${escapeHtml(c.badgeText)}</span>
+          </div>
+          <strong>${escapeHtml(c.title)}</strong>
+          <small style="color:var(--text-secondary)">${escapeHtml(c.desc)}</small>
+        </button>`
+      )
+      .join("");
+
+    bar.querySelectorAll("[data-ngfw-layer]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.ngfwLayer);
+        cards[idx]?.action();
+      });
+    });
+  }
+
+  function fillNgfwL7(l7) {
+    if (!l7) return;
+    const cfg = l7.config || {};
+    const apps = l7.apps || [];
+    const feeds = l7.feeds || [];
+    const brk = l7.breakdown || {};
+    const za = l7.zenarmor || {};
+
+    $("ngfw-l7-kpi-total").textContent = Number(l7.total_blocked_domains || 0).toLocaleString("pt-BR");
+    $("ngfw-l7-kpi-state").textContent = cfg.enabled
+      ? `Ativo · ${brk.apps || 0} apps / ${brk.custom || 0} custom`
+      : "Motor DNSBL inativo";
+    $("ngfw-l7-kpi-apps").textContent = `${(cfg.blocked_apps || []).length}/${apps.length || 12}`;
+    $("ngfw-l7-kpi-feeds").textContent = `${(cfg.dnsbl_feeds || []).length}/${feeds.length || 5}`;
+    const cachedSum = feeds.reduce((acc, f) => acc + Number(f.count || 0), 0);
+    $("ngfw-l7-kpi-feed-domains").textContent = `${cachedSum.toLocaleString("pt-BR")} domínios em cache`;
+    $("ngfw-l7-kpi-last").textContent = cfg.last_update
+      ? new Date(cfg.last_update).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
+      : "Nunca";
+    $("ngfw-l7-kpi-dnsmasq").textContent = l7.dnsmasq_installed ? "dnsmasq instalado" : "dnsmasq ausente";
+
+    const zaEl = $("ngfw-zenarmor-status");
+    if (zaEl) {
+      zaEl.innerHTML = za.installed
+        ? ` <strong>Zenarmor detectado</strong> (<code>eastpect: ${escapeHtml(za.service_state)}</code>).`
+        : " Zenarmor (proprietário/opcional) não detectado — camada nativa pronta para uso imediato.";
+    }
+
+    $("ngfw-l7-enabled").checked = Boolean(cfg.enabled);
+    $("ngfw-l7-sinkhole").value = cfg.sinkhole_ip === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0";
+    $("ngfw-l7-custom").value = (cfg.custom_blocked_domains || []).join("\n");
+    $("ngfw-l7-whitelist").value = (cfg.whitelist_domains || []).join("\n");
+    $("ngfw-l7-preview").textContent = l7.preview_head || "# Nenhum domínio bloqueado no momento.";
+
+    const appsGrid = $("ngfw-apps-grid");
+    if (appsGrid) {
+      appsGrid.innerHTML = apps
+        .map(
+          (a) => `
+          <label class="ngfw-app-card ${a.blocked ? "blocked" : ""}" data-app-card="${escapeHtml(a.id)}">
+            <div>
+              <strong style="display:block;font-size:13px">${escapeHtml(a.name)}</strong>
+              <small style="color:var(--text-secondary);display:block;margin-top:2px;line-height:1.35">${escapeHtml(a.description)}</small>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">${a.domains_count || 0} domínios</span>
+            </div>
+            <input type="checkbox" name="ngfw-app" value="${escapeHtml(a.id)}" ${a.blocked ? "checked" : ""} />
+          </label>`
+        )
+        .join("");
+    }
+
+    const feedsGrid = $("ngfw-feeds-grid");
+    if (feedsGrid) {
+      feedsGrid.innerHTML = feeds
+        .map(
+          (f) => `
+          <label class="ngfw-app-card ${f.enabled ? "blocked" : ""}" data-feed-card="${escapeHtml(f.id)}">
+            <div>
+              <strong style="display:block;font-size:13px">${escapeHtml(f.label)}</strong>
+              <small style="color:var(--text-secondary);display:block;margin-top:2px;line-height:1.35">${escapeHtml(f.description)}</small>
+              <span class="mono" style="font-size:10.5px;color:var(--text-muted)">${escapeHtml(f.category)} · ${Number(f.count || 0).toLocaleString("pt-BR")} em cache</span>
+            </div>
+            <input type="checkbox" name="ngfw-feed" value="${escapeHtml(f.id)}" ${f.enabled ? "checked" : ""} />
+          </label>`
+        )
+        .join("");
+    }
+  }
+
+  function fillNgfwCrowdsec(cs) {
+    if (!cs) return;
+    const cfg = cs.config || {};
+    const sys = cs.system || {};
+    const decisions = cs.decisions || [];
+    const cols = cs.collections || [];
+
+    $("ngfw-cs-hero")?.classList.toggle("active", sys.engine_state === "active");
+    $("ngfw-cs-chips").innerHTML = [
+      `<span class="badge ${sys.engine_installed ? "badge-accept" : "badge-neutral"}">Engine: ${sys.engine_installed ? escapeHtml(sys.engine_state) : "não instalado"}</span>`,
+      `<span class="badge ${sys.bouncer_installed ? "badge-accept" : "badge-neutral"}">Bouncer: ${sys.bouncer_installed ? escapeHtml(sys.bouncer_state) : "não instalado"}</span>`,
+      sys.version ? `<span class="badge badge-neutral mono">${escapeHtml(sys.version)}</span>` : "",
+    ].join("");
+    $("ngfw-cs-helper")?.classList.toggle("hidden", Boolean(sys.engine_installed && sys.bouncer_installed));
+
+    $("ngfw-cs-enabled").checked = Boolean(cfg.enabled);
+    $("ngfw-cs-suri").checked = Boolean(cfg.acquire_suricata);
+    $("ngfw-cs-ssh").checked = Boolean(cfg.acquire_ssh);
+    $("ngfw-cs-squid").checked = Boolean(cfg.acquire_squid);
+    $("ngfw-cs-duration").value = cfg.default_ban_duration || "4h";
+    $("ngfw-cs-acquis-preview").textContent = cs.acquis_yaml || "";
+    $("ngfw-cs-dec-count").textContent = `${decisions.length} decisões`;
+
+    const tbody = $("ngfw-cs-decisions-tbody");
+    if (tbody) {
+      tbody.innerHTML = decisions.length
+        ? decisions
+            .map(
+              (d) => `
+              <tr>
+                <td class="mono">${escapeHtml(d.value)}</td>
+                <td><span class="badge badge-drop">${escapeHtml(d.type)}</span></td>
+                <td>${escapeHtml(d.origin)}</td>
+                <td class="mono" style="font-size:11.5px">${escapeHtml(d.scenario)}</td>
+                <td class="mono">${escapeHtml(d.duration)}</td>
+                <td><button type="button" class="btn btn-ghost btn-sm" data-cs-unban="${escapeHtml(d.value)}">Desbanir</button></td>
+              </tr>`
+            )
+            .join("")
+        : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:16px">${sys.cscli_installed ? "Nenhuma decisão ativa no momento." : "CrowdSec não está instalado neste servidor."}</td></tr>`;
+    }
+
+    const colEl = $("ngfw-cs-collections");
+    if (colEl) {
+      colEl.innerHTML = cols.length
+        ? cols.map((c) => `<span class="pkg-cat-badge" title="${escapeHtml(c.description || "")}">${escapeHtml(c.name)} ${escapeHtml(c.version || "")}</span>`).join("")
+        : `<span style="color:var(--text-muted);font-size:12.5px">Nenhuma coleção listada ainda.</span>`;
+    }
+  }
+
+  function fillNgfwZeekSiem(zk) {
+    if (!zk) return;
+    const cfg = zk.config || {};
+    const sys = zk.system || {};
+
+    $("ngfw-zk-hero")?.classList.toggle("active", Boolean(zk.system?.zeek_service_state === "active"));
+    $("ngfw-zk-chips").innerHTML = [
+      `<span class="badge ${sys.zeek_installed ? "badge-accept" : "badge-neutral"}">Zeek: ${sys.zeek_installed ? escapeHtml(sys.zeek_service_state) : "não instalado"}</span>`,
+      sys.zeek_version ? `<span class="badge badge-neutral mono">${escapeHtml(sys.zeek_version)}</span>` : "",
+      `<span class="badge badge-neutral">${(zk.available_logs || []).length} arquivos de log</span>`,
+    ].join("");
+    $("ngfw-zk-helper")?.classList.toggle("hidden", Boolean(sys.zeek_installed));
+
+    $("ngfw-zk-enabled").checked = Boolean(cfg.zeek_enabled);
+    $("ngfw-zk-iface").value = cfg.zeek_interface || "eth0";
+    $("ngfw-zk-preview").textContent = zk.local_zeek || "";
+
+    $("ngfw-siem-hero")?.classList.toggle("active", Boolean(cfg.siem_enabled && cfg.siem_host));
+    $("ngfw-siem-chips").innerHTML = [
+      `<span class="badge ${cfg.siem_enabled ? "badge-accept" : "badge-neutral"}">Forwarder: ${cfg.siem_enabled ? "ATIVO" : "OFF"}</span>`,
+      `<span class="badge ${sys.wazuh_agent_installed ? "badge-accept" : "badge-neutral"}">Wazuh Agent: ${sys.wazuh_agent_installed ? escapeHtml(sys.wazuh_agent_state) : "não instalado"}</span>`,
+      `<span class="badge badge-neutral mono">${escapeHtml(String(cfg.siem_format || "gelf").toUpperCase())} / ${escapeHtml(String(cfg.siem_protocol || "udp").toUpperCase())}</span>`,
+    ].join("");
+
+    $("ngfw-siem-enabled").checked = Boolean(cfg.siem_enabled);
+    $("ngfw-siem-format").value = cfg.siem_format === "syslog_json" ? "syslog_json" : "gelf";
+    $("ngfw-siem-proto").value = cfg.siem_protocol === "tcp" ? "tcp" : "udp";
+    $("ngfw-siem-host").value = cfg.siem_host || "";
+    $("ngfw-siem-port").value = cfg.siem_port || 12201;
+    const sources = new Set(cfg.siem_sources || []);
+    document.querySelectorAll('input[name="ngfw-siem-src"]').forEach((cb) => {
+      cb.checked = sources.has(cb.value);
+    });
+    $("ngfw-siem-preview").textContent = zk.sample_siem_payload || "";
+  }
+
+  async function loadZeekLogs() {
+    const logType = $("ngfw-zk-log-type")?.value || "conn";
+    const search = $("ngfw-zk-search")?.value?.trim() || "";
+    const tbody = $("ngfw-zk-tbody");
+    const topEl = $("ngfw-zk-top-sources");
+    if (!tbody) return;
+    try {
+      const qs = new URLSearchParams({ log_type: logType, limit: "120", search });
+      const res = await api(`/api/ngfw/zeek/logs?${qs.toString()}`);
+      if (topEl) {
+        topEl.innerHTML = (res.top_sources || []).length
+          ? `<span style="font-size:11.5px;color:var(--text-muted);align-self:center">Top origens:</span>` +
+            res.top_sources.map((s) => `<span class="pkg-cat-badge mono">${escapeHtml(s.ip)} (${s.count})</span>`).join("")
+          : "";
+      }
+      tbody.innerHTML = (res.entries || []).length
+        ? res.entries
+            .map(
+              (e) => `
+              <tr>
+                <td class="mono" style="font-size:11.5px;white-space:nowrap">${escapeHtml(e.timestamp || "—")}</td>
+                <td class="mono">${escapeHtml(e.src_ip || "—")}</td>
+                <td class="mono">${escapeHtml(e.dst_ip || "—")}${e.dst_port ? `:${escapeHtml(e.dst_port)}` : ""}</td>
+                <td><span class="badge badge-neutral">${escapeHtml(String(e.proto || "").toUpperCase())}</span></td>
+                <td class="mono" style="font-size:11.5px">${escapeHtml(e.detail || "—")}</td>
+              </tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px">${res.file_exists ? "Nenhum registro encontrado para o filtro." : `Arquivo ${escapeHtml(logType)}.log ainda não existe neste servidor.`}</td></tr>`;
+    } catch (err) {
+      toast(err.message || "Falha ao carregar logs do Zeek.", "error");
+    }
+  }
+
+  async function renderNgfwView() {
+    const data = await api("/api/ngfw/overview");
+    state.ngfwData = data;
+    renderNgfwLayersBar(data);
+    fillNgfwL7(data.lan_l7);
+    fillNgfwCrowdsec(data.crowdsec);
+    fillNgfwZeekSiem(data.zeek_siem);
+    switchNgfwTab(state.ngfwTab || "l7");
+  }
+
+  function bindV7Events() {
+    $("ngfw-tabs")?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ngfw-tab]");
+      if (!btn) return;
+      switchNgfwTab(btn.dataset.ngfwTab);
+    });
+    $("btn-ngfw-refresh")?.addEventListener("click", () => renderNgfwView().catch((err) => toast(err.message, "error")));
+    $("btn-ngfw-goto-packages")?.addEventListener("click", () => switchView("packages"));
+
+    // Visual highlight on L7 app/feed checkbox toggle
+    $("ngfw-apps-grid")?.addEventListener("change", (e) => {
+      const cb = e.target.closest('input[name="ngfw-app"]');
+      if (cb) cb.closest(".ngfw-app-card")?.classList.toggle("blocked", cb.checked);
+    });
+    $("ngfw-feeds-grid")?.addEventListener("change", (e) => {
+      const cb = e.target.closest('input[name="ngfw-feed"]');
+      if (cb) cb.closest(".ngfw-app-card")?.classList.toggle("blocked", cb.checked);
+    });
+
+    $("btn-ngfw-apps-clear")?.addEventListener("click", () => {
+      document.querySelectorAll('input[name="ngfw-app"]').forEach((cb) => {
+        cb.checked = false;
+        cb.closest(".ngfw-app-card")?.classList.remove("blocked");
+      });
+    });
+    $("btn-ngfw-apps-prod")?.addEventListener("click", () => {
+      const corp = new Set(["gambling", "crypto_mining", "ads_trackers", "adult", "p2p_proxy"]);
+      document.querySelectorAll('input[name="ngfw-app"]').forEach((cb) => {
+        cb.checked = corp.has(cb.value);
+        cb.closest(".ngfw-app-card")?.classList.toggle("blocked", cb.checked);
+      });
+      toast("Preset corporativo selecionado. Clique em Salvar e Aplicar.", "info");
+    });
+
+    const parseLines = (txt) =>
+      String(txt || "")
+        .split(/[\r\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    $("ngfw-l7-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const body = {
+          enabled: Boolean($("ngfw-l7-enabled").checked),
+          sinkhole_ip: $("ngfw-l7-sinkhole").value,
+          blocked_apps: [...document.querySelectorAll('input[name="ngfw-app"]:checked')].map((i) => i.value),
+          dnsbl_feeds: [...document.querySelectorAll('input[name="ngfw-feed"]:checked')].map((i) => i.value),
+          custom_blocked_domains: parseLines($("ngfw-l7-custom").value),
+          whitelist_domains: parseLines($("ngfw-l7-whitelist").value),
+        };
+        const res = await api("/api/ngfw/l7", { method: "PUT", body: JSON.stringify(body) });
+        fillNgfwL7(res.status);
+        if (state.ngfwData) {
+          state.ngfwData.lan_l7 = res.status;
+          renderNgfwLayersBar(state.ngfwData);
+        }
+        toast((res.notes && res.notes[0]) || "Camada 7 & DNSBL atualizada.", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao salvar política L7/DNSBL.", "error");
+      }
+    });
+
+    $("btn-ngfw-refresh-feeds")?.addEventListener("click", async () => {
+      toast("Sincronizando feeds DNSBL selecionados…", "info");
+      try {
+        const res = await api("/api/ngfw/l7/refresh-feeds", { method: "POST" });
+        fillNgfwL7(res.status);
+        if (state.ngfwData) {
+          state.ngfwData.lan_l7 = res.status;
+          renderNgfwLayersBar(state.ngfwData);
+        }
+        const okCount = Object.values(res.results || {}).filter((r) => r.ok).length;
+        toast(`Feeds sincronizados: ${okCount}/${Object.keys(res.results || {}).length}.`, okCount > 0 ? "success" : "warning");
+      } catch (err) {
+        toast(err.message || "Falha ao sincronizar feeds DNSBL.", "error");
+      }
+    });
+
+    // CrowdSec
+    $("ngfw-cs-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const body = {
+          enabled: Boolean($("ngfw-cs-enabled").checked),
+          acquire_suricata: Boolean($("ngfw-cs-suri").checked),
+          acquire_ssh: Boolean($("ngfw-cs-ssh").checked),
+          acquire_squid: Boolean($("ngfw-cs-squid").checked),
+          default_ban_duration: $("ngfw-cs-duration").value.trim() || "4h",
+        };
+        const res = await api("/api/ngfw/crowdsec", { method: "PUT", body: JSON.stringify(body) });
+        fillNgfwCrowdsec(res.status);
+        if (state.ngfwData) {
+          state.ngfwData.crowdsec = res.status;
+          renderNgfwLayersBar(state.ngfwData);
+        }
+        toast((res.notes && res.notes[0]) || "Configuração CrowdSec salva.", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao salvar CrowdSec.", "error");
+      }
+    });
+
+    $("ngfw-cs-ban-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const body = {
+          ip: $("ngfw-cs-ban-ip").value.trim(),
+          duration: $("ngfw-cs-ban-dur").value.trim() || "4h",
+          reason: $("ngfw-cs-ban-reason").value.trim() || "FW manual ban",
+        };
+        const res = await api("/api/ngfw/crowdsec/decisions", { method: "POST", body: JSON.stringify(body) });
+        fillNgfwCrowdsec(res.status);
+        $("ngfw-cs-ban-ip").value = "";
+        toast("IP/CIDR banido no CrowdSec.", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao adicionar banimento CrowdSec.", "error");
+      }
+    });
+
+    $("ngfw-cs-decisions-tbody")?.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-cs-unban]");
+      if (!btn) return;
+      const ip = btn.dataset.csUnban;
+      try {
+        const res = await api(`/api/ngfw/crowdsec/decisions?ip=${encodeURIComponent(ip)}`, { method: "DELETE" });
+        fillNgfwCrowdsec(res.status);
+        toast(`Banimento removido: ${ip}`, "success");
+      } catch (err) {
+        toast(err.message || "Falha ao desbanir IP.", "error");
+      }
+    });
+
+    $("btn-ngfw-cs-hub")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/ngfw/crowdsec/hub-update", { method: "POST" });
+        toast(res.ok ? "Hub do CrowdSec atualizado!" : res.output || "CrowdSec indisponível.", res.ok ? "success" : "warning");
+      } catch (err) {
+        toast(err.message || "Erro ao atualizar Hub CrowdSec.", "error");
+      }
+    });
+
+    // Zeek
+    $("ngfw-zk-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const cur = state.ngfwData?.zeek_siem?.config || {};
+        const body = {
+          zeek_enabled: Boolean($("ngfw-zk-enabled").checked),
+          zeek_interface: $("ngfw-zk-iface").value.trim() || "eth0",
+          siem_enabled: Boolean(cur.siem_enabled),
+          siem_format: cur.siem_format || "gelf",
+          siem_protocol: cur.siem_protocol || "udp",
+          siem_host: cur.siem_host || "",
+          siem_port: Number(cur.siem_port || 12201),
+          siem_sources: cur.siem_sources || ["audit", "suricata", "crowdsec", "zeek", "dnsbl"],
+        };
+        const res = await api("/api/ngfw/zeek-siem", { method: "PUT", body: JSON.stringify(body) });
+        fillNgfwZeekSiem(res.status);
+        if (state.ngfwData) {
+          state.ngfwData.zeek_siem = res.status;
+          renderNgfwLayersBar(state.ngfwData);
+        }
+        toast("Configuração do Zeek salva.", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao salvar Zeek.", "error");
+      }
+    });
+    $("btn-ngfw-zk-load")?.addEventListener("click", loadZeekLogs);
+    $("ngfw-zk-log-type")?.addEventListener("change", loadZeekLogs);
+
+    // SIEM
+    $("ngfw-siem-format")?.addEventListener("change", (e) => {
+      const portEl = $("ngfw-siem-port");
+      if (portEl && (portEl.value === "12201" || portEl.value === "514")) {
+        portEl.value = e.target.value === "gelf" ? "12201" : "514";
+      }
+    });
+
+    $("ngfw-siem-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const cur = state.ngfwData?.zeek_siem?.config || {};
+        const body = {
+          zeek_enabled: Boolean(cur.zeek_enabled),
+          zeek_interface: cur.zeek_interface || "eth0",
+          siem_enabled: Boolean($("ngfw-siem-enabled").checked),
+          siem_format: $("ngfw-siem-format").value,
+          siem_protocol: $("ngfw-siem-proto").value,
+          siem_host: $("ngfw-siem-host").value.trim(),
+          siem_port: Number($("ngfw-siem-port").value || 12201),
+          siem_sources: [...document.querySelectorAll('input[name="ngfw-siem-src"]:checked')].map((i) => i.value),
+        };
+        const res = await api("/api/ngfw/zeek-siem", { method: "PUT", body: JSON.stringify(body) });
+        fillNgfwZeekSiem(res.status);
+        if (state.ngfwData) {
+          state.ngfwData.zeek_siem = res.status;
+          renderNgfwLayersBar(state.ngfwData);
+        }
+        toast("Configuração SIEM salva.", "success");
+      } catch (err) {
+        toast(err.message || "Falha ao salvar SIEM.", "error");
+      }
+    });
+
+    $("btn-ngfw-siem-test")?.addEventListener("click", async () => {
+      const box = $("ngfw-siem-test-result");
+      try {
+        const res = await api("/api/ngfw/siem/test", { method: "POST" });
+        if (box) {
+          box.classList.remove("hidden");
+          box.innerHTML = res.ok
+            ? `<div><strong>Teste enviado com sucesso!</strong> ${escapeHtml(res.format.toUpperCase())}/${escapeHtml(res.protocol.toUpperCase())} → <code>${escapeHtml(res.target)}</code> (${res.bytes} bytes em ${res.latency_ms} ms).</div>`
+            : `<div><strong>Falha no envio SIEM:</strong> ${escapeHtml(res.error || "Verifique host/porta e conectividade.")}</div>`;
+        }
+        toast(res.ok ? "Evento de teste enviado ao SIEM!" : "Falha ao enviar teste SIEM.", res.ok ? "success" : "error");
+      } catch (err) {
+        if (box) {
+          box.classList.remove("hidden");
+          box.innerHTML = `<div><strong>Erro:</strong> ${escapeHtml(err.message || "Configure um host SIEM válido e salve antes de testar.")}</div>`;
+        }
+        toast(err.message || "Configure host/porta SIEM antes de testar.", "warning");
+      }
+    });
+  }
+
   try {
     bindEvents();
     bindV3Events();
     bindV4Events();
     bindV5Events();
     bindV51Events();
+    bindV7Events();
   } catch (err) {
     console.error("FW bindEvents error:", err);
   }

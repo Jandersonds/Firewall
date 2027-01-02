@@ -3697,4 +3697,110 @@ html[data-theme="dark"] .login-card input {
   }
 }
 
+/* --- FW v7.0: NGFW 4-Layer Architecture (App-ID L7, DNSBL, CrowdSec, Zeek, SIEM) --- */
+
+.ngfw-layers-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ngfw-layer-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  border-top: 3px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.12s ease;
+}
+
+.ngfw-layer-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.ngfw-layer-card.on {
+  border-top-color: var(--green);
+}
+
+.ngfw-layer-card.partial {
+  border-top-color: var(--amber);
+}
+
+.ngfw-layer-step {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ngfw-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ngfw-app-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.ngfw-app-card:hover {
+  border-color: var(--accent);
+}
+
+.ngfw-app-card.blocked {
+  border-color: rgba(220, 38, 38, 0.35);
+  background: var(--red-soft);
+}
+
+.ngfw-app-card input[type="checkbox"] {
+  width: auto;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.ngfw-mini-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 1150px) {
+  .ngfw-layers-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ngfw-apps-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .ngfw-layers-bar,
+  .ngfw-apps-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
 

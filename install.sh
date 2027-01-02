@@ -241,6 +241,41 @@ EOF
 chmod +x /usr/local/bin/fw-start.sh
 rm -f /usr/local/bin/fw-install-snort3.sh
 
+# Diretórios NGFW v7.0 (App-ID/DNSBL, CrowdSec, Zeek)
+mkdir -p /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
+chmod 755 /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
+
+# Helper opcional para instalar CrowdSec 1.8.x + firewall bouncer oficial (Debian 12/13)
+cat > /usr/local/bin/fw-install-crowdsec.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "[FW] Instalando repositório oficial CrowdSec (1.8.x) + firewall bouncer..."
+apt-get update -qq
+apt-get install -y --no-install-recommends curl gnupg ca-certificates
+curl -fsSL https://install.crowdsec.net | sh
+apt-get install -y --no-install-recommends crowdsec crowdsec-firewall-bouncer-iptables
+systemctl enable --now crowdsec crowdsec-firewall-bouncer || true
+echo "[FW] CrowdSec pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel para ativar a leitura do Suricata/SSH."
+EOF
+chmod +x /usr/local/bin/fw-install-crowdsec.sh
+
+# Helper opcional para instalar Zeek LTS (repositório oficial OBS Debian 12/13)
+cat > /usr/local/bin/fw-install-zeek.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+DEBIAN_VER="$(. /etc/os-release && echo "${VERSION_ID:-13}")"
+REPO_VER="Debian_${DEBIAN_VER}"
+echo "[FW] Adicionando repositório oficial OBS security:zeek (${REPO_VER})..."
+apt-get update -qq
+apt-get install -y --no-install-recommends curl gnupg ca-certificates
+curl -fsSL "https://download.opensuse.org/repositories/security:/zeek/${REPO_VER}/Release.key" | gpg --dearmor -o /usr/share/keyrings/zeek-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/zeek-archive-keyring.gpg] https://download.opensuse.org/repositories/security:/zeek/${REPO_VER}/ /" > /etc/apt/sources.list.d/security-zeek.list
+apt-get update -qq
+apt-get install -y --no-install-recommends zeek-lts
+echo "[FW] Zeek instalado em /opt/zeek! Configure a interface passiva em 'NGFW 4 Camadas -> Zeek Forense'."
+EOF
+chmod +x /usr/local/bin/fw-install-zeek.sh
+
 # Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true
 import sys

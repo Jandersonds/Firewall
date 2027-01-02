@@ -35,6 +35,8 @@ from .models import (
     AlertSettingsUpdate,
     AllowedMacCreate,
     ChainCreate,
+    CrowdSecDecisionCreate,
+    CrowdSecSettingsUpdate,
     DhcpPoolsUpdateRequest,
     DhcpReservation,
     DiagRequest,
@@ -49,6 +51,7 @@ from .models import (
     LoginRequest,
     MasqueradeCreate,
     NetworkObjectCreate,
+    NgfwL7Update,
     PacketCaptureRequest,
     PasswordChangeRequest,
     PolicyUpdate,
@@ -69,10 +72,13 @@ from .models import (
     VlanCreate,
     VpnPeerCreate,
     VpnSettingsUpdate,
+    ZeekSiemSettingsUpdate,
     ZonesApplyRequest,
 )
+from .crowdsec_manager import CrowdSecError, CrowdSecManager
 from .ids_engine_manager import IdsEngineError, IdsEngineManager, export_alerts_csv
 from .network_manager import NetworkError, NetworkManager
+from .ngfw_l7_manager import NgfwL7Error, NgfwL7Manager
 from .objects_manager import ObjectsError, ObjectsManager
 from .packages_manager import PackagesError, PackagesManager
 from .packet_capture import run_packet_capture
@@ -83,6 +89,7 @@ from .system_monitor import SystemMonitor
 from .traffic_monitor import InterfaceTrafficMonitor
 from .vlan_manager import VlanError, VlanManager
 from .vpn_manager import VpnError, VpnManager
+from .zeek_siem_manager import ZeekSiemError, ZeekSiemManager
 from .zones_manager import ZonesManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -126,6 +133,9 @@ def create_app(
     ips = ips_manager or IpsManager(cfg, net, fw, zones, alert_callback=sys_mon.dispatch_alert)
     ids_engines = IdsEngineManager(cfg, fw, zones_manager=zones, ips_manager=ips, alert_callback=sys_mon.dispatch_alert)
     sys_mon.ids_engines = ids_engines  # type: ignore[attr-defined]
+    ngfw_l7 = NgfwL7Manager(cfg, fw)
+    crowdsec_mgr = CrowdSecManager(cfg, fw)
+    zeek_siem = ZeekSiemManager(cfg, fw, zones_manager=zones)
     qos = qos_manager or QosManager(cfg, fw, zones)
     backup = BackupManager(cfg, fw)
     objects_mgr = ObjectsManager(cfg, fw)
@@ -140,14 +150,17 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="6.0.0",
-        description="Appliance Next-Gen Firewall completo para Debian Linux (IPTables, Suricata IDS/IPS & SIEM, IPS, QoS, WireGuard, Proxy/SNI, Dual-WAN, Objetos, Packet Capture & Pacotes).",
+        version="7.0.0",
+        description="Appliance Next-Gen Firewall em 4 Camadas para Debian Linux (Suricata WAN, App-ID L7/DNSBL LAN, CrowdSec, Zeek Forense & SIEM Graylog/Wazuh).",
     )
 
     app.state.settings = cfg
     app.state.objects = objects_mgr
     app.state.packages = packages_mgr
     app.state.ids_engines = ids_engines
+    app.state.ngfw_l7 = ngfw_l7
+    app.state.crowdsec = crowdsec_mgr
+    app.state.zeek_siem = zeek_siem
     app.state.network = net
     app.state.firewall = fw
     app.state.zones = zones
@@ -1281,6 +1294,29 @@ def create_app(
                 "rules_count": len(qos.load_config().get("rules", [])),
             },
             "objects_count": objects_mgr.list_status()["total"],
+            "ngfw_layers": {
+                "wan_suricata": {
+                    "enabled": bool(ids_cfg.get("suricata_enabled", False)),
+                    "mode": ids_cfg.get("suricata_mode", "ids"),
+                    "installed": bool(ids_bins.get("suricata_installed", False)),
+                },
+                "lan_l7_dnsbl": {
+                    "enabled": bool(ngfw_l7.load_config().get("enabled", False)),
+                    "blocked_apps": len(ngfw_l7.load_config().get("blocked_apps") or []),
+                    "total_domains": int(ngfw_l7.get_status().get("total_blocked_domains") or 0),
+                },
+                "crowdsec": {
+                    "enabled": bool(crowdsec_mgr.load_config().get("enabled", False)),
+                    "installed": bool(crowdsec_mgr.detect().get("cscli_installed", False)),
+                    "engine_state": crowdsec_mgr.detect().get("engine_state", "unavailable"),
+                },
+                "zeek_siem": {
+                    "zeek_enabled": bool(zeek_siem.load_config().get("zeek_enabled", False)),
+                    "zeek_installed": bool(zeek_siem.detect().get("zeek_installed", False)),
+                    "siem_enabled": bool(zeek_siem.load_config().get("siem_enabled", False)),
+                    "siem_format": zeek_siem.load_config().get("siem_format", "gelf"),
+                },
+            },
             "top_hosts": top_hosts,
             "recent_audit": fw.get_audit_log(limit=10),
         }
@@ -1430,6 +1466,102 @@ def create_app(
         try:
             return packages_mgr.remove_package(name, actor=user)
         except PackagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v7.0: NGFW 4-Layer Architecture (L7 App-ID/DNSBL, CrowdSec, Zeek, SIEM) ---
+
+    @app.get("/api/ngfw/overview")
+    def get_ngfw_overview(user: str = require_user):
+        suri_st = ids_engines.get_status()
+        l7_st = ngfw_l7.get_status()
+        cs_st = crowdsec_mgr.get_status()
+        zk_st = zeek_siem.get_status()
+        return {
+            "wan_suricata": {
+                "enabled": bool(suri_st["config"].get("suricata_enabled")),
+                "mode": suri_st["config"].get("suricata_mode", "ids"),
+                "installed": bool(suri_st["binaries"].get("suricata_installed")),
+            },
+            "lan_l7": l7_st,
+            "crowdsec": cs_st,
+            "zeek_siem": zk_st,
+        }
+
+    @app.get("/api/ngfw/l7")
+    def get_ngfw_l7(user: str = require_user):
+        return ngfw_l7.get_status()
+
+    @app.put("/api/ngfw/l7")
+    def update_ngfw_l7(body: NgfwL7Update, user: str = require_user):
+        try:
+            return ngfw_l7.update_settings(body.model_dump(), actor=user)
+        except NgfwL7Error as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ngfw/l7/refresh-feeds")
+    def refresh_ngfw_dnsbl_feeds(user: str = require_user):
+        try:
+            return ngfw_l7.refresh_feeds(actor=user)
+        except NgfwL7Error as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ngfw/crowdsec")
+    def get_ngfw_crowdsec(user: str = require_user):
+        return crowdsec_mgr.get_status()
+
+    @app.put("/api/ngfw/crowdsec")
+    def update_ngfw_crowdsec(body: CrowdSecSettingsUpdate, user: str = require_user):
+        try:
+            return crowdsec_mgr.update_settings(body.model_dump(), actor=user)
+        except CrowdSecError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ngfw/crowdsec/decisions", status_code=status.HTTP_201_CREATED)
+    def add_crowdsec_decision(body: CrowdSecDecisionCreate, user: str = require_user):
+        try:
+            return crowdsec_mgr.add_decision(body.ip, body.duration, body.reason, actor=user)
+        except CrowdSecError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/ngfw/crowdsec/decisions")
+    def delete_crowdsec_decision(ip: str = Query(..., min_length=3, max_length=64), user: str = require_user):
+        try:
+            return crowdsec_mgr.delete_decision(ip, actor=user)
+        except CrowdSecError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ngfw/crowdsec/hub-update")
+    def update_crowdsec_hub(user: str = require_user):
+        return crowdsec_mgr.hub_update(actor=user)
+
+    @app.get("/api/ngfw/zeek-siem")
+    def get_ngfw_zeek_siem(user: str = require_user):
+        return zeek_siem.get_status()
+
+    @app.put("/api/ngfw/zeek-siem")
+    def update_ngfw_zeek_siem(body: ZeekSiemSettingsUpdate, user: str = require_user):
+        try:
+            return zeek_siem.update_settings(body.model_dump(), actor=user)
+        except ZeekSiemError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/ngfw/zeek/logs")
+    def get_ngfw_zeek_logs(
+        log_type: str = Query(default="conn", pattern="^(conn|dns|ssl|http|notice)$"),
+        limit: int = Query(default=120, ge=1, le=400),
+        search: str = Query(default="", max_length=120),
+        user: str = require_user,
+    ):
+        try:
+            return zeek_siem.get_zeek_logs(log_type=log_type, limit=limit, search=search)
+        except ZeekSiemError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ngfw/siem/test")
+    def test_ngfw_siem(user: str = require_user):
+        try:
+            return zeek_siem.test_siem(actor=user)
+        except ZeekSiemError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

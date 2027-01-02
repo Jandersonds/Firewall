@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css?v=6.0.0" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=7.0.0" />
 </head>
 <body>
   <!-- Login View -->
@@ -23,8 +23,8 @@
           </svg>
         </div>
         <div>
-          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v6.0</span></h1>
-          <p class="login-subtitle">Enterprise Control Center · Debian NGFW</p>
+          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v7.0</span></h1>
+          <p class="login-subtitle">Enterprise Control Center · NGFW 4 Camadas</p>
         </div>
       </div>
 
@@ -42,7 +42,7 @@
       </form>
 
       <footer class="login-footer">
-        <span>Next-Gen Firewall · Suricata IDS/IPS · IPS · QoS · WireGuard</span>
+        <span>Suricata WAN · App-ID L7 &amp; DNSBL · CrowdSec · Zeek · SIEM</span>
       </footer>
     </section>
   </main>
@@ -58,7 +58,7 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-name">FW 6.0</span>
+          <span class="brand-name">FW 7.0</span>
           <span id="sidebar-host" class="brand-host mono">fw</span>
         </div>
       </div>
@@ -94,6 +94,10 @@
         <button class="nav-item" data-view="ids" id="nav-ids" title="Suricata IDS/IPS & SIEM">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 2.5"/><path d="M4.9 4.9l2.1 2.1M19.1 4.9l-2.1 2.1"/></svg>
           <span>Suricata IDS/IPS</span>
+        </button>
+        <button class="nav-item" data-view="ngfw" id="nav-ngfw" title="NGFW 4 Camadas (L7, CrowdSec, Zeek & SIEM)">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/></svg>
+          <span>NGFW 4 Camadas</span>
         </button>
         <button class="nav-item" data-view="proxy" id="nav-proxy" title="Proxy, Portal & Web">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
@@ -2164,6 +2168,397 @@
           </div>
         </section>
 
+        <!-- VIEW: NGFW 4 CAMADAS (L7 App-ID/DNSBL, CrowdSec, Zeek & SIEM) (v7.0) -->
+        <section id="view-ngfw" class="view hidden">
+          <div id="ngfw-layers-bar" class="ngfw-layers-bar" aria-label="Arquitetura NGFW em 4 Camadas"></div>
+
+          <div class="ids-tabs-bar">
+            <div class="ids-tabs" id="ngfw-tabs">
+              <button type="button" class="ids-tab active" data-ngfw-tab="l7">Camada 7 &amp; DNSBL</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="crowdsec">CrowdSec (Reputação)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="zeek">Zeek (Forense Passiva)</button>
+              <button type="button" class="ids-tab" data-ngfw-tab="siem">SIEM (Graylog / Wazuh)</button>
+            </div>
+            <div class="action-row">
+              <button type="button" id="btn-ngfw-refresh" class="btn btn-ghost btn-sm">Atualizar</button>
+              <button type="button" id="btn-ngfw-goto-packages" class="btn btn-secondary btn-sm">Pacotes &amp; Módulos →</button>
+            </div>
+          </div>
+
+          <!-- TAB 1: L7 App-ID & DNSBL (pfBlockerNG-style nativo via dnsmasq) -->
+          <div id="ngfw-pane-l7" class="ids-pane form-stack">
+            <div class="metrics-strip">
+              <article class="metric-card">
+                <span class="metric-label">Total Bloqueado</span>
+                <strong id="ngfw-l7-kpi-total" class="metric-value mono">0</strong>
+                <span id="ngfw-l7-kpi-state" class="metric-sub">Motor DNSBL inativo</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Categorias App-ID</span>
+                <strong id="ngfw-l7-kpi-apps" class="metric-value mono">0/12</strong>
+                <span class="metric-sub">Sem proxy no Windows</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Feeds DNSBL Ativos</span>
+                <strong id="ngfw-l7-kpi-feeds" class="metric-value mono">0/5</strong>
+                <span id="ngfw-l7-kpi-feed-domains" class="metric-sub">0 domínios em cache</span>
+              </article>
+              <article class="metric-card">
+                <span class="metric-label">Última Sincronização</span>
+                <strong id="ngfw-l7-kpi-last" class="metric-value mono" style="font-size:15px">—</strong>
+                <span id="ngfw-l7-kpi-dnsmasq" class="metric-sub">Verificando dnsmasq…</span>
+              </article>
+            </div>
+
+            <div id="ngfw-zenarmor-note" class="ids-notice">
+              <div>
+                <strong>Camada 7 100% Open-Source (Nativa):</strong> O bloqueio por categoria de aplicação (App-ID) e DNSBL estilo pfBlockerNG opera diretamente no <code>dnsmasq</code> — zero configuração de proxy nas máquinas clientes.
+                <span id="ngfw-zenarmor-status">Verificando Zenarmor opcional…</span>
+              </div>
+            </div>
+
+            <form id="ngfw-l7-form" class="form-stack">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Controle de Aplicações (App-ID L7) &amp; Política Global</h2>
+                    <p class="panel-subtitle">Selecione categorias de aplicativos para bloquear em toda a LAN via sinkhole DNS.</p>
+                  </div>
+                  <div class="action-row">
+                    <label class="toggle-inline">
+                      <input type="checkbox" id="ngfw-l7-enabled" />
+                      <span>Ativar L7 &amp; DNSBL</span>
+                    </label>
+                    <select id="ngfw-l7-sinkhole" style="width:auto;min-width:140px" title="IP de retorno (sinkhole)">
+                      <option value="0.0.0.0">Sinkhole: 0.0.0.0</option>
+                      <option value="127.0.0.1">Sinkhole: 127.0.0.1</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="action-row" style="margin-bottom:10px">
+                  <button type="button" id="btn-ngfw-apps-clear" class="btn btn-ghost btn-sm">Desmarcar Todos</button>
+                  <button type="button" id="btn-ngfw-apps-prod" class="btn btn-secondary btn-sm">Preset Corporativo</button>
+                </div>
+                <div id="ngfw-apps-grid" class="ngfw-apps-grid"></div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Feeds DNSBL (Estilo pfBlockerNG)</h2>
+                    <p class="panel-subtitle">Listas públicas de malware C2, phishing, adware e rastreadores sincronizadas localmente.</p>
+                  </div>
+                  <div class="action-row">
+                    <button type="button" id="btn-ngfw-refresh-feeds" class="btn btn-secondary btn-sm">Sincronizar Feeds Agora</button>
+                  </div>
+                </div>
+                <div id="ngfw-feeds-grid" class="ngfw-apps-grid"></div>
+              </section>
+
+              <div class="form-row-2">
+                <section class="panel">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Domínios Bloqueados (Custom)</h2>
+                      <p class="panel-subtitle">Um domínio por linha (ex: <code>exemplo.com</code>).</p>
+                    </div>
+                  </div>
+                  <textarea id="ngfw-l7-custom" rows="6" class="mono" placeholder="site-indesejado.com&#10;tracker.exemplo.net"></textarea>
+                </section>
+                <section class="panel">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Lista Branca (Whitelist / Exceções)</h2>
+                      <p class="panel-subtitle">Sobrepõe categorias App-ID e feeds DNSBL (um domínio por linha).</p>
+                    </div>
+                  </div>
+                  <textarea id="ngfw-l7-whitelist" rows="6" class="mono" placeholder="gov.br&#10;microsoft.com"></textarea>
+                </section>
+              </div>
+
+              <div class="action-row" style="justify-content:flex-end">
+                <button type="submit" class="btn btn-primary">Salvar e Aplicar Camada 7 &amp; DNSBL</button>
+              </div>
+            </form>
+
+            <section class="panel">
+              <div class="panel-header"><h2>Pré-visualização <code>/etc/dnsmasq.d/98-fw-dnsbl.conf</code></h2></div>
+              <pre id="ngfw-l7-preview" class="ids-code-preview"></pre>
+            </section>
+          </div>
+
+          <!-- TAB 2: CrowdSec (Reputação Colaborativa + Bouncer) -->
+          <div id="ngfw-pane-crowdsec" class="ids-pane hidden form-stack">
+            <div class="suri-hero-card" id="ngfw-cs-hero">
+              <div>
+                <h2 style="margin:0 0 6px">CrowdSec Threat Intelligence &amp; Firewall Bouncer</h2>
+                <div id="ngfw-cs-chips" class="ids-engine-meta"></div>
+              </div>
+              <div class="action-row">
+                <button type="button" id="btn-ngfw-cs-hub" class="btn btn-secondary btn-sm">Atualizar Hub (cscli)</button>
+              </div>
+            </div>
+
+            <div id="ngfw-cs-helper" class="ids-notice hidden">
+              <div>
+                <strong>Instalação CrowdSec 1.8.x (Debian 12/13):</strong> O repositório padrão do Debian 13 traz versão antiga (1.4.6). Use o script oficial preparado pelo FW no terminal SSH:
+                <code>sudo /usr/local/bin/fw-install-crowdsec.sh</code>
+              </div>
+            </div>
+
+            <div class="form-row-2">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Fontes de Leitura (Acquisition)</h2>
+                    <p class="panel-subtitle">Integre alertas do Suricata, SSH e Squid ao motor colaborativo.</p>
+                  </div>
+                </div>
+                <form id="ngfw-cs-form" class="form-stack">
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="ngfw-cs-enabled" />
+                    <span>Ativar serviço CrowdSec</span>
+                  </label>
+                  <div class="suri-eve-toggles">
+                    <label class="checkbox-inline"><input type="checkbox" id="ngfw-cs-suri" /><span>Suricata (<code>eve.json</code>)</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="ngfw-cs-ssh" /><span>SSH (<code>journalctl</code>)</span></label>
+                    <label class="checkbox-inline"><input type="checkbox" id="ngfw-cs-squid" /><span>Squid (<code>access.log</code>)</span></label>
+                  </div>
+                  <div class="form-group" style="max-width:220px">
+                    <label for="ngfw-cs-duration">Duração padrão do banimento</label>
+                    <input type="text" id="ngfw-cs-duration" value="4h" placeholder="4h, 24h, 7d" class="mono" />
+                  </div>
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração CrowdSec</button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Banimento Manual via Bouncer</h2>
+                    <p class="panel-subtitle">Adicione um IP ou bloco CIDR diretamente nas decisões ativas do CrowdSec.</p>
+                  </div>
+                </div>
+                <form id="ngfw-cs-ban-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ngfw-cs-ban-ip">IP ou CIDR</label>
+                      <input type="text" id="ngfw-cs-ban-ip" class="mono" placeholder="203.0.113.10" required />
+                    </div>
+                    <div class="form-group">
+                      <label for="ngfw-cs-ban-dur">Duração</label>
+                      <input type="text" id="ngfw-cs-ban-dur" class="mono" value="4h" placeholder="30m, 4h, 24h" required />
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="ngfw-cs-ban-reason">Motivo</label>
+                    <input type="text" id="ngfw-cs-ban-reason" value="FW manual ban" placeholder="Port scan / tentativa brute force" />
+                  </div>
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-danger btn-sm">Banir IP/CIDR</button>
+                  </div>
+                </form>
+              </section>
+            </div>
+
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Decisões Ativas (Banimentos)</h2>
+                  <p class="panel-subtitle">Mostrando até 200 decisões retornadas por <code>cscli decisions list</code>.</p>
+                </div>
+                <span id="ngfw-cs-dec-count" class="badge badge-neutral">0 decisões</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Alvo</th>
+                      <th>Tipo</th>
+                      <th>Origem</th>
+                      <th>Cenário</th>
+                      <th>Duração</th>
+                      <th>Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ngfw-cs-decisions-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <div class="form-row-2">
+              <section class="panel">
+                <div class="panel-header"><h2>Coleções Instaladas (Hub)</h2></div>
+                <div id="ngfw-cs-collections" class="ngfw-mini-pills"></div>
+              </section>
+              <section class="panel">
+                <div class="panel-header"><h2><code>/etc/crowdsec/acquis.d/fw-ngfw.yaml</code></h2></div>
+                <pre id="ngfw-cs-acquis-preview" class="ids-code-preview"></pre>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 3: Zeek Forense Passiva -->
+          <div id="ngfw-pane-zeek" class="ids-pane hidden form-stack">
+            <div class="suri-hero-card" id="ngfw-zk-hero">
+              <div>
+                <h2 style="margin:0 0 6px">Zeek NSM — Visibilidade &amp; Forense Passiva</h2>
+                <div id="ngfw-zk-chips" class="ids-engine-meta"></div>
+              </div>
+            </div>
+
+            <div id="ngfw-zk-helper" class="ids-notice hidden">
+              <div>
+                <strong>Instalação Zeek LTS (openSUSE OBS):</strong> O Zeek não está no repositório principal do Debian. Use o instalador oficial preparado pelo FW no terminal SSH:
+                <code>sudo /usr/local/bin/fw-install-zeek.sh</code>
+              </div>
+            </div>
+
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Monitoramento Passivo (Logs JSON)</h2>
+                  <p class="panel-subtitle">Gera logs estruturados de conexões, DNS, TLS/SSL, HTTP e anomalias sem bloquear tráfego.</p>
+                </div>
+              </div>
+              <form id="ngfw-zk-form" class="suri-toolbar-row">
+                <label class="toggle-inline">
+                  <input type="checkbox" id="ngfw-zk-enabled" />
+                  <span>Zeek Habilitado</span>
+                </label>
+                <div class="form-group" style="margin:0;min-width:160px">
+                  <input type="text" id="ngfw-zk-iface" class="mono" placeholder="eth0 / ens6" title="Interface monitorada passivamente" />
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração Zeek</button>
+              </form>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Explorador de Logs Zeek (<code>/opt/zeek/logs/current</code>)</h2>
+                  <p class="panel-subtitle">Inspecione sessões e consultas para threat hunting.</p>
+                </div>
+                <div class="suri-toolbar-row">
+                  <select id="ngfw-zk-log-type">
+                    <option value="conn">conn.log (Conexões)</option>
+                    <option value="dns">dns.log (Consultas DNS)</option>
+                    <option value="ssl">ssl.log (TLS / SNI)</option>
+                    <option value="http">http.log (HTTP)</option>
+                    <option value="notice">notice.log (Anomalias)</option>
+                  </select>
+                  <input type="text" id="ngfw-zk-search" placeholder="Filtrar IP, domínio, SNI…" />
+                  <button type="button" id="btn-ngfw-zk-load" class="btn btn-secondary btn-sm">Carregar Logs</button>
+                </div>
+              </div>
+              <div id="ngfw-zk-top-sources" class="ngfw-mini-pills" style="margin-bottom:10px"></div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Data/Hora (UTC)</th>
+                      <th>Origem</th>
+                      <th>Destino</th>
+                      <th>Proto</th>
+                      <th>Detalhes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ngfw-zk-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header"><h2>Script Gerado: <code>local-fw.zeek</code></h2></div>
+              <pre id="ngfw-zk-preview" class="ids-code-preview"></pre>
+            </section>
+          </div>
+
+          <!-- TAB 4: SIEM Export (Graylog GELF / Wazuh Syslog JSON) -->
+          <div id="ngfw-pane-siem" class="ids-pane hidden form-stack">
+            <div class="suri-hero-card" id="ngfw-siem-hero">
+              <div>
+                <h2 style="margin:0 0 6px">Exportação SIEM Nativa (Graylog &amp; Wazuh)</h2>
+                <div id="ngfw-siem-chips" class="ids-engine-meta"></div>
+              </div>
+              <div class="action-row">
+                <button type="button" id="btn-ngfw-siem-test" class="btn btn-secondary btn-sm">Testar Envio SIEM</button>
+              </div>
+            </div>
+
+            <div id="ngfw-siem-test-result" class="ids-notice hidden"></div>
+
+            <div class="form-row-2">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Destino do Coletor SIEM</h2>
+                    <p class="panel-subtitle">Envie eventos em formato <strong>GELF 1.1</strong> (Graylog) ou <strong>RFC 5424 Syslog JSON</strong> (Wazuh / Rsyslog).</p>
+                  </div>
+                </div>
+                <form id="ngfw-siem-form" class="form-stack">
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="ngfw-siem-enabled" />
+                    <span>Ativar encaminhamento SIEM</span>
+                  </label>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ngfw-siem-format">Formato</label>
+                      <select id="ngfw-siem-format">
+                        <option value="gelf">Graylog (GELF 1.1 JSON)</option>
+                        <option value="syslog_json">Wazuh / Rsyslog (RFC 5424 JSON)</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label for="ngfw-siem-proto">Protocolo</label>
+                      <select id="ngfw-siem-proto">
+                        <option value="udp">UDP</option>
+                        <option value="tcp">TCP</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="ngfw-siem-host">Host / IP do SIEM</label>
+                      <input type="text" id="ngfw-siem-host" class="mono" placeholder="10.10.20.50 ou siem.local" />
+                    </div>
+                    <div class="form-group">
+                      <label for="ngfw-siem-port">Porta</label>
+                      <input type="number" id="ngfw-siem-port" min="1" max="65535" value="12201" class="mono" />
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label>Fontes de Eventos</label>
+                    <div class="suri-eve-toggles">
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="audit" /><span>Auditoria</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="iptables" /><span>IPTables</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="suricata" /><span>Suricata</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="crowdsec" /><span>CrowdSec</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="zeek" /><span>Zeek</span></label>
+                      <label class="checkbox-inline"><input type="checkbox" name="ngfw-siem-src" value="dnsbl" /><span>DNSBL / L7</span></label>
+                    </div>
+                  </div>
+                  <div class="action-row">
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração SIEM</button>
+                  </div>
+                </form>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Exemplo de Payload</h2>
+                    <p class="panel-subtitle">Pré-visualização do evento JSON enviado ao coletor configurado.</p>
+                  </div>
+                </div>
+                <pre id="ngfw-siem-preview" class="ids-code-preview"></pre>
+              </section>
+            </div>
+          </div>
+        </section>
+
         <!-- VIEW: QOS & TRAFFIC SHAPING -->
         <section id="view-qos" class="view hidden">
           <form id="qos-settings-form" class="form-stack">
@@ -2970,6 +3365,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/app.js?v=6.0.0"></script>
+  <script src="/static/js/app.js?v=7.0.0"></script>
 </body>
 </html>
