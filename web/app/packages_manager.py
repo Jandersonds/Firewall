@@ -14,27 +14,17 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 
 # Curated allowlist of all FW packages — never accept arbitrary package names from the API.
 FIREWALL_PACKAGES: list[dict[str, Any]] = [
     # Núcleo do Firewall
     {
-        "name": "iptables",
+        "name": "nftables",
         "aliases": [],
-        "label": "Motor IPTables",
+        "label": "Motor nftables (inet)",
         "category": "Núcleo",
-        "description": "Filtragem stateful, NAT, mangle e políticas de segurança.",
-        "essential": True,
-        "requires_sse42": False,
-        "optional_repo": False,
-    },
-    {
-        "name": "ipset",
-        "aliases": [],
-        "label": "Conjuntos IPSet",
-        "category": "Núcleo",
-        "description": "Listas de alta velocidade para IPS, threat feeds, GeoIP e banimentos.",
+        "description": "Plano de dados atômico unificado IPv4/IPv6 com sets/maps O(1) nativos.",
         "essential": True,
         "requires_sse42": False,
         "optional_repo": False,
@@ -255,11 +245,11 @@ FIREWALL_PACKAGES: list[dict[str, Any]] = [
         "optional_repo": True,
     },
     {
-        "name": "crowdsec-firewall-bouncer-iptables",
+        "name": "crowdsec-firewall-bouncer-nftables",
         "aliases": ["crowdsec-firewall-bouncer"],
-        "label": "CrowdSec IPTables Bouncer",
+        "label": "CrowdSec nftables Bouncer",
         "category": "NGFW & SIEM",
-        "description": "Aplica bloqueios automáticos do CrowdSec direto em ipset/iptables.",
+        "description": "Aplica bloqueios automáticos do CrowdSec direto em sets nativos nftables.",
         "essential": False,
         "requires_sse42": False,
         "optional_repo": True,
@@ -378,7 +368,7 @@ def parse_dpkg_query_output(stdout: str) -> dict[str, dict[str, str]]:
 
 
 class PackagesManager:
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self._lock = threading.RLock()

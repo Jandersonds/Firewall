@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 
 DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", re.IGNORECASE)
 
@@ -236,7 +236,7 @@ def parse_dnsbl_text(text: str, max_entries: int = 25000) -> list[str]:
 
 
 class NgfwL7Manager:
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self.config_file = settings.data_dir / "ngfw_l7.json"
@@ -320,7 +320,7 @@ class NgfwL7Manager:
         domains, _ = self._collect_blocked_domains(cfg)
         sinkhole = cfg.get("sinkhole_ip") or "0.0.0.0"
         lines = [
-            "# Gerado automaticamente pelo FW v7.0 (App-ID L7 & DNSBL)",
+            "# Gerado automaticamente pelo FW v8.0 (App-ID L7 & DNSBL)",
             f"# Total de dominios bloqueados: {len(domains)}",
             "",
         ]

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 
 DURATION_RE = re.compile(r"^\d{1,5}[smhd]$")
 REASON_SAFE_RE = re.compile(r"^[A-Za-z0-9._:/\- ]{2,80}$")
@@ -99,7 +99,7 @@ def parse_cscli_collections(stdout: str) -> list[dict[str, Any]]:
 
 
 class CrowdSecManager:
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self.config_file = settings.data_dir / "crowdsec.json"
@@ -128,10 +128,20 @@ class CrowdSecManager:
         if cscli_bin:
             res = self._run([cscli_bin, "version"], timeout=5)
             ver = ((res.stdout or res.stderr).splitlines() or [""])[0].strip()[:80]
+        bouncer_mode = "nftables"
+        bouncer_cfg = Path("/etc/crowdsec/bouncers/crowdsec-firewall-bouncer.yaml")
+        if bouncer_cfg.exists():
+            try:
+                if "mode: iptables" in bouncer_cfg.read_text(encoding="utf-8", errors="ignore"):
+                    bouncer_mode = "iptables (legado)"
+            except OSError:
+                pass
         return {
             "engine_installed": bool(cs_bin),
             "cscli_installed": bool(cscli_bin),
             "bouncer_installed": bool(bouncer_bin),
+            "bouncer_mode": bouncer_mode,
+            "bouncer_package": "crowdsec-firewall-bouncer-nftables",
             "version": ver,
             "engine_state": self._svc_state("crowdsec"),
             "bouncer_state": self._svc_state("crowdsec-firewall-bouncer"),
@@ -158,7 +168,7 @@ class CrowdSecManager:
             self.config_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     def render_acquis_yaml(self, cfg: dict[str, Any]) -> str:
-        blocks: list[str] = ["# Gerado automaticamente pelo FW v7.0 (CrowdSec Acquisition)"]
+        blocks: list[str] = ["# Gerado automaticamente pelo FW v8.0 (CrowdSec Acquisition)"]
         if cfg.get("acquire_suricata", True):
             blocks.append(
                 "---\nfilenames:\n  - /var/log/suricata/eve.json\nlabels:\n  type: suricata"

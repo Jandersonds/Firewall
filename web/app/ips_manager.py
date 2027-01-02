@@ -1,4 +1,4 @@
-"""IPS & Threat Defense engine using ipset, iptables rate-limits, threat feeds, GeoIP, and auto-ban."""
+"""IPS & Threat Defense engine using native nftables O(1) sets, dynamic rate-limits, threat feeds, GeoIP, and auto-ban."""
 
 from __future__ import annotations
 
@@ -16,14 +16,27 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
 from .models import IpsBanCreate, IpsSettingsUpdate
 from .network_manager import NetworkManager
+from .nftables_manager import (
+    NFT_FAMILY,
+    TABLE_MAP,
+    NftablesError,
+    NftablesManager,
+    _format_nft_limit,
+    _nft_quote,
+)
 
-IPSET_BANLIST = "fw_ips_ban"
-IPSET_WHITELIST = "fw_ips_allow"
-IPSET_FEEDS = "fw_ips_feeds"
-IPSET_GEOIP = "fw_ips_geoip"
+SET_BANLIST = "ips_banlist"
+SET_WHITELIST = "ips_whitelist"
+SET_FEEDS = "ips_feeds"
+SET_GEOIP = "ips_geoip"
+
+# Legacy aliases for tests / readability
+IPSET_BANLIST = SET_BANLIST
+IPSET_WHITELIST = SET_WHITELIST
+IPSET_FEEDS = SET_FEEDS
+IPSET_GEOIP = SET_GEOIP
 
 CHAIN_IPS_IN = "FW_IPS_IN"
 CHAIN_IPS_FWD = "FW_IPS_FWD"
@@ -140,7 +153,7 @@ class IpsManager:
         self,
         settings: Settings,
         network: NetworkManager,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones_manager: Optional[Any] = None,
         alert_callback: Optional[Callable[[str, str, str], None]] = None,
     ):
@@ -173,8 +186,12 @@ class IpsManager:
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr=str(exc))
 
+    def has_nft(self) -> bool:
+        return shutil.which(self.settings.nft_bin) is not None
+
     def has_ipset(self) -> bool:
-        return shutil.which("ipset") is not None
+        """Backward-compatible alias reporting native nftables O(1) set support."""
+        return self.has_nft()
 
     def load_config(self) -> dict[str, Any]:
         with self._lock:
@@ -244,21 +261,12 @@ class IpsManager:
         except Exception:
             return []
 
-    def _sync_ipset(self, set_name: str, entries: list[str], set_type: str = "hash:net") -> bool:
-        if not self.has_ipset():
+    def _sync_nft_set(self, set_name: str, entries: list[str]) -> bool:
+        try:
+            self.firewall.sync_set_atomic("filter", set_name, entries)
+            return True
+        except NftablesError:
             return False
-        tmp_name = f"{set_name}_tmp"
-        lines = [
-            f"create {tmp_name} {set_type} maxelem 131072 -exist",
-            f"flush {tmp_name}",
-        ]
-        for entry in entries:
-            lines.append(f"add {tmp_name} {entry} -exist")
-        lines.append(f"create {set_name} {set_type} maxelem 131072 -exist")
-        lines.append(f"swap {tmp_name} {set_name}")
-        lines.append(f"destroy {tmp_name}")
-        res = self._run(["ipset", "restore"], stdin_text="\n".join(lines) + "\n", timeout=20)
-        return res.returncode == 0
 
     def _load_cached_feed_entries(self, feed_ids: list[str]) -> list[str]:
         if not self.feeds_dir.exists():
@@ -302,138 +310,109 @@ class IpsManager:
                 continue
         return merged
 
-    def build_iptables_plan(self, cfg: dict[str, Any]) -> list[list[str]]:
-        """Generate ordered iptables commands for FW_IPS_IN and FW_IPS_FWD (pure, testable)."""
+    def build_nft_plan(self, cfg: dict[str, Any]) -> dict[str, list[str]]:
+        """Generate ordered native nftables rule expressions for FW_IPS_IN and FW_IPS_FWD (pure, testable)."""
         if not cfg.get("enabled"):
-            return []
+            return {}
 
-        cmds: list[list[str]] = []
-        use_ipset = self.has_ipset()
+        plan: dict[str, list[str]] = {}
         for chain in (CHAIN_IPS_IN, CHAIN_IPS_FWD):
-            # Always whitelist first
-            if use_ipset:
-                cmds.append(["-A", chain, "-m", "set", "--match-set", IPSET_WHITELIST, "src", "-j", "RETURN"])
-            else:
-                for cidr in cfg.get("whitelist_cidrs", [])[:32]:
-                    cmds.append(["-A", chain, "-s", cidr, "-j", "RETURN"])
+            exprs: list[str] = []
+            suffix = "in" if chain == CHAIN_IPS_IN else "fwd"
+            # Always whitelist first (O(1) set lookup)
+            exprs.append(f'ip saddr @{SET_WHITELIST} counter return comment "fw-ips-whitelist"')
+            # Explicit banlist & CrowdSec/Quarantine sets (O(1) lookup with native timeout)
+            exprs.append(f'ip saddr @{SET_BANLIST} counter drop comment "fw-ips-ban"')
+            exprs.append('ip saddr @crowdsec_ban_v4 counter drop comment "fw-ips-crowdsec"')
+            exprs.append('ip6 saddr @crowdsec_ban_v6 counter drop comment "fw-ips-crowdsec6"')
 
-            # Explicit banlist
-            if use_ipset:
-                cmds.append(["-A", chain, "-m", "set", "--match-set", IPSET_BANLIST, "src", "-m", "comment", "--comment", "fw-ips-ban", "-j", "DROP"])
-            else:
-                for item in cfg.get("banned_ips", [])[:64]:
-                    cmds.append(["-A", chain, "-s", item["ip"], "-m", "comment", "--comment", "fw-ips-ban", "-j", "DROP"])
-
-            # Feeds & GeoIP
-            if use_ipset and (cfg.get("enabled_feeds") or cfg.get("custom_feed_urls")):
-                cmds.append(["-A", chain, "-m", "set", "--match-set", IPSET_FEEDS, "src", "-m", "comment", "--comment", "fw-ips-feed", "-j", "DROP"])
-            if use_ipset and cfg.get("geoip_enabled") and cfg.get("geoip_blocked_countries"):
-                cmds.append(["-A", chain, "-m", "set", "--match-set", IPSET_GEOIP, "src", "-m", "comment", "--comment", "fw-ips-geoip", "-j", "DROP"])
+            # Threat Intel Feeds & GeoIP
+            if cfg.get("enabled_feeds") or cfg.get("custom_feed_urls"):
+                exprs.append(f'ip saddr @{SET_FEEDS} counter drop comment "fw-ips-feed"')
+            if cfg.get("geoip_enabled") and cfg.get("geoip_blocked_countries"):
+                exprs.append(f'ip saddr @{SET_GEOIP} counter drop comment "fw-ips-geoip"')
 
             # Drop INVALID packets
             if cfg.get("drop_invalid", True):
-                cmds.append(["-A", chain, "-m", "conntrack", "--ctstate", "INVALID", "-m", "comment", "--comment", "fw-ips-invalid", "-j", "DROP"])
+                exprs.append('ct state invalid counter drop comment "fw-ips-invalid"')
 
-            # Anti port-scan (NULL, XMAS, FIN-only, SYN+FIN, SYN+RST)
+            # Anti port-scan (NULL, XMAS, SYN+FIN, SYN+RST, FIN+RST, FIN-only)
             if cfg.get("anti_scan_enabled", True):
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "ALL", "NONE", "-m", "limit", "--limit", "10/min", "-j", "LOG", "--log-prefix", "FW-IPS-SCAN: "])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "ALL", "NONE", "-m", "comment", "--comment", "fw-ips-scan-null", "-j", "DROP"])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "ALL", "ALL", "-m", "comment", "--comment", "fw-ips-scan-xmas", "-j", "DROP"])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "SYN,FIN", "SYN,FIN", "-m", "comment", "--comment", "fw-ips-scan-sf", "-j", "DROP"])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN,RST", "-m", "comment", "--comment", "fw-ips-scan-sr", "-j", "DROP"])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "FIN,RST", "FIN,RST", "-m", "comment", "--comment", "fw-ips-scan-fr", "-j", "DROP"])
-                cmds.append(["-A", chain, "-p", "tcp", "--tcp-flags", "FIN,ACK", "FIN", "-m", "comment", "--comment", "fw-ips-scan-fin", "-j", "DROP"])
+                exprs.append('tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 limit rate 10/minute log prefix "FW-IPS-SCAN: "')
+                exprs.append('tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter drop comment "fw-ips-scan-null"')
+                exprs.append('tcp flags & (fin|syn|rst|psh|ack|urg) == (fin|syn|rst|psh|ack|urg) counter drop comment "fw-ips-scan-xmas"')
+                exprs.append('tcp flags & (syn|fin) == (syn|fin) counter drop comment "fw-ips-scan-sf"')
+                exprs.append('tcp flags & (syn|rst) == (syn|rst) counter drop comment "fw-ips-scan-sr"')
+                exprs.append('tcp flags & (fin|rst) == (fin|rst) counter drop comment "fw-ips-scan-fr"')
+                exprs.append('tcp flags & (fin|ack) == fin counter drop comment "fw-ips-scan-fin"')
 
-            # Anti SYN-flood & ICMP-flood via hashlimit per source IP
+            # Anti SYN-flood & ICMP-flood via nftables dynamic sets (replaces hashlimit)
             if cfg.get("anti_syn_flood_enabled", True):
-                syn_limit = cfg.get("syn_rate_limit", "60/sec")
-                syn_burst = str(int(cfg.get("syn_burst", 120)))
-                icmp_limit = cfg.get("icmp_rate_limit", "15/sec")
-                icmp_burst = str(int(cfg.get("icmp_burst", 30)))
-                hl_name_syn = f"fw_syn_{'in' if chain == CHAIN_IPS_IN else 'fwd'}"
-                hl_name_icmp = f"fw_icmp_{'in' if chain == CHAIN_IPS_IN else 'fwd'}"
-                cmds.append([
-                    "-A", chain, "-p", "tcp", "--syn",
-                    "-m", "hashlimit", "--hashlimit-name", hl_name_syn,
-                    "--hashlimit-mode", "srcip", "--hashlimit-above", syn_limit,
-                    "--hashlimit-burst", syn_burst, "--hashlimit-htable-expire", "10000",
-                    "-m", "comment", "--comment", "fw-ips-synflood", "-j", "DROP",
-                ])
-                cmds.append([
-                    "-A", chain, "-p", "icmp", "--icmp-type", "echo-request",
-                    "-m", "hashlimit", "--hashlimit-name", hl_name_icmp,
-                    "--hashlimit-mode", "srcip", "--hashlimit-above", icmp_limit,
-                    "--hashlimit-burst", icmp_burst, "--hashlimit-htable-expire", "10000",
-                    "-m", "comment", "--comment", "fw-ips-icmpflood", "-j", "DROP",
-                ])
+                syn_lim = _format_nft_limit(cfg.get("syn_rate_limit", "60/sec"), int(cfg.get("syn_burst", 120)))
+                icmp_lim = _format_nft_limit(cfg.get("icmp_rate_limit", "15/sec"), int(cfg.get("icmp_burst", 30)))
+                exprs.append(
+                    f'tcp flags & (fin|syn|rst|ack) == syn add @fw_syn_{suffix} {{ ip saddr limit rate over {syn_lim} }} counter drop comment "fw-ips-synflood"'
+                )
+                exprs.append(
+                    f'icmp type echo-request add @fw_icmp_{suffix} {{ ip saddr limit rate over {icmp_lim} }} counter drop comment "fw-ips-icmpflood"'
+                )
 
-            cmds.append(["-A", chain, "-j", "RETURN"])
-        return cmds
+            exprs.append("counter return")
+            plan[chain] = exprs
+        return plan
+
+    def build_iptables_plan(self, cfg: dict[str, Any]) -> list[str]:
+        """Compatibility helper returning flattened nftables rule expressions."""
+        flat: list[str] = []
+        for chain, exprs in self.build_nft_plan(cfg).items():
+            for e in exprs:
+                flat.append(f"add rule {NFT_FAMILY} {TABLE_MAP['filter']} {chain} {e}")
+        return flat
 
     def sync_firewall(self, cfg: Optional[dict[str, Any]] = None) -> list[str]:
         with self._lock:
             current = cfg if cfg is not None else self.load_config()
             self._prune_expired_bans(current)
             executed: list[str] = []
+            tf = TABLE_MAP["filter"]
 
-            # Clean old jumps
-            for parent, chain in (("INPUT", CHAIN_IPS_IN), ("FORWARD", CHAIN_IPS_FWD)):
-                try:
-                    data = self.firewall.list_table("filter")
-                    for c in data["chains"]:
-                        if c["name"] == parent:
-                            nums = [r["num"] for r in c["rules"] if r.get("target") == chain]
-                            for num in sorted(nums, reverse=True):
-                                self.firewall._exec_iptables("filter", ["-D", parent, str(num)])
-                except IptablesError:
-                    pass
-                try:
-                    self.firewall._exec_iptables("filter", ["-F", chain])
-                except IptablesError:
-                    pass
+            self.firewall.ensure_base_tables()
+            self.firewall.delete_rules_by_comment_prefix("filter", "fw-ips-jump-", ("INPUT", "FORWARD"))
 
             if not current.get("enabled"):
+                for chain in (CHAIN_IPS_IN, CHAIN_IPS_FWD):
+                    self.firewall.remove_chain_safe("filter", chain)
                 return executed
 
-            # Sync ipsets first
-            if self.has_ipset():
-                self._sync_ipset(IPSET_WHITELIST, current.get("whitelist_cidrs", []))
-                self._sync_ipset(IPSET_BANLIST, [b["ip"] for b in current.get("banned_ips", [])])
-                feed_ids = list(current.get("enabled_feeds", []))
-                for idx in range(len(current.get("custom_feed_urls", []))):
-                    feed_ids.append(f"custom_{idx}")
-                self._sync_ipset(IPSET_FEEDS, self._load_cached_feed_entries(feed_ids))
-                if current.get("geoip_enabled"):
-                    self._sync_ipset(IPSET_GEOIP, self._load_cached_geoip_entries(current.get("geoip_blocked_countries", [])))
+            # 1. Populate native O(1) nftables sets atomically
+            self._sync_nft_set(SET_WHITELIST, current.get("whitelist_cidrs", []))
+            self._sync_nft_set(SET_BANLIST, [b["ip"] for b in current.get("banned_ips", [])])
+            feed_ids = list(current.get("enabled_feeds", []))
+            for idx in range(len(current.get("custom_feed_urls", []))):
+                feed_ids.append(f"custom_{idx}")
+            self._sync_nft_set(SET_FEEDS, self._load_cached_feed_entries(feed_ids))
+            if current.get("geoip_enabled"):
+                self._sync_nft_set(SET_GEOIP, self._load_cached_geoip_entries(current.get("geoip_blocked_countries", [])))
 
-            # Create chains
-            for chain in (CHAIN_IPS_IN, CHAIN_IPS_FWD):
-                try:
-                    self.firewall._exec_iptables("filter", ["-N", chain])
-                except IptablesError:
-                    pass
-
-            for args in self.build_iptables_plan(current):
-                try:
-                    self.firewall._exec_iptables("filter", args)
-                    executed.append(f"iptables {' '.join(args)}")
-                except IptablesError:
-                    # Gracefully skip unsupported match extensions (e.g., hashlimit in minimal containers)
-                    continue
+            # 2. Replace custom chains + install WAN jump hooks in a single atomic transaction
+            plan = self.build_nft_plan(current)
+            script: list[str] = []
+            for chain, exprs in plan.items():
+                script.append(f"add chain {NFT_FAMILY} {tf} {chain}")
+                script.append(f"flush chain {NFT_FAMILY} {tf} {chain}")
+                for e in exprs:
+                    script.append(f"add rule {NFT_FAMILY} {tf} {chain} {e}")
 
             wan_ifaces = self._get_wan_interfaces()
             for parent, chain in (("INPUT", CHAIN_IPS_IN), ("FORWARD", CHAIN_IPS_FWD)):
-                try:
-                    if wan_ifaces:
-                        for w in reversed(wan_ifaces):
-                            self.firewall._exec_iptables("filter", ["-I", parent, "1", "-i", w, "-j", chain])
-                            executed.append(f"iptables -I {parent} 1 -i {w} -j {chain}")
-                    else:
-                        self.firewall._exec_iptables("filter", ["-I", parent, "1", "-j", chain])
-                        executed.append(f"iptables -I {parent} 1 -j {chain}")
-                except IptablesError:
-                    pass
+                if wan_ifaces:
+                    for w in reversed(wan_ifaces):
+                        script.append(f'insert rule {NFT_FAMILY} {tf} {parent} iifname {_nft_quote(w)} counter jump {chain} comment "fw-ips-jump-{w}"')
+                else:
+                    script.append(f'insert rule {NFT_FAMILY} {tf} {parent} counter jump {chain} comment "fw-ips-jump-all"')
 
+            self.firewall.exec_rule_batch(script)
+            executed = [f"nft {s}" for s in script]
             return executed
 
     def update_settings(self, req: IpsSettingsUpdate, actor: str) -> dict[str, Any]:
@@ -446,7 +425,7 @@ class IpsManager:
             self.firewall.log_audit(
                 actor,
                 "ips_settings",
-                f"IPS={'ativo' if req.enabled else 'inativo'} · feeds={len(req.enabled_feeds)} · geoip={len(req.geoip_blocked_countries)}",
+                f"IPS={'ativo' if req.enabled else 'inativo'} (nftables) · feeds={len(req.enabled_feeds)} · geoip={len(req.geoip_blocked_countries)}",
             )
             return {"settings": self.get_status(), "commands": cmds}
 
@@ -462,8 +441,10 @@ class IpsManager:
                 raise IpsError("Não é permitido banir 127.0.0.1.")
 
             expires_at = None
+            timeout_str: Optional[str] = None
             if req.ttl_minutes > 0:
                 expires_at = (datetime.now(timezone.utc) + timedelta(minutes=req.ttl_minutes)).isoformat()
+                timeout_str = f"{int(req.ttl_minutes)}m"
 
             entry = {
                 "ip": req.ip,
@@ -478,12 +459,13 @@ class IpsManager:
             cfg["banned_ips"] = bans[:500]
             self.save_config(cfg)
 
-            if self.has_ipset() and cfg.get("enabled"):
-                self._run(["ipset", "add", IPSET_BANLIST, req.ip, "-exist"])
-            elif cfg.get("enabled"):
-                self.sync_firewall(cfg)
+            if cfg.get("enabled"):
+                try:
+                    self.firewall.add_set_element(SET_BANLIST, req.ip, timeout=timeout_str)
+                except NftablesError:
+                    self.sync_firewall(cfg)
 
-            self.firewall.log_audit(actor, "ips_ban", f"{req.ip} ({source}): {req.reason}")
+            self.firewall.log_audit(actor, "ips_ban", f"{req.ip} ({source}): {req.reason} [nft set O(1)]")
             if self.alert_callback:
                 try:
                     self.alert_callback(
@@ -503,11 +485,11 @@ class IpsManager:
             if len(cfg["banned_ips"]) == before:
                 raise IpsError(f"IP '{ip}' não encontrado na lista de banidos.")
             self.save_config(cfg)
-            if self.has_ipset():
-                self._run(["ipset", "del", IPSET_BANLIST, ip])
-            elif cfg.get("enabled"):
-                self.sync_firewall(cfg)
-            self.firewall.log_audit(actor, "ips_unban", f"{ip} desbanido")
+            try:
+                self.firewall.delete_set_element(SET_BANLIST, ip)
+            except NftablesError:
+                pass
+            self.firewall.log_audit(actor, "ips_unban", f"{ip} desbanido [nft set O(1)]")
             return {"unbanned": ip, "status": self.get_status()}
 
     def auto_ban_if_enabled(self, ip: str, reason: str, source: str = "login_bruteforce") -> None:
@@ -594,7 +576,7 @@ class IpsManager:
                     if not cm.startswith("fw-ips-"):
                         continue
                     counts["total"] += pkts
-                    if cm == "fw-ips-ban":
+                    if cm == "fw-ips-ban" or cm.startswith("fw-ips-crowdsec"):
                         counts["ban"] += pkts
                     elif cm == "fw-ips-feed":
                         counts["feed"] += pkts
@@ -617,6 +599,7 @@ class IpsManager:
                 self.save_config(cfg)
             feed_total = sum(int(v.get("count", 0)) for v in cfg.get("feed_stats", {}).values() if isinstance(v, dict))
             geoip_total = sum(int(v.get("count", 0)) for v in cfg.get("geoip_stats", {}).values() if isinstance(v, dict))
+            nft_ok = self.has_nft()
             return {
                 "config": {k: v for k, v in cfg.items() if k not in ("banned_ips", "feed_stats", "geoip_stats")},
                 "banned_ips": cfg.get("banned_ips", []),
@@ -630,7 +613,8 @@ class IpsManager:
                     "geoip_entries": geoip_total,
                     "drops": self._get_drop_counters(),
                 },
-                "ipset_available": self.has_ipset(),
+                "nft_sets_available": nft_ok,
+                "ipset_available": nft_ok,
             }
 
     def start_background_tasks(self) -> None:

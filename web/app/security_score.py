@@ -72,9 +72,9 @@ def compute_security_posture(
 
     # 3. IPS / Suricata IDS/IPS engine active
     ids_label = (
-        f"Proteção ativa (IPS/ipset{' + ' if ips_on else ''}{'Suricata ' + suri_mode.upper() if suri_on else ''})."
+        f"Proteção ativa (IPS/nftables sets{' + ' if ips_on else ''}{'Suricata ' + suri_mode.upper() if suri_on else ''})."
         if any_ids_on
-        else "Proteção em tempo real via ipset ou Suricata IDS/IPS."
+        else "Proteção em tempo real via nftables sets O(1) ou Suricata IDS/IPS."
     )
     add(
         "ips_enabled",
@@ -167,7 +167,7 @@ def compute_security_posture(
     add(
         "rules_persisted",
         "Regras sincronizadas e persistidas",
-        "Garante que /etc/fw/rules.v4 reflete o estado ativo após reboot.",
+        "Garante que /etc/fw/rules.nft reflete o estado ativo após reboot.",
         saved_ok,
         10,
         "backup",

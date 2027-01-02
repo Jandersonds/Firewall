@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FW — Console Web IPTables</title>
-  <meta name="description" content="Servidor web completo de gerenciamento de firewall iptables para servidores Debian Linux." />
+  <title>FW v8.0 — NGFW Enterprise (nftables)</title>
+  <meta name="description" content="Appliance web completo de firewall NGFW nativo em nftables para servidores Debian Linux." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f81f7' stroke-width='2'%3E%3Cpath d='M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/css/styles.css?v=7.0.0" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=8.0.0" />
 </head>
 <body>
   <!-- Login View -->
@@ -23,7 +23,7 @@
           </svg>
         </div>
         <div>
-          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v7.0</span></h1>
+          <h1 class="login-title">FW <span class="badge badge-neutral" style="font-size:10px;vertical-align:middle">v8.0</span></h1>
           <p class="login-subtitle">Enterprise Control Center · NGFW 4 Camadas</p>
         </div>
       </div>
@@ -58,7 +58,7 @@
           </svg>
         </div>
         <div class="brand-text">
-          <span class="brand-name">FW 7.0</span>
+          <span class="brand-name">FW 8.0</span>
           <span id="sidebar-host" class="brand-host mono">fw</span>
         </div>
       </div>
@@ -83,7 +83,7 @@
         </button>
 
         <div class="sidebar-section-label">Proteção</div>
-        <button class="nav-item" data-view="rules" id="nav-rules" title="Regras IPTables">
+        <button class="nav-item" data-view="rules" id="nav-rules" title="Regras nftables (inet)">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
           <span>Regras &amp; Políticas</span>
         </button>
@@ -1438,7 +1438,7 @@
         <!-- VIEW: RULES -->
         <section id="view-rules" class="view hidden">
           <div class="toolbar">
-            <div class="segmented-tabs" role="tablist" aria-label="Tabelas do IPTables">
+            <div class="segmented-tabs" role="tablist" aria-label="Tabelas do nftables (inet)">
               <button class="seg-tab active" data-table="filter" id="tab-table-filter">filter</button>
               <button class="seg-tab" data-table="nat" id="tab-table-nat">nat</button>
               <button class="seg-tab" data-table="mangle" id="tab-table-mangle">mangle</button>
@@ -1453,7 +1453,7 @@
             </div>
           </div>
 
-          <div class="quick-filter-pills" id="rules-target-pills" style="margin-bottom:12px">
+          <div class="quick-filter-pills" id="rules-target-pills" style="margin-bottom:10px">
             <button type="button" class="qpill active" data-rule-target-filter="ALL">Todos</button>
             <button type="button" class="qpill" data-rule-target-filter="ACCEPT">ACCEPT</button>
             <button type="button" class="qpill" data-rule-target-filter="DROP">DROP</button>
@@ -1461,6 +1461,8 @@
             <button type="button" class="qpill" data-rule-target-filter="NAT">NAT (DNAT/SNAT/MASQ)</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-rules-quick-block" style="margin-left:auto">⚡ Bloqueio Rápido de IP</button>
           </div>
+
+          <div id="nft-sets-strip" class="ngfw-mini-pills hidden" style="margin-bottom:12px"></div>
 
           <div id="chains-container" class="chains-stack"></div>
         </section>
@@ -1670,7 +1672,7 @@
             <article class="metric-card">
               <span class="metric-label">Estado IPS</span>
               <strong id="ips-kpi-state" class="metric-value mono">—</strong>
-              <span id="ips-kpi-ipset" class="metric-sub">ipset</span>
+              <span id="ips-kpi-ipset" class="metric-sub">nftables sets O(1)</span>
             </article>
             <article class="metric-card">
               <span class="metric-label">IPs Banidos</span>
@@ -1694,7 +1696,7 @@
               <div class="panel-header">
                 <div>
                   <h2>Proteção Ativa IPS, Anti-Scan &amp; Anti-DoS</h2>
-                  <p class="panel-subtitle">Bloqueio automático via <code>ipset</code> e <code>iptables hashlimit</code> contra varreduras, SYN flood, pacotes inválidos e força bruta.</p>
+                  <p class="panel-subtitle">Bloqueio automático via <code>nftables sets O(1)</code> e rate-limit dinâmico contra varreduras, SYN flood, pacotes inválidos e força bruta.</p>
                 </div>
                 <div class="action-row">
                   <button type="button" id="btn-ips-refresh-feeds" class="btn btn-secondary btn-sm">Atualizar Feeds &amp; GeoIP</button>
@@ -1735,7 +1737,7 @@
               <div class="panel-header">
                 <div>
                   <h2>Threat Intelligence Feeds (Blocklists IP/CIDR)</h2>
-                  <p class="panel-subtitle">Feeds públicos confiáveis carregados de forma atômica via <code>ipset swap</code>.</p>
+                  <p class="panel-subtitle">Feeds públicos confiáveis carregados de forma atômica via <code>nft -f</code> (atômico).</p>
                 </div>
                 <span id="ips-last-feed-update" class="status-chip">—</span>
               </div>
@@ -1865,7 +1867,7 @@
                 <div class="suri-mode-grid">
                   <button type="button" class="suri-mode-card active" data-suri-mode="ids" id="suri-mode-card-ids">
                     <strong>IDS Passivo (<code>af-packet</code>)</strong>
-                    <span class="panel-subtitle">Espelha e analisa o tráfego multi-thread com zero latência e zero risco de queda. Gera alertas EVE JSON e pode banir atacantes via <code>ipset</code>.</span>
+                    <span class="panel-subtitle">Espelha e analisa o tráfego multi-thread com zero latência e zero risco de queda. Gera alertas EVE JSON e pode banir atacantes via <code>nftables sets</code>.</span>
                   </button>
                   <button type="button" class="suri-mode-card" data-suri-mode="ips" id="suri-mode-card-ips">
                     <strong>IPS Inline (<code>NFQUEUE</code>)</strong>
@@ -1902,7 +1904,7 @@
                 <div class="panel-header">
                   <div>
                     <h2>Rede Interna, Módulos EVE JSON &amp; Auto-Ban IPS</h2>
-                    <p class="panel-subtitle">Configure <code>HOME_NET</code>, quais protocolos gravar no <code>eve.json</code> e o banimento automático de atacantes no <code>ipset</code>.</p>
+                    <p class="panel-subtitle">Configure <code>HOME_NET</code>, quais protocolos gravar no <code>eve.json</code> e o banimento automático de atacantes no <code>nftables set</code>.</p>
                   </div>
                 </div>
                 <div class="form-row-3">
@@ -1929,7 +1931,7 @@
                   <label class="checkbox-inline"><input type="checkbox" id="ids-eve-dns" checked /><span>Log DNS v2</span></label>
                   <label class="checkbox-inline"><input type="checkbox" id="ids-eve-tls" checked /><span>Log TLS / SNI / JA3</span></label>
                   <label class="checkbox-inline"><input type="checkbox" id="ids-eve-stats" checked /><span>Log Stats do Motor</span></label>
-                  <label class="checkbox-inline"><input type="checkbox" id="ids-autoban-enabled" /><span><strong>Auto-Ban automático via IPS (<code>ipset</code>)</strong></span></label>
+                  <label class="checkbox-inline"><input type="checkbox" id="ids-autoban-enabled" /><span><strong>Auto-Ban automático via IPS (<code>nftables set</code>)</strong></span></label>
                 </div>
                 <div id="ids-apply-notes" class="panel-subtitle" style="margin-top:8px"></div>
               </section>
@@ -2931,7 +2933,7 @@
             <div class="panel-header">
               <div>
                 <h2>Backup Completo do Appliance (JSON Único)</h2>
-                <p class="panel-subtitle">Exporte ou restaure em 1 clique todos os módulos: Zonas, Dual-WAN/PBR, VLANs, DHCP, Proxy/SNI, Portal, IPS, QoS, VPN, Objetos, Alertas e <code>rules.v4</code>.</p>
+                <p class="panel-subtitle">Exporte ou restaure em 1 clique todos os módulos: Zonas, Dual-WAN/PBR, VLANs, DHCP, Proxy/SNI, Portal, IPS, QoS, VPN, Objetos, Alertas e <code>rules.nft</code>.</p>
               </div>
               <div class="action-row">
                 <button type="button" id="btn-full-export" class="btn btn-primary btn-sm">Exportar Backup Completo (.json)</button>
@@ -2983,7 +2985,7 @@
                 <h2>Persistência no Boot</h2>
               </div>
               <p class="panel-subtitle">
-                As regras salvas em <code>/etc/fw/rules.v4</code> são recarregadas automaticamente no boot pelo serviço <code>systemd</code> (<code>fw.service</code>).
+                As regras salvas em <code>/etc/fw/rules.nft</code> são recarregadas automaticamente no boot pelo serviço <code>systemd</code> (<code>fw.service</code>).
               </p>
               <div class="action-row mt-md">
                 <button id="btn-backup-save" class="btn btn-primary">Salvar Regras Atuais Agora</button>
@@ -3365,6 +3367,6 @@
   <!-- Toast Container -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/app.js?v=7.0.0"></script>
+  <script src="/static/js/app.js?v=8.0.0"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-"""Automated tests for FW (IPTables Web Firewall) validation, auth, parser, and API routes."""
+"""Automated tests for FW v8.0 (nftables Web NGFW) validation, auth, parser, and API routes."""
 
 from __future__ import annotations
 
@@ -14,34 +14,52 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "web"))
 
 from app.config import Settings
-from app.iptables_manager import IptablesManager
+from app.nftables_manager import NftablesManager, parse_nft_json_table
 from app.main import create_app
 from app.models import RuleCreate
 from app.network_manager import NetworkManager
 
 
-SAMPLE_FILTER_L_WITH_OPT = """Chain INPUT (policy ACCEPT 42 packets, 3100 bytes)
-num      pkts      bytes target     prot opt in     out     source               destination
-1          10        840 ACCEPT     all  --  lo     *       0.0.0.0/0            0.0.0.0/0
-2          20       1600 ACCEPT     tcp  --  eth0   *       10.10.20.0/24        0.0.0.0/0            tcp dpt:8080 /* web-ui */
+SAMPLE_NFT_FILTER_JSON = {
+    "nftables": [
+        {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
+        {"table": {"family": "inet", "name": "fw_filter", "handle": 1}},
+        {"set": {"family": "inet", "name": "ips_whitelist", "table": "fw_filter", "type": "ipv4_addr", "flags": ["interval"], "elem": ["10.0.0.0/8", {"prefix": {"addr": "192.168.1.0", "len": 24}}]}},
+        {"chain": {"family": "inet", "table": "fw_filter", "name": "INPUT", "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}},
+        {"chain": {"family": "inet", "table": "fw_filter", "name": "FORWARD", "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}},
+        {"chain": {"family": "inet", "table": "fw_filter", "name": "OUTPUT", "type": "filter", "hook": "output", "prio": 0, "policy": "accept"}},
+        {
+            "rule": {
+                "family": "inet", "table": "fw_filter", "chain": "INPUT", "handle": 10,
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}},
+                    {"counter": {"packets": 10, "bytes": 840}},
+                    {"accept": None},
+                ],
+            }
+        },
+        {
+            "rule": {
+                "family": "inet", "table": "fw_filter", "chain": "INPUT", "handle": 11,
+                "comment": "web-ui",
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}},
+                    {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": {"prefix": {"addr": "10.10.20.0", "len": 24}}}},
+                    {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 8080}},
+                    {"counter": {"packets": 20, "bytes": 1600}},
+                    {"accept": None},
+                ],
+            }
+        },
+    ]
+}
 
-Chain FORWARD (policy DROP 0 packets, 0 bytes)
-num      pkts      bytes target     prot opt in     out     source               destination
-
-Chain OUTPUT (policy ACCEPT 15 packets, 1200 bytes)
-num      pkts      bytes target     prot opt in     out     source               destination
-"""
-
-SAMPLE_FILTER_L_NFT_NO_OPT = """Chain INPUT (policy DROP 5 packets, 300 bytes)
-num      pkts      bytes target     prot in     out     source               destination
-1          12       1024 ACCEPT     tcp  eth0   *       192.168.1.0/24       0.0.0.0/0            tcp dpt:22 /* allow-ssh */
-"""
-
-SAMPLE_FILTER_S = """-P INPUT ACCEPT
--P FORWARD DROP
--P OUTPUT ACCEPT
--A INPUT -i lo -j ACCEPT
--A INPUT -s 10.10.20.0/24 -i eth0 -p tcp -m tcp --dport 8080 -m comment --comment "web-ui" -j ACCEPT
+SAMPLE_NFT_TEXT_TABLE = """table inet fw_filter {
+    chain INPUT {
+        type filter hook input priority filter; policy accept;
+        iifname "lo" counter packets 10 bytes 840 accept
+    }
+}
 """
 
 
@@ -53,15 +71,13 @@ def make_settings(tmp_path: Path) -> Settings:
         admin_password="secret-test-password",
         using_default_password=False,
         data_dir=tmp_path,
-        rules_file=tmp_path / "rules.v4",
+        rules_file=tmp_path / "rules.nft",
         snapshots_dir=tmp_path / "snapshots",
         audit_file=tmp_path / "audit.jsonl",
         secret_key="unit-test-secret-key",
         session_ttl_seconds=3600,
         rollback_timeout_seconds=30,
-        iptables_bin="iptables",
-        iptables_save_bin="iptables-save",
-        iptables_restore_bin="iptables-restore",
+        nft_bin="nft",
         ip_bin="ip",
         conntrack_bin="conntrack",
     )
@@ -80,9 +96,9 @@ def test_rule_validation_rejects_injection_and_invalid_inputs():
         RuleCreate(chain="INPUT", in_interface="eth0;id", target="ACCEPT")
 
 
-def test_build_rule_args_supports_multiport_negation_conntrack_and_dnat(tmp_path: Path):
+def test_build_nft_rule_expr_supports_sets_negation_conntrack_ipv6_and_dnat(tmp_path: Path):
     cfg = make_settings(tmp_path)
-    fw = IptablesManager(cfg, NetworkManager(cfg))
+    fw = NftablesManager(cfg, NetworkManager(cfg))
 
     r1 = RuleCreate(
         table="filter",
@@ -98,18 +114,12 @@ def test_build_rule_args_supports_multiport_negation_conntrack_and_dnat(tmp_path
         comment="Allow web",
         target="ACCEPT",
     )
-    args = fw.build_rule_args(r1)
-    assert args == [
-        "-I", "INPUT", "1",
-        "!", "-i", "lo",
-        "-s", "10.10.20.0/24",
-        "-p", "tcp",
-        "-m", "multiport", "--dports", "80,443",
-        "-m", "conntrack", "--ctstate", "NEW,ESTABLISHED",
-        "-m", "limit", "--limit", "25/sec", "--limit-burst", "50",
-        "-m", "comment", "--comment", "Allow web",
-        "-j", "ACCEPT",
-    ]
+    expr = fw.build_nft_rule_expr(r1)
+    assert expr == (
+        'iifname != "lo" ip saddr 10.10.20.0/24 tcp dport { 80, 443 } '
+        'ct state { new, established } limit rate 25/second burst 50 packets '
+        'counter accept comment "Allow web"'
+    )
 
     r2 = RuleCreate(
         table="nat",
@@ -120,41 +130,65 @@ def test_build_rule_args_supports_multiport_negation_conntrack_and_dnat(tmp_path
         target="DNAT",
         to_destination="172.28.20.10:80",
     )
-    assert fw.build_rule_args(r2)[-4:] == ["-j", "DNAT", "--to-destination", "172.28.20.10:80"]
+    assert fw.build_nft_rule_expr(r2).endswith("counter dnat ip to 172.28.20.10:80")
+
+    r_v6 = RuleCreate(
+        table="filter",
+        chain="INPUT",
+        source="2001:db8::/32",
+        protocol="icmpv6",
+        target="ACCEPT",
+    )
+    expr_v6 = fw.build_nft_rule_expr(r_v6)
+    assert "ip6 saddr 2001:db8::/32" in expr_v6
+    assert "meta l4proto ipv6-icmp" in expr_v6
 
 
-def test_list_table_parses_both_legacy_and_nft_headers(tmp_path: Path):
+def test_list_table_parses_nft_json_chains_rules_and_sets(tmp_path: Path):
     cfg = make_settings(tmp_path)
-    fw = IptablesManager(cfg, NetworkManager(cfg))
+    fw = NftablesManager(cfg, NetworkManager(cfg))
 
-    # Case 1: with 'opt' column
-    def fake_exec_opt(table, args):
-        if args == ["-S"]:
-            return SAMPLE_FILTER_S
-        return SAMPLE_FILTER_L_WITH_OPT
-
-    fw._exec_iptables = fake_exec_opt  # type: ignore[method-assign]
+    fw._exec_nft = MagicMock(return_value=json.dumps(SAMPLE_NFT_FILTER_JSON))  # type: ignore[method-assign]
     parsed = fw.list_table("filter")
     assert len(parsed["chains"]) == 3
     input_chain = parsed["chains"][0]
     assert input_chain["name"] == "INPUT"
     assert input_chain["policy"] == "ACCEPT"
     assert len(input_chain["rules"]) == 2
+    assert input_chain["rules"][1]["handle"] == 11
     assert input_chain["rules"][1]["source"] == "10.10.20.0/24"
     assert input_chain["rules"][1]["comment"] == "web-ui"
+    assert len(parsed["sets"]) == 1
+    assert parsed["sets"][0]["name"] == "ips_whitelist"
+    assert parsed["sets"][0]["count"] == 2
 
-    # Case 2: iptables-nft without 'opt' column
-    def fake_exec_no_opt(table, args):
-        if args == ["-S"]:
-            return '-A INPUT -s 192.168.1.0/24 -i eth0 -p tcp --dport 22 -m comment --comment "allow-ssh" -j ACCEPT\n'
-        return SAMPLE_FILTER_L_NFT_NO_OPT
-
-    fw._exec_iptables = fake_exec_no_opt  # type: ignore[method-assign]
-    parsed2 = fw.list_table("filter")
-    rule = parsed2["chains"][0]["rules"][0]
+    # Direct parser handles IPv6 rules and flags
+    parsed_v6 = parse_nft_json_table(
+        "filter",
+        {
+            "nftables": [
+                {"chain": {"table": "fw_filter", "name": "INPUT", "hook": "input", "policy": "drop"}},
+                {
+                    "rule": {
+                        "table": "fw_filter",
+                        "chain": "INPUT",
+                        "handle": 25,
+                        "comment": "allow-ssh6",
+                        "expr": [
+                            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}},
+                            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}}, "right": {"prefix": {"addr": "2001:db8::", "len": 32}}}},
+                            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                            {"accept": None},
+                        ],
+                    }
+                },
+            ]
+        },
+    )
+    rule = parsed_v6["chains"][0]["rules"][0]
     assert rule["in_interface"] == "eth0"
-    assert rule["source"] == "192.168.1.0/24"
-    assert rule["comment"] == "allow-ssh"
+    assert rule["source"] == "2001:db8::/32"
+    assert rule["comment"] == "allow-ssh6"
 
 
 def test_api_auth_and_endpoints_with_mocked_backend(tmp_path: Path):
@@ -169,25 +203,25 @@ def test_api_auth_and_endpoints_with_mocked_backend(tmp_path: Path):
     net.get_connections.return_value = {"available": True, "source": "conntrack", "entries": [], "total": 0}
     net.get_system_info.return_value = {"hostname": "test-fw", "os": "Fedora Linux 41", "kernel": "6.8", "arch": "x86_64", "ip_forward": True, "pid": 1}
 
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
     fw._run = MagicMock(  # type: ignore[method-assign]
-        side_effect=lambda args, stdin_text=None, timeout=10: subprocess.CompletedProcess(
+        side_effect=lambda args, stdin_text=None, timeout=15: subprocess.CompletedProcess(
             args=args,
             returncode=0,
             stdout=(
-                "iptables v1.8.10 (nf_tables)\n"
+                "nftables v1.0.9 (Old Doc Yak #3)\n"
                 if "--version" in args
-                else SAMPLE_FILTER_S
-                if "-S" in args
-                else "*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n"
-                if args[0] == "iptables-save"
-                else SAMPLE_FILTER_L_WITH_OPT
+                else json.dumps(SAMPLE_NFT_FILTER_JSON)
+                if "-j" in args
+                else SAMPLE_NFT_TEXT_TABLE
+                if "list" in args
+                else ""
             ),
             stderr="",
         )
     )
 
-    app = create_app(settings=cfg, iptables_manager=fw, network_manager=net)
+    app = create_app(settings=cfg, nftables_manager=fw, network_manager=net)
     client = TestClient(app)
 
     # Unauthenticated access rejected
@@ -267,7 +301,7 @@ def test_zones_autodetect_render_and_dual_wan_failover(tmp_path: Path):
         {"dst": "default", "gateway": "192.168.122.1", "dev": "ens3", "protocol": "dhcp", "scope": "", "prefsrc": "", "metric": 100},
         {"dst": "default", "gateway": "192.168.123.1", "dev": "ens4", "protocol": "dhcp", "scope": "", "prefsrc": "", "metric": 200},
     ]
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
     zm = ZonesManager(cfg, net, fw)
 
     # 1. Auto-detect maps 4 NICs in order: ens3=WAN1, ens4=WAN2, ens5=LAN, ens6=LAN_BACKUP
@@ -348,7 +382,7 @@ def test_vlan_validation_render_and_isolation_rules(tmp_path: Path):
         {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
         {
@@ -376,17 +410,18 @@ def test_vlan_validation_render_and_isolation_rules(tmp_path: Path):
     assert "vlan-raw-device ens5" in rendered
     assert "address 10.10.30.1/24" in rendered
 
-    # Verify sync_firewall_rules emits isolation DROP + ESTABLISHED + WAN1 ACCEPT
+    # Verify sync_firewall_rules emits atomic nftables isolation drop + established + WAN1 accept
     vm.save_vlans(vlans)
-    executed: list[list[str]] = []
-    fw.list_table = MagicMock(return_value={"table": "filter", "chains": []})  # type: ignore[method-assign]
+    executed: list[str] = []
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [], "sets": []})  # type: ignore[method-assign]
     fw._get_rule_specs = MagicMock(return_value={"FORWARD": []})  # type: ignore[method-assign]
-    fw._exec_iptables = MagicMock(side_effect=lambda tbl, args: executed.append(args) or "")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock(side_effect=lambda lines: executed.extend(lines))  # type: ignore[method-assign]
 
     cmds = vm.sync_firewall_rules(actor="admin")
     assert len(cmds) == 3
-    assert any("-i" in c and "ens5.30" in c and "-o" in c and "ens5" in c and "DROP" in c for c in executed)
-    assert any("-i" in c and "ens5.30" in c and "-o" in c and "ens3" in c and "ACCEPT" in c for c in executed)
+    assert any('iifname "ens5.30"' in c and 'oifname "ens5"' in c and "drop" in c for c in executed)
+    assert any('iifname "ens5.30"' in c and 'oifname "ens3"' in c and "accept" in c for c in executed)
 
 
 def test_vlan_api_endpoints_crud(tmp_path: Path):
@@ -403,9 +438,9 @@ def test_vlan_api_endpoints_crud(tmp_path: Path):
         {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
     fw._run = MagicMock(  # type: ignore[method-assign]
-        return_value=subprocess.CompletedProcess(args=["iptables"], returncode=0, stdout="", stderr="")
+        return_value=subprocess.CompletedProcess(args=["nft"], returncode=0, stdout='{"nftables":[]}', stderr="")
     )
     zm = ZonesManager(cfg, net, fw)
     vm = VlanManager(cfg, net, fw, zm)
@@ -415,7 +450,7 @@ def test_vlan_api_endpoints_crud(tmp_path: Path):
     vm._write_debian_vlans_file = MagicMock(return_value=["ok"])  # type: ignore[method-assign]
     vm._ensure_8021q_module = MagicMock()  # type: ignore[method-assign]
 
-    app = create_app(settings=cfg, iptables_manager=fw, network_manager=net, zones_manager=zm, vlan_manager=vm)
+    app = create_app(settings=cfg, nftables_manager=fw, network_manager=net, zones_manager=zm, vlan_manager=vm)
     client = TestClient(app)
     client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
 
@@ -470,9 +505,12 @@ def test_dhcp_config_rendering_and_host_monitoring(tmp_path: Path):
         {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
-    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]})  # type: ignore[method-assign]
-    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw = NftablesManager(cfg, net)
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.apply_nft_script = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}], "sets": []})  # type: ignore[method-assign]
+    fw.list_chain_json = MagicMock(return_value={"nftables": []})  # type: ignore[method-assign]
 
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
@@ -506,7 +544,7 @@ def test_dhcp_config_rendering_and_host_monitoring(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -590,9 +628,12 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
         {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
-    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]})  # type: ignore[method-assign]
-    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw = NftablesManager(cfg, net)
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.apply_nft_script = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}], "sets": []})  # type: ignore[method-assign]
+    fw.list_chain_json = MagicMock(return_value={"nftables": []})  # type: ignore[method-assign]
 
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
@@ -628,7 +669,7 @@ def test_proxy_auth_groups_categories_and_logs(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -763,49 +804,61 @@ def test_host_traffic_accounting_and_ranking(tmp_path: Path):
         {"name": "ens5", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
+    fw.zero_counters = MagicMock()  # type: ignore[method-assign]
     fw.list_table = MagicMock(
-        return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}]}
+        return_value={"table": "mangle", "chains": [{"name": "PREROUTING", "rules": []}, {"name": "POSTROUTING", "rules": []}], "sets": []}
     )  # type: ignore[method-assign]
 
-    # Simulate kernel mangle accounting counters evolving between two samples
+    # Simulate kernel inet fw_mangle accounting counters evolving between two samples
     sample_step = {"n": 0}
 
-    def fake_exec(table: str, args: list[str]) -> str:
-        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_UP"]:
-            if sample_step["n"] == 0:
-                return (
-                    "Chain FW_ACCT_UP (1 references)\n"
-                    "    pkts      bytes target     prot opt in     out     source               destination\n"
-                    "     100    1000000 RETURN     0    --  *      *       10.10.20.105         0.0.0.0/0            /* fw-acct-up-10.10.20.105 */\n"
-                    "      50     200000 RETURN     0    --  *      *       10.10.20.50          0.0.0.0/0            /* fw-acct-up-10.10.20.50 */\n"
-                )
-            return (
-                "Chain FW_ACCT_UP (1 references)\n"
-                "    pkts      bytes target     prot opt in     out     source               destination\n"
-                "     150    1500000 RETURN     0    --  *      *       10.10.20.105         0.0.0.0/0            /* fw-acct-up-10.10.20.105 */\n"
-                "      50     200000 RETURN     0    --  *      *       10.10.20.50          0.0.0.0/0            /* fw-acct-up-10.10.20.50 */\n"
-            )
-        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_DOWN"]:
-            if sample_step["n"] == 0:
-                return (
-                    "Chain FW_ACCT_DOWN (1 references)\n"
-                    "    pkts      bytes target     prot opt in     out     source               destination\n"
-                    "     500    8000000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.105         /* fw-acct-down-10.10.20.105 */\n"
-                    "     100    1800000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.50          /* fw-acct-down-10.10.20.50 */\n"
-                )
-            return (
-                "Chain FW_ACCT_DOWN (1 references)\n"
-                "    pkts      bytes target     prot opt in     out     source               destination\n"
-                "     900   10000000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.105         /* fw-acct-down-10.10.20.105 */\n"
-                "     100    1800000 RETURN     0    --  *      *       0.0.0.0/0            10.10.20.50          /* fw-acct-down-10.10.20.50 */\n"
-            )
-        if table == "mangle" and args[:1] == ["-Z"]:
-            sample_step["n"] = -1
-            return ""
-        return ""
+    def _acct_json(rows: list[tuple[str, str, int, int, str]]) -> dict:
+        nft_objs = []
+        for field, ip, pkts, bts, cmt in rows:
+            nft_objs.append({
+                "rule": {
+                    "table": "fw_mangle",
+                    "comment": cmt,
+                    "expr": [
+                        {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": field}}, "right": ip}},
+                        {"counter": {"packets": pkts, "bytes": bts}},
+                        {"return": None},
+                    ],
+                }
+            })
+        return {"nftables": nft_objs}
 
-    fw._exec_iptables = fake_exec  # type: ignore[method-assign]
+    def fake_chain_json(table: str, chain: str) -> dict:
+        if table == "mangle" and chain == "FW_ACCT_UP":
+            if sample_step["n"] == 0:
+                return _acct_json([
+                    ("saddr", "10.10.20.105", 100, 1000000, "fw-acct-up-10.10.20.105"),
+                    ("saddr", "10.10.20.50", 50, 200000, "fw-acct-up-10.10.20.50"),
+                ])
+            if sample_step["n"] == 1:
+                return _acct_json([
+                    ("saddr", "10.10.20.105", 150, 1500000, "fw-acct-up-10.10.20.105"),
+                    ("saddr", "10.10.20.50", 50, 200000, "fw-acct-up-10.10.20.50"),
+                ])
+            return {"nftables": []}
+        if table == "mangle" and chain == "FW_ACCT_DOWN":
+            if sample_step["n"] == 0:
+                return _acct_json([
+                    ("daddr", "10.10.20.105", 500, 8000000, "fw-acct-down-10.10.20.105"),
+                    ("daddr", "10.10.20.50", 100, 1800000, "fw-acct-down-10.10.20.50"),
+                ])
+            if sample_step["n"] == 1:
+                return _acct_json([
+                    ("daddr", "10.10.20.105", 900, 10000000, "fw-acct-down-10.10.20.105"),
+                    ("daddr", "10.10.20.50", 100, 1800000, "fw-acct-down-10.10.20.50"),
+                ])
+            return {"nftables": []}
+        return {"nftables": []}
+
+    fw.list_chain_json = fake_chain_json  # type: ignore[method-assign]
 
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
@@ -830,7 +883,7 @@ def test_host_traffic_accounting_and_ranking(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -867,14 +920,7 @@ def test_host_traffic_accounting_and_ranking(tmp_path: Path):
     assert hosts2["10.10.20.105"]["tx_bps"] > 100_000
 
     # Reset counters clears totals cleanly
-    def zero_exec(table: str, args: list[str]) -> str:
-        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_UP"]:
-            return "Chain FW_ACCT_UP (1 references)\npkts bytes target prot opt in out source destination\n"
-        if table == "mangle" and args[:2] == ["-L", "FW_ACCT_DOWN"]:
-            return "Chain FW_ACCT_DOWN (1 references)\npkts bytes target prot opt in out source destination\n"
-        return ""
-
-    fw._exec_iptables = zero_exec  # type: ignore[method-assign]
+    sample_step["n"] = -1
     r_reset = client.post("/api/hosts/traffic/reset")
     assert r_reset.status_code == 200
     assert r_reset.json()["summary"]["total_bytes"] == 0
@@ -894,7 +940,7 @@ def test_prtg_interface_traffic_dashboard(tmp_path: Path):
         {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "52:54:00:00:00:06", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
         {
@@ -946,7 +992,7 @@ def test_prtg_interface_traffic_dashboard(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -995,11 +1041,13 @@ def test_access_control_mac_portal_and_dns_filter(tmp_path: Path):
         {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.apply_nft_script = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
     fw.list_table = MagicMock(
-        return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}, {"name": "PREROUTING", "rules": []}]}
+        return_value={"table": "filter", "chains": [{"name": "INPUT", "rules": []}, {"name": "FORWARD", "rules": []}, {"name": "PREROUTING", "rules": []}], "sets": []}
     )  # type: ignore[method-assign]
-    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
 
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
@@ -1026,7 +1074,7 @@ def test_access_control_mac_portal_and_dns_filter(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -1140,7 +1188,10 @@ def test_transparent_sni_per_user_and_group(tmp_path: Path):
         {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
     ]
     net.get_routes.return_value = []
-    fw = IptablesManager(cfg, net)
+    fw = NftablesManager(cfg, net)
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.apply_nft_script = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
     fw.list_table = MagicMock(
         return_value={
             "table": "filter",
@@ -1149,9 +1200,9 @@ def test_transparent_sni_per_user_and_group(tmp_path: Path):
                 {"name": "FORWARD", "rules": []},
                 {"name": "PREROUTING", "rules": []},
             ],
+            "sets": [],
         }
     )  # type: ignore[method-assign]
-    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
 
     zm = ZonesManager(cfg, net, fw)
     zm.save_config(
@@ -1199,7 +1250,7 @@ def test_transparent_sni_per_user_and_group(tmp_path: Path):
 
     app = create_app(
         settings=cfg,
-        iptables_manager=fw,
+        nftables_manager=fw,
         network_manager=net,
         zones_manager=zm,
         vlan_manager=vm,
@@ -1333,13 +1384,17 @@ def _make_v3_client(tmp_path: Path):
         {"dst": "default", "dev": "eth1", "gateway": "198.51.100.1"},
     ]
 
-    fw = IptablesManager(settings, net)
-    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
-    fw.list_table = MagicMock(return_value={"table": "filter", "chains": []})  # type: ignore[method-assign]
-    fw.export_rules = MagicMock(return_value="*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n")  # type: ignore[method-assign]
+    fw = NftablesManager(settings, net)
+    fw.get_version = MagicMock(return_value="nftables v1.0.9")  # type: ignore[method-assign]
+    fw.ensure_base_tables = MagicMock()  # type: ignore[method-assign]
+    fw.apply_nft_script = MagicMock(return_value="")  # type: ignore[method-assign]
+    fw.exec_rule_batch = MagicMock()  # type: ignore[method-assign]
+    fw.list_table = MagicMock(return_value={"table": "filter", "chains": [], "sets": []})  # type: ignore[method-assign]
+    fw.list_chain_json = MagicMock(return_value={"nftables": []})  # type: ignore[method-assign]
+    fw.export_rules = MagicMock(return_value=SAMPLE_NFT_TEXT_TABLE)  # type: ignore[method-assign]
     fw.restore_raw = MagicMock(return_value={"restored": True, "rollback": None})  # type: ignore[method-assign]
 
-    app = create_app(settings=settings, iptables_manager=fw, network_manager=net)
+    app = create_app(settings=settings, nftables_manager=fw, network_manager=net)
     return TestClient(app), app, settings, fw
 
 
@@ -1432,7 +1487,7 @@ def test_v3_ips_feeds_parser_bans_and_plan(tmp_path: Path):
     assert client.delete("/api/ips/bans/203.0.113.55", headers=headers).status_code == 200
 
     plan = app.state.ips.build_iptables_plan(app.state.ips.load_config())
-    flat = " ".join(" ".join(c) for c in plan)
+    flat = " ".join(plan)
     assert "FW_IPS_IN" in flat and "FW_IPS_FWD" in flat
     assert "fw-ips-synflood" in flat and "fw-ips-scan-xmas" in flat
 
@@ -1592,7 +1647,7 @@ def test_v3_system_monitor_diag_and_full_backup(tmp_path: Path):
 
     # Full backup export redacts secrets by default & ignores disallowed filenames on import
     bundle = client.get("/api/backup/export-full", headers=headers).json()
-    assert bundle["schema"] == "fw-backup/v7"
+    assert bundle["schema"] == "fw-backup/v8"
     assert bundle["configs"]["alerts.json"]["telegram_bot_token"] is None
 
     bundle["configs"]["../evil.json"] = {"hack": True}
@@ -1931,15 +1986,14 @@ def test_v51_packages_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyP
     from app.packages_manager import parse_dpkg_query_output
 
     sample_dpkg = "\n".join([
-        "iptables\tii \t1.8.11-2",
-        "ipset\tii \t7.22-1",
+        "nftables\tii \t1.0.9-1",
         "dnsutils\tii \t1:9.20.30",
         "ethtool\tiU \t1:6.11-1",
         "librte-eal25\tiU \t24.11.8",
         "dnsmasq\trc \t2.91-1",
     ])
     parsed = parse_dpkg_query_output(sample_dpkg)
-    assert parsed["iptables"]["state"] == "installed"
+    assert parsed["nftables"]["state"] == "installed"
     assert parsed["dnsutils"]["state"] == "installed"
     assert parsed["ethtool"]["state"] == "broken"
     assert parsed["librte-eal25"]["state"] == "broken"
@@ -1963,8 +2017,9 @@ def test_v51_packages_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyP
     by_name = {p["name"]: p for p in body["packages"]}
     assert "snort" not in by_name and "fwsnort" not in by_name
     assert "ethtool" in by_name
-    assert by_name["iptables"]["state"] == "installed"
-    assert by_name["iptables"]["can_remove"] is False
+    assert by_name["nftables"]["state"] == "installed"
+    assert by_name["nftables"]["can_remove"] is False
+    assert "iptables" not in by_name and "ipset" not in by_name
     assert by_name["bind9-dnsutils"]["state"] == "installed"
     assert by_name["bind9-dnsutils"]["matched_package"] == "dnsutils"
     assert by_name["ethtool"]["state"] == "broken"
@@ -1977,7 +2032,7 @@ def test_v51_packages_parser_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert client.post("/api/packages/netcat-openbsd;id/install", headers=headers).status_code == 400
     assert client.post("/api/packages/snort/install", headers=headers).status_code == 400
     # Essential package cannot be removed
-    assert client.post("/api/packages/iptables/remove", headers=headers).status_code == 400
+    assert client.post("/api/packages/nftables/remove", headers=headers).status_code == 400
     # SSE4.2 guard blocks Suricata on CPUs lacking SSE4.2
     assert client.post("/api/packages/suricata/install", headers=headers).status_code == 400
     # Job endpoint always returns clean status
@@ -2169,20 +2224,95 @@ def test_v7_ngfw_4layers_api_and_parsers(tmp_path: Path):
     # Central de Pacotes lists all 30 packages including NGFW & SIEM
     pkgs = client.get("/api/packages", headers=headers).json()["packages"]
     names = {p["name"] for p in pkgs}
-    assert len(pkgs) == 30
-    assert {"crowdsec", "crowdsec-firewall-bouncer-iptables", "zeek-lts", "wazuh-agent"}.issubset(names)
+    assert len(pkgs) == 29
+    assert {"nftables", "crowdsec", "crowdsec-firewall-bouncer-nftables", "zeek-lts", "wazuh-agent"}.issubset(names)
 
 
+# ============================================================
+# v8.0 Phase 1 Tests: Native nftables (inet, O(1) sets, atomic export)
+# ============================================================
 
 
+def test_v8_phase1_nftables_sets_inet_and_atomic_export(tmp_path: Path):
+    from app.nftables_manager import render_base_tables_nft
 
+    # 1. Base skeleton creates unified inet tables and safe O(1) set flags
+    skeleton = render_base_tables_nft()
+    assert "table inet fw_filter" in skeleton
+    assert "table inet fw_nat" in skeleton
+    assert "table inet fw_mangle" in skeleton
+    assert "set ips_whitelist" in skeleton
+    assert "set ips_banlist" in skeleton
+    assert "set crowdsec_ban_v4" in skeleton
+    assert "set crowdsec_ban_v6" in skeleton
+    assert "set quarantine_v4" in skeleton
+    assert "set net_objects_v4" in skeleton
+    assert "set fw_syn_in" in skeleton
+    # Verify auto-merge is NEVER combined with flags interval, timeout
+    for block in skeleton.split("set "):
+        if "flags interval, timeout" in block:
+            assert "auto-merge" not in block.split("}")[0]
 
+    # 2. IPv6 DNAT / SNAT & rule compilation
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-v8"
+    net.get_interfaces.return_value = []
+    net.get_routes.return_value = []
+    fw = NftablesManager(cfg, net)
 
+    dnat6 = RuleCreate(
+        table="nat",
+        chain="PREROUTING",
+        protocol="tcp",
+        dport="443",
+        target="DNAT",
+        to_destination="[2001:db8::10]:8443",
+    )
+    assert "dnat ip6 to [2001:db8::10]:8443" in fw.build_nft_rule_expr(dnat6)
 
+    # 3. Atomic export replaces only FW tables (preserves CrowdSec/external tables)
+    fw._exec_nft = MagicMock(return_value=SAMPLE_NFT_TEXT_TABLE)  # type: ignore[method-assign]
+    exported = fw.export_rules()
+    assert "flush ruleset" not in exported
+    assert "add table inet fw_filter" in exported
+    assert "delete table inet fw_filter" in exported
+    assert "add table inet fw_nat" in exported
+    assert "delete table inet fw_nat" in exported
 
+    # 4. API endpoints for O(1) nftables sets CRUD
+    client, app, settings, real_fw = _make_v3_client(tmp_path)
+    applied_scripts: list[str] = []
+    real_fw.apply_nft_script = MagicMock(side_effect=lambda s, dry_run=False, timeout=20: applied_scripts.append(s) or "")  # type: ignore[method-assign]
+    real_fw.list_table = MagicMock(return_value=parse_nft_json_table("filter", SAMPLE_NFT_FILTER_JSON))  # type: ignore[method-assign]
 
+    token = client.post("/api/auth/login", json={"username": "admin", "password": settings.admin_password}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
 
+    r_sets = client.get("/api/firewall/sets?table=filter", headers=headers)
+    assert r_sets.status_code == 200
+    assert r_sets.json()["backend"] == "nftables"
+    assert r_sets.json()["sets"][0]["name"] == "ips_whitelist"
 
+    r_add = client.post(
+        "/api/firewall/sets/quarantine_v4/elements",
+        json={"element": "10.10.20.99", "timeout": "30m"},
+        headers=headers,
+    )
+    assert r_add.status_code == 201
+    assert any("10.10.20.99 timeout 30m" in s for s in applied_scripts)
 
+    r_bad = client.post(
+        "/api/firewall/sets/nonexistent_set/elements",
+        json={"element": "10.10.20.99"},
+        headers=headers,
+    )
+    assert r_bad.status_code == 400
 
+    r_del = client.delete("/api/firewall/sets/quarantine_v4/elements?element=10.10.20.99", headers=headers)
+    assert r_del.status_code == 200
+    assert any("delete element inet fw_filter quarantine_v4 { 10.10.20.99 }" in s for s in applied_scripts)
 
+    # 5. CrowdSec status targets nftables bouncer package
+    cs_st = app.state.crowdsec.get_status()
+    assert cs_st["system"]["bouncer_package"] == "crowdsec-firewall-bouncer-nftables"

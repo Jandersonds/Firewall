@@ -1,5 +1,5 @@
 [Unit]
-Description=FW — Servidor Web IPTables
+Description=FW v8.0 — NGFW Enterprise (nftables)
 After=network-online.target
 Wants=network-online.target
 

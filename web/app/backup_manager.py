@@ -1,4 +1,4 @@
-"""Full appliance configuration backup & restore (all JSON configs + iptables rules.v4)."""
+"""Full appliance configuration backup & restore (all JSON configs + atomic nftables rules.nft)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NftablesError, NftablesManager
 
-BACKUP_SCHEMA = "fw-backup/v7"
+BACKUP_SCHEMA = "fw-backup/v8"
 BACKUP_HISTORY_RE = __import__("re").compile(r"^[A-Za-z0-9._\-]{1,72}\.json$")
 MAX_ROLLING_BACKUPS = 20
 
@@ -53,7 +53,7 @@ def _redact_secrets(filename: str, data: Any) -> Any:
 
 
 class BackupManager:
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self.backups_dir = settings.data_dir / "backups"
@@ -71,24 +71,25 @@ class BackupManager:
             except (OSError, json.JSONDecodeError):
                 continue
 
-        rules_v4 = ""
+        rules_nft = ""
         try:
-            rules_v4 = self.firewall.export_rules()
-        except IptablesError:
+            rules_nft = self.firewall.export_rules()
+        except NftablesError:
             if self.settings.rules_file.exists():
-                rules_v4 = self.settings.rules_file.read_text(encoding="utf-8", errors="ignore")
+                rules_nft = self.settings.rules_file.read_text(encoding="utf-8", errors="ignore")
 
         bundle = {
             "schema": BACKUP_SCHEMA,
             "exported_at": datetime.now(timezone.utc).isoformat(),
             "include_secrets": bool(include_secrets),
             "configs": configs,
-            "rules_v4": rules_v4,
+            "rules_nft": rules_nft,
+            "rules_v4": rules_nft,  # backward compat field
         }
         self.firewall.log_audit(
             actor,
             "full_backup_export",
-            f"Exportação completa ({len(configs)} módulos, segredos={'sim' if include_secrets else 'não'})",
+            f"Exportação completa ({len(configs)} módulos, nftables, segredos={'sim' if include_secrets else 'não'})",
         )
         return bundle
 
@@ -115,7 +116,7 @@ class BackupManager:
             snap_name = f"pre-restore-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
             self.firewall.create_snapshot(snap_name, actor=actor)
             pre_snapshot = snap_name
-        except IptablesError:
+        except NftablesError:
             pass
 
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -147,16 +148,16 @@ class BackupManager:
 
         fw_applied = False
         rollback = None
-        rules_v4 = bundle.get("rules_v4")
-        if apply_firewall and isinstance(rules_v4, str) and rules_v4.strip():
-            res = self.firewall.restore_raw(content=rules_v4, dry_run=False, safe_mode=safe_mode, actor=actor)
+        rules_nft = bundle.get("rules_nft") or bundle.get("rules_v4")
+        if apply_firewall and isinstance(rules_nft, str) and rules_nft.strip():
+            res = self.firewall.restore_raw(content=rules_nft, dry_run=False, safe_mode=safe_mode, actor=actor)
             fw_applied = True
             rollback = res.get("rollback")
 
         self.firewall.log_audit(
             actor,
             "full_backup_import",
-            f"Restaurados {len(restored_files)} módulos (regras aplicadas={'sim' if fw_applied else 'não'})",
+            f"Restaurados {len(restored_files)} módulos (regras nftables aplicadas={'sim' if fw_applied else 'não'})",
         )
         return {
             "restored_files": restored_files,

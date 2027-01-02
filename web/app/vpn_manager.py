@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _ip_family_keyword, _nft_quote
 from .models import VpnPeerCreate, VpnSettingsUpdate
 
 _P = 2**255 - 19
@@ -113,7 +113,7 @@ class VpnManager:
     def __init__(
         self,
         settings: Settings,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones_manager: Optional[Any] = None,
     ):
         self.settings = settings
@@ -254,29 +254,26 @@ class VpnManager:
 
     def _remove_wg_firewall_rules(self) -> None:
         for table in ("filter", "nat"):
-            try:
-                data = self.firewall.list_table(table)
-                for c in data["chains"]:
-                    nums = [r["num"] for r in c["rules"] if (r.get("comment") or "").startswith("fw-wg-")]
-                    for num in sorted(nums, reverse=True):
-                        self.firewall._exec_iptables(table, ["-D", c["name"], str(num)])
-            except IptablesError:
-                pass
+            self.firewall.delete_rules_by_comment_prefix(table, "fw-wg-")
 
     def _sync_wg_firewall_rules(self, cfg: dict[str, Any]) -> list[str]:
         executed: list[str] = []
+        self.firewall.ensure_base_tables()
         self._remove_wg_firewall_rules()
         if not cfg.get("enabled"):
             return executed
 
         wg_if = cfg.get("interface", "wg0")
-        port = str(int(cfg.get("listen_port", 51820)))
-        vpn_cidr = str(ipaddress.IPv4Interface(cfg["address_cidr"]).network)
+        port = int(cfg.get("listen_port", 51820))
+        vpn_cidr = str(ipaddress.ip_interface(cfg["address_cidr"]).network)
+        fam = _ip_family_keyword(vpn_cidr)
+        tf = TABLE_MAP["filter"]
+        tn = TABLE_MAP["nat"]
 
-        rules: list[tuple[str, list[str]]] = [
-            ("filter", ["-I", "INPUT", "1", "-p", "udp", "--dport", port, "-m", "comment", "--comment", "fw-wg-port", "-j", "ACCEPT"]),
-            ("filter", ["-I", "FORWARD", "1", "-i", wg_if, "-m", "comment", "--comment", "fw-wg-fwd-in", "-j", "ACCEPT"]),
-            ("filter", ["-I", "FORWARD", "1", "-o", wg_if, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-m", "comment", "--comment", "fw-wg-fwd-out", "-j", "ACCEPT"]),
+        cmds: list[str] = [
+            f'insert rule {NFT_FAMILY} {tf} INPUT udp dport {port} counter accept comment "fw-wg-port"',
+            f'insert rule {NFT_FAMILY} {tf} FORWARD oifname {_nft_quote(wg_if)} ct state established,related counter accept comment "fw-wg-fwd-out"',
+            f'insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(wg_if)} counter accept comment "fw-wg-fwd-in"',
         ]
         wan_ifaces: list[str] = []
         if self.zones:
@@ -286,14 +283,13 @@ class VpnManager:
             except Exception:
                 pass
         for w in wan_ifaces:
-            rules.append(("nat", ["-A", "POSTROUTING", "-s", vpn_cidr, "-o", w, "-m", "comment", "--comment", f"fw-wg-nat-{w}", "-j", "MASQUERADE"]))
+            cmds.append(f"add rule {NFT_FAMILY} {tn} POSTROUTING {fam} saddr {vpn_cidr} oifname {_nft_quote(w)} counter masquerade comment {_nft_quote(f'fw-wg-nat-{w}')}")
 
-        for table, args in rules:
-            try:
-                self.firewall._exec_iptables(table, args)
-                executed.append(f"iptables -t {table} {' '.join(args)}")
-            except IptablesError:
-                pass
+        try:
+            self.firewall.exec_rule_batch(cmds)
+            executed = [f"nft {c}" for c in cmds]
+        except NftablesError:
+            pass
         return executed
 
     def _apply_service(self, cfg: dict[str, Any]) -> list[str]:

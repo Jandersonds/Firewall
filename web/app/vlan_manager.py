@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _ip_family_keyword, _nft_quote
 from .models import VlanCreate
 from .network_manager import NetworkManager
 from .zones_manager import DEBIAN_INTERFACES_FILE, ZonesManager
@@ -36,7 +36,7 @@ class VlanManager:
         self,
         settings: Settings,
         network: NetworkManager,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones: ZonesManager,
     ):
         self.settings = settings
@@ -235,18 +235,7 @@ class VlanManager:
     # --- Firewall rules sync for VLANs ---
 
     def _remove_vlan_managed_rules(self) -> None:
-        data = self.firewall.list_table("filter")
-        for chain in data["chains"]:
-            matching = [
-                r["num"]
-                for r in chain["rules"]
-                if (r.get("comment") or "").startswith("fw-vlan-")
-            ]
-            for num in sorted(matching, reverse=True):
-                try:
-                    self.firewall._exec_iptables("filter", ["-D", chain["name"], str(num)])
-                except IptablesError:
-                    pass
+        self.firewall.delete_rules_by_comment_prefix("filter", "fw-vlan-")
 
     def sync_firewall_rules(self, actor: str = "system") -> list[str]:
         with self._lock:
@@ -262,61 +251,30 @@ class VlanManager:
             all_vlan_ifaces = [v["ifname"] for v in vlans]
             all_internal = list(dict.fromkeys([*internal_ifaces, *all_vlan_ifaces]))
 
+            self.firewall.ensure_base_tables()
             self._remove_vlan_managed_rules()
             executed: list[str] = []
 
             if not vlans:
                 return executed
 
-            # 1. Isolation rules FIRST (inserted at top or appended in deterministic order)
-            # We insert isolation DROP rules right after ESTABLISHED if present, or at position 1.
-            # Appending ESTABLISHED + DROP isolation + ACCEPT internet in clean order:
+            tf = TABLE_MAP["filter"]
+            cmds: list[str] = []
+
+            # 1. Isolation drops inserted at top
             for v in vlans:
                 if not v.get("isolate_internal"):
                     continue
                 vif = v["ifname"]
                 vid = v["vlan_id"]
-                others = [iface for iface in all_internal if iface != vif]
-                for other in others:
-                    # Block new/forwarded traffic from isolated VLAN to other internal zones
-                    drop_out = [
-                        "-I",
-                        "FORWARD",
-                        "1",
-                        "-i",
-                        vif,
-                        "-o",
-                        other,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-vlan-{vid}-iso-{other}",
-                        "-j",
-                        "DROP",
-                    ]
-                    self.firewall._exec_iptables("filter", drop_out)
-                    executed.append(f"iptables -t filter {' '.join(drop_out)}")
+                for other in [iface for iface in all_internal if iface != vif]:
+                    tag = f"fw-vlan-{vid}-iso-{other}"
+                    cmds.append(f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(vif)} oifname {_nft_quote(other)} counter drop comment {_nft_quote(tag)}")
 
-            # Ensure ESTABLISHED,RELATED sits above isolation drops so replies work properly
+            # Ensure ESTABLISHED,RELATED sits above isolation drops
             existing_fwd = self.firewall._get_rule_specs("filter").get("FORWARD", [])
-            if not any("ESTABLISHED" in s and "-j ACCEPT" in s for s in existing_fwd):
-                est = [
-                    "-I",
-                    "FORWARD",
-                    "1",
-                    "-m",
-                    "conntrack",
-                    "--ctstate",
-                    "ESTABLISHED,RELATED",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    "fw-vlan-established",
-                    "-j",
-                    "ACCEPT",
-                ]
-                self.firewall._exec_iptables("filter", est)
-                executed.append(f"iptables -t filter {' '.join(est)}")
+            if not any("established" in s.lower() and "accept" in s.lower() for s in existing_fwd):
+                cmds.append(f'insert rule {NFT_FAMILY} {tf} FORWARD ct state established,related counter accept comment "fw-vlan-established"')
 
             # 2. Outbound internet rules (VLAN -> WAN1 / WAN2)
             for v in vlans:
@@ -327,31 +285,21 @@ class VlanManager:
                 cidr = None
                 if v.get("address"):
                     try:
-                        cidr = str(ipaddress.IPv4Interface(v["address"]).network)
+                        cidr = str(ipaddress.ip_interface(v["address"]).network)
                     except ValueError:
                         cidr = None
                 for wan_if in wan_ifaces:
-                    fwd = ["-A", "FORWARD", "-i", vif, "-o", wan_if]
-                    if cidr:
-                        fwd.extend(["-s", cidr])
-                    fwd.extend(
-                        [
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"fw-vlan-{vid}-inet-{wan_if}",
-                            "-j",
-                            "ACCEPT",
-                        ]
-                    )
-                    self.firewall._exec_iptables("filter", fwd)
-                    executed.append(f"iptables -t filter {' '.join(fwd)}")
+                    src_clause = f"{_ip_family_keyword(cidr)} saddr {cidr} " if cidr else ""
+                    tag = f"fw-vlan-{vid}-inet-{wan_if}"
+                    cmds.append(f"add rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(vif)} oifname {_nft_quote(wan_if)} {src_clause}counter accept comment {_nft_quote(tag)}")
 
-            if executed:
+            if cmds:
+                self.firewall.exec_rule_batch(cmds)
+                executed = [f"nft {c}" for c in cmds]
                 self.firewall.log_audit(
                     actor,
                     "sync_vlan_rules",
-                    f"{len(executed)} regras sincronizadas para {len(vlans)} VLAN(s)",
+                    f"{len(executed)} regras nftables sincronizadas para {len(vlans)} VLAN(s)",
                     table="filter",
                 )
             return executed

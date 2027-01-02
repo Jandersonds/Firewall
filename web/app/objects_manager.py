@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import Settings
-from .iptables_manager import IptablesManager
 from .models import NetworkObjectCreate
+from .nftables_manager import NftablesError, NftablesManager
 
 DEFAULT_OBJECTS: list[dict[str, Any]] = [
     {
@@ -61,11 +61,24 @@ class ObjectsError(RuntimeError):
 
 
 class ObjectsManager:
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self.config_file = settings.data_dir / "objects.json"
         self._lock = threading.RLock()
+
+    def _sync_nft_objects_set(self, items: list[dict[str, Any]]) -> None:
+        elems: list[str] = []
+        for item in items:
+            if item.get("obj_type") in ("host", "subnet", "group"):
+                for token in str(item.get("value") or "").split(","):
+                    t = token.strip()
+                    if t and ":" not in t:
+                        elems.append(t)
+        try:
+            self.firewall.sync_set_atomic("filter", "net_objects_v4", elems)
+        except NftablesError:
+            pass
 
     def load_objects(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -108,6 +121,7 @@ class ObjectsManager:
             updated = [x for x in items if x.get("id") != oid]
             updated.append(entry)
             self.save_objects(updated)
+            self._sync_nft_objects_set(updated)
             self.firewall.log_audit(actor, "object_upsert", f"Objeto '{entry['name']}' ({entry['obj_type']}: {entry['value']})")
             return {"object": entry, "objects": updated}
 
@@ -121,6 +135,7 @@ class ObjectsManager:
                 raise ObjectsError("Objetos padrão do sistema não podem ser excluídos.")
             remaining = [x for x in items if x.get("id") != obj_id]
             self.save_objects(remaining)
+            self._sync_nft_objects_set(remaining)
             self.firewall.log_audit(actor, "object_delete", f"Objeto '{target['name']}' removido")
             return {"deleted": obj_id, "objects": remaining}
 

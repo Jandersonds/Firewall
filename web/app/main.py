@@ -29,7 +29,7 @@ from .backup_manager import BackupError, BackupManager
 from .config import Settings, load_settings
 from .dhcp_manager import DhcpError, DhcpHostManager
 from .ips_manager import IpsError, IpsManager
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NftablesError, NftablesManager
 from .models import (
     AccessControlSettingsUpdate,
     AlertSettingsUpdate,
@@ -51,6 +51,7 @@ from .models import (
     LoginRequest,
     MasqueradeCreate,
     NetworkObjectCreate,
+    NftSetElementRequest,
     NgfwL7Update,
     PacketCaptureRequest,
     PasswordChangeRequest,
@@ -97,7 +98,8 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 def create_app(
     settings: Optional[Settings] = None,
-    iptables_manager: Optional[IptablesManager] = None,
+    iptables_manager: Optional[NftablesManager] = None,
+    nftables_manager: Optional[NftablesManager] = None,
     network_manager: Optional[NetworkManager] = None,
     zones_manager: Optional[ZonesManager] = None,
     vlan_manager: Optional[VlanManager] = None,
@@ -110,9 +112,10 @@ def create_app(
     vpn_manager: Optional[VpnManager] = None,
     system_monitor: Optional[SystemMonitor] = None,
 ) -> FastAPI:
+    injected_fw = nftables_manager or iptables_manager
     cfg = settings or load_settings()
     net = network_manager or NetworkManager(cfg)
-    fw = iptables_manager or IptablesManager(cfg, net)
+    fw = injected_fw or NftablesManager(cfg, net)
     zones = zones_manager or ZonesManager(cfg, net, fw)
     vlans = vlan_manager or VlanManager(cfg, net, fw, zones)
     dhcp = dhcp_manager or DhcpHostManager(cfg, net, fw, zones, vlans)
@@ -150,8 +153,8 @@ def create_app(
 
     app = FastAPI(
         title="FW",
-        version="7.0.0",
-        description="Appliance Next-Gen Firewall em 4 Camadas para Debian Linux (Suricata WAN, App-ID L7/DNSBL LAN, CrowdSec, Zeek Forense & SIEM Graylog/Wazuh).",
+        version="8.0.0",
+        description="Appliance NGFW Enterprise de Alta Performance (Fase 1: nftables inet atômico IPv4/IPv6 + sets O(1), Suricata 7, L7/DNSBL, CrowdSec, Zeek & SIEM).",
     )
 
     app.state.settings = cfg
@@ -185,7 +188,7 @@ def create_app(
         pass
 
     # Start lightweight background telemetry & portal expiry watchers (production instances)
-    if dhcp_manager is None and iptables_manager is None:
+    if dhcp_manager is None and injected_fw is None:
         try:
             dhcp.start_traffic_monitor(interval=5)
         except Exception:
@@ -195,7 +198,7 @@ def create_app(
             traffic.start()
         except Exception:
             pass
-    if access_control_manager is None and iptables_manager is None:
+    if access_control_manager is None and injected_fw is None:
         try:
             ac_cfg = access_control.load_config()
             if ac_cfg.get("enabled") or ac_cfg.get("dns_filter_enabled"):
@@ -203,14 +206,14 @@ def create_app(
             access_control.start_expiry_monitor(interval=30)
         except Exception:
             pass
-    if proxy_manager is None and iptables_manager is None:
+    if proxy_manager is None and injected_fw is None:
         try:
             p_cfg = proxy.load_config()
             if p_cfg.get("enabled") and p_cfg.get("transparent_mode"):
                 proxy.sync_transparent_identities()
         except Exception:
             pass
-    if ips_manager is None and iptables_manager is None:
+    if ips_manager is None and injected_fw is None:
         try:
             i_cfg = ips.load_config()
             if i_cfg.get("enabled"):
@@ -218,7 +221,7 @@ def create_app(
             ips.start_background_tasks()
         except Exception:
             pass
-    if system_monitor is None and iptables_manager is None:
+    if system_monitor is None and injected_fw is None:
         try:
             sys_mon.start()
         except Exception:
@@ -297,7 +300,7 @@ def create_app(
             res = access_control.portal_login(client_ip, body.username, body.password)
             login_throttle.record_success(throttle_key)
             return res
-        except (AccessControlError, IptablesError) as exc:
+        except (AccessControlError, NftablesError) as exc:
             locked, lock_secs = login_throttle.record_failure(throttle_key)
             if locked:
                 raise HTTPException(
@@ -458,7 +461,7 @@ def create_app(
                 "zones": zones.get_zones_status(),
                 "recent_audit": fw.get_audit_log(limit=12),
             }
-        except (IptablesError, NetworkError) as exc:
+        except (NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # --- Real-time WAN & NIC Telemetry Dashboard (PRTG-style) ---
@@ -506,7 +509,7 @@ def create_app(
     def apply_zones(body: ZonesApplyRequest, user: str = require_user):
         try:
             return zones.apply_zones(body, actor=user)
-        except (IptablesError, NetworkError) as exc:
+        except (NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/zones/failover/check")
@@ -532,14 +535,14 @@ def create_app(
     def create_vlan(body: VlanCreate, user: str = require_user):
         try:
             return vlans.create_vlan(body, actor=user)
-        except (VlanError, IptablesError, NetworkError) as exc:
+        except (VlanError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/vlans/{ifname}")
     def delete_vlan(ifname: str, user: str = require_user):
         try:
             return vlans.delete_vlan(ifname, actor=user)
-        except (VlanError, IptablesError, NetworkError) as exc:
+        except (VlanError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/vlans/sync-rules")
@@ -547,7 +550,7 @@ def create_app(
         try:
             cmds = vlans.sync_firewall_rules(actor=user)
             return {"commands": cmds, "count": len(cmds)}
-        except (VlanError, IptablesError, NetworkError) as exc:
+        except (VlanError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- DHCP Server (dnsmasq) & Local Host Monitoring ---
@@ -563,7 +566,7 @@ def create_app(
     def update_dhcp_pools(body: DhcpPoolsUpdateRequest, user: str = require_user):
         try:
             return dhcp.update_pools(body, actor=user)
-        except (DhcpError, IptablesError, NetworkError) as exc:
+        except (DhcpError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/dhcp/reservations", status_code=status.HTTP_201_CREATED)
@@ -598,7 +601,7 @@ def create_app(
     def reset_host_traffic(user: str = require_user):
         try:
             return dhcp.reset_host_traffic(actor=user)
-        except (DhcpError, IptablesError, NetworkError) as exc:
+        except (DhcpError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/hosts/{ip}/block")
@@ -610,14 +613,14 @@ def create_app(
         try:
             reason = body.reason if body else None
             return dhcp.block_host(ip, reason=reason, actor=user)
-        except (DhcpError, IptablesError) as exc:
+        except (DhcpError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/hosts/{ip}/block")
     def unblock_host(ip: str, user: str = require_user):
         try:
             return dhcp.unblock_host(ip, actor=user)
-        except (DhcpError, IptablesError) as exc:
+        except (DhcpError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Authenticated Proxy (Squid) & Web Filter ---
@@ -633,49 +636,49 @@ def create_app(
     def update_proxy_settings(body: ProxySettingsUpdate, user: str = require_user):
         try:
             return proxy.update_settings(body, actor=user)
-        except (ProxyError, IptablesError, NetworkError) as exc:
+        except (ProxyError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/proxy/categories")
     def upsert_proxy_category(body: ProxyCategoryUpdate, user: str = require_user):
         try:
             return proxy.upsert_category(body, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/proxy/categories/{cat_id}")
     def delete_proxy_category(cat_id: str, user: str = require_user):
         try:
             return proxy.delete_category(cat_id, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/proxy/groups")
     def upsert_proxy_group(body: ProxyGroupCreate, user: str = require_user):
         try:
             return proxy.upsert_group(body, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/proxy/groups/{name}")
     def delete_proxy_group(name: str, user: str = require_user):
         try:
             return proxy.delete_group(name, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/proxy/users", status_code=status.HTTP_201_CREATED)
     def upsert_proxy_user(body: ProxyUserCreate, user: str = require_user):
         try:
             return proxy.upsert_user(body, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/proxy/users/{username}")
     def delete_proxy_user(username: str, user: str = require_user):
         try:
             return proxy.delete_user(username, actor=user)
-        except (ProxyError, IptablesError) as exc:
+        except (ProxyError, NftablesError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/proxy/logs")
@@ -699,42 +702,42 @@ def create_app(
     def update_access_control_settings(body: AccessControlSettingsUpdate, user: str = require_user):
         try:
             return access_control.update_settings(body, actor=user)
-        except (AccessControlError, IptablesError, NetworkError) as exc:
+        except (AccessControlError, NftablesError, NetworkError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/access-control/macs", status_code=status.HTTP_201_CREATED)
     def upsert_allowed_mac(body: AllowedMacCreate, user: str = require_user):
         try:
             return access_control.upsert_allowed_mac(body, actor=user)
-        except (AccessControlError, IptablesError) as exc:
+        except (AccessControlError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/access-control/macs/{mac}")
     def delete_allowed_mac(mac: str, user: str = require_user):
         try:
             return access_control.delete_allowed_mac(mac, actor=user)
-        except (AccessControlError, IptablesError) as exc:
+        except (AccessControlError, NftablesError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.delete("/api/access-control/sessions/{ip}")
     def disconnect_portal_session(ip: str, user: str = require_user):
         try:
             return access_control.disconnect_session(ip, actor=user)
-        except (AccessControlError, IptablesError) as exc:
+        except (AccessControlError, NftablesError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/tables/{table}")
     def get_table(table: str, user: str = require_user):
         try:
             return fw.list_table(table)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/rules", status_code=status.HTTP_201_CREATED)
     def add_rule(body: RuleCreate, user: str = require_user):
         try:
             return fw.add_rule(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/rules/{table}/{chain}/{rule_num}")
@@ -747,14 +750,14 @@ def create_app(
     ):
         try:
             return fw.delete_rule(table, chain, rule_num, actor=user, safe_mode=safe_mode)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/rules/move")
     def move_rule(body: RuleMoveRequest, user: str = require_user):
         try:
             return fw.move_rule(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/counters/zero")
@@ -766,14 +769,14 @@ def create_app(
         try:
             fw.zero_counters(table, chain, actor=user)
             return {"ok": True}
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/policies")
     def update_policy(body: PolicyUpdate, user: str = require_user):
         try:
             return fw.set_policy(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/chains", status_code=status.HTTP_201_CREATED)
@@ -781,7 +784,7 @@ def create_app(
         try:
             fw.create_chain(body.table, body.name, actor=user)
             return {"created": body.name, "table": body.table}
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/chains/{table}/{name}")
@@ -789,14 +792,14 @@ def create_app(
         try:
             fw.delete_chain(table, name, actor=user)
             return {"deleted": name, "table": table}
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/flush")
     def flush_rules(body: FlushRequest, user: str = require_user):
         try:
             return fw.flush(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- NAT Wizards ---
@@ -805,14 +808,14 @@ def create_app(
     def create_port_forward(body: PortForwardCreate, user: str = require_user):
         try:
             return fw.add_port_forward(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/nat/masquerade", status_code=status.HTTP_201_CREATED)
     def create_masquerade(body: MasqueradeCreate, user: str = require_user):
         try:
             return fw.add_masquerade(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Security Presets ---
@@ -825,7 +828,7 @@ def create_app(
     def apply_preset(body: PresetApplyRequest, user: str = require_user):
         try:
             return fw.apply_preset(body, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Safe Mode Rollback ---
@@ -842,7 +845,7 @@ def create_app(
     def rollback_revert(user: str = require_user):
         try:
             return fw.revert_rollback(actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Persistence, Snapshots & Export/Import ---
@@ -851,14 +854,14 @@ def create_app(
     def save_rules(user: str = require_user):
         try:
             return fw.save_persistent(actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/export")
     def export_rules(user: str = require_user):
         try:
             return {"content": fw.export_rules()}
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/restore")
@@ -870,7 +873,7 @@ def create_app(
                 safe_mode=body.safe_mode,
                 actor=user,
             )
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/snapshots")
@@ -881,7 +884,7 @@ def create_app(
     def create_snapshot(body: SnapshotCreate, user: str = require_user):
         try:
             return fw.create_snapshot(body.name, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/snapshots/{name}/restore")
@@ -892,7 +895,7 @@ def create_app(
     ):
         try:
             return fw.restore_snapshot(name, safe_mode=safe_mode, actor=user)
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/snapshots/{name}")
@@ -900,7 +903,7 @@ def create_app(
         try:
             fw.delete_snapshot(name, actor=user)
             return {"deleted": name}
-        except IptablesError as exc:
+        except NftablesError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- Network, Routes, IP Forwarding, Conntrack ---
@@ -973,21 +976,21 @@ def create_app(
     def update_ips_settings(body: IpsSettingsUpdate, user: str = require_user):
         try:
             return ips.update_settings(body, actor=user)
-        except (IpsError, IptablesError) as exc:
+        except (IpsError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/ips/bans", status_code=status.HTTP_201_CREATED)
     def add_ips_ban(body: IpsBanCreate, user: str = require_user):
         try:
             return ips.ban_ip(body, source="manual", actor=user)
-        except (IpsError, IptablesError) as exc:
+        except (IpsError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/ips/bans/{ip:path}")
     def remove_ips_ban(ip: str, user: str = require_user):
         try:
             return ips.unban_ip(ip, actor=user)
-        except (IpsError, IptablesError) as exc:
+        except (IpsError, NftablesError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/ips/feeds/refresh")
@@ -1125,7 +1128,7 @@ def create_app(
                 safe_mode=body.safe_mode,
                 actor=user,
             )
-        except (BackupError, IptablesError) as exc:
+        except (BackupError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- v4.0: Rolling Backup History ---
@@ -1158,7 +1161,7 @@ def create_app(
         try:
             bundle = backup.get_revision_bundle(filename)
             return backup.import_full(bundle=bundle, apply_firewall=apply_firewall, safe_mode=safe_mode, actor=user)
-        except (BackupError, IptablesError) as exc:
+        except (BackupError, NftablesError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/backup/history/{filename}")
@@ -1562,6 +1565,33 @@ def create_app(
         try:
             return zeek_siem.test_siem(actor=user)
         except ZeekSiemError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- v8.0 Phase 1: Native nftables O(1) Sets API ---
+
+    @app.get("/api/firewall/sets")
+    def list_nft_sets(table: str = Query(default="filter", pattern="^(filter|nat|mangle)$"), user: str = require_user):
+        try:
+            return {"backend": "nftables", "table": table, "sets": fw.list_sets(table)}
+        except NftablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/firewall/sets/{set_name}/elements", status_code=status.HTTP_201_CREATED)
+    def add_nft_set_elem(set_name: str, body: NftSetElementRequest, user: str = require_user):
+        try:
+            fw.add_set_element(set_name, body.element, timeout=body.timeout)
+            fw.log_audit(user, "nft_set_add", f"@{set_name} += {body.element}" + (f" timeout {body.timeout}" if body.timeout else ""))
+            return {"ok": True, "set": set_name, "element": body.element, "timeout": body.timeout}
+        except NftablesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/firewall/sets/{set_name}/elements")
+    def delete_nft_set_elem(set_name: str, element: str = Query(..., min_length=3, max_length=64), user: str = require_user):
+        try:
+            fw.delete_set_element(set_name, element)
+            fw.log_audit(user, "nft_set_del", f"@{set_name} -= {element}")
+            return {"ok": True, "set": set_name, "element": element}
+        except (NftablesError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app

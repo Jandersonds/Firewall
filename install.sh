@@ -3,7 +3,7 @@ set -euo pipefail
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-# Instalador completo do FW (Servidor Web IPTables) para Debian / Ubuntu
+# Instalador completo do FW v8.0 (NGFW Enterprise — nftables) para Debian 12/13
 # (servidor físico bare-metal ou máquina virtual)
 #
 # Uso:
@@ -31,7 +31,7 @@ FW_PASS="${FIREWALL_PASSWORD:-firewall123}"
 export DEBIAN_FRONTEND=noninteractive
 
 echo "============================================================"
-echo "  FW — Instalador Debian (IPTables Web)"
+echo "  FW v8.0 — Instalador Debian (NGFW nftables Nativo)"
 echo "============================================================"
 
 # 1. Instalar pacotes necessários via apt
@@ -55,8 +55,7 @@ fi
 
 apt-get update -qq
 apt-get install -y --no-install-recommends \
-  iptables \
-  ipset \
+  nftables \
   conntrack \
   iproute2 \
   iputils-ping \
@@ -98,13 +97,13 @@ else
 fi
 
 # 2. Desativar gerenciadores de firewall conflitantes (ufw / firewalld) e preparar dnsmasq/squid/wireguard/suricata
-echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid/ipset/wireguard/suricata..."
+echo "[2/6] Verificando conflitos com outros serviços de firewall e preparando dnsmasq/squid/nftables/wireguard/suricata..."
 if [ -d /run/systemd/system ]; then
   for svc in ufw firewalld; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
       systemctl stop "${svc}" >/dev/null 2>&1 || true
       systemctl disable "${svc}" >/dev/null 2>&1 || true
-      echo "      Serviço '${svc}' desativado para evitar conflito com iptables."
+      echo "      Serviço '${svc}' desativado para evitar conflito com nftables."
     fi
   done
   if [ ! -f /etc/dnsmasq.d/99-fw-dhcp.conf ]; then
@@ -151,14 +150,15 @@ if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dn
   echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi
 
-# 3. Habilitar roteamento IPv4, suporte a VLAN 802.1Q e otimizações de alta vazão no kernel
+# 3. Habilitar roteamento IPv4/IPv6, suporte a VLAN 802.1Q e otimizações de alta vazão no kernel
 echo "[3/6] Configurando kernel (ip_forward = 1, módulo 8021q e tuning TCP/BBR)..."
 mkdir -p /etc/sysctl.d /etc/modules-load.d
 echo "8021q" > /etc/modules-load.d/fw-vlan.conf
 modprobe 8021q >/dev/null 2>&1 || true
+modprobe nf_tables >/dev/null 2>&1 || true
 modprobe tcp_bbr >/dev/null 2>&1 || true
 cat > "${SYSCTL_FILE}" <<'EOF'
-# FW — Roteamento IPv4, proteção TCP e alta vazão (Gigabit+)
+# FW — Roteamento IPv4/IPv6, proteção TCP e alta vazão (Gigabit+)
 net.ipv4.ip_forward = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.conf.all.accept_redirects = 0
@@ -207,15 +207,18 @@ else
   echo "      ${ENV_FILE} já existe — credenciais preservadas."
 fi
 
-# Script auxiliar executado no boot antes do servidor web para restaurar rules.v4
+# Script auxiliar executado no boot antes do servidor web para carregar atomicamente rules.nft
 cat > "${RESTORE_HELPER}" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
-RULES_FILE="${FIREWALL_DATA_DIR:-/etc/fw}/rules.v4"
+RULES_FILE="${FIREWALL_DATA_DIR:-/etc/fw}/rules.nft"
 if [ -s "${RULES_FILE}" ]; then
-  echo "[fw] Restaurando regras persistidas de ${RULES_FILE}..."
-  iptables-restore -w 5 < "${RULES_FILE}"
+  echo "[fw] Carregando regras nftables atomicamente de ${RULES_FILE}..."
+  nft -f "${RULES_FILE}"
+else
+  echo "[fw] Inicializando tabelas base inet (fw_filter, fw_nat, fw_mangle) e sets O(1)..."
+  /opt/fw/.venv/bin/python -c "import sys; sys.path.insert(0, '/opt/fw'); from app.config import load_settings; from app.network_manager import NetworkManager; from app.nftables_manager import NftablesManager; cfg = load_settings(); NftablesManager(cfg, NetworkManager(cfg)).ensure_base_tables()" || true
 fi
 EOF
 chmod +x "${RESTORE_HELPER}"
@@ -241,21 +244,21 @@ EOF
 chmod +x /usr/local/bin/fw-start.sh
 rm -f /usr/local/bin/fw-install-snort3.sh
 
-# Diretórios NGFW v7.0 (App-ID/DNSBL, CrowdSec, Zeek)
+# Diretórios NGFW (App-ID/DNSBL, CrowdSec, Zeek)
 mkdir -p /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
 chmod 755 /etc/fw/dnsbl /etc/fw/crowdsec /etc/fw/zeek
 
-# Helper opcional para instalar CrowdSec 1.8.x + firewall bouncer oficial (Debian 12/13)
+# Helper opcional para instalar CrowdSec 1.8.x + bouncer NATIVO nftables (Debian 12/13)
 cat > /usr/local/bin/fw-install-crowdsec.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "[FW] Instalando repositório oficial CrowdSec (1.8.x) + firewall bouncer..."
+echo "[FW] Instalando repositório oficial CrowdSec (1.8.x) + bouncer nftables..."
 apt-get update -qq
-apt-get install -y --no-install-recommends curl gnupg ca-certificates
+apt-get install -y --no-install-recommends curl gnupg ca-certificates nftables
 curl -fsSL https://install.crowdsec.net | sh
-apt-get install -y --no-install-recommends crowdsec crowdsec-firewall-bouncer-iptables
+apt-get install -y --no-install-recommends crowdsec crowdsec-firewall-bouncer-nftables
 systemctl enable --now crowdsec crowdsec-firewall-bouncer || true
-echo "[FW] CrowdSec pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel para ativar a leitura do Suricata/SSH."
+echo "[FW] CrowdSec (bouncer nftables) pronto! Abra 'NGFW 4 Camadas -> CrowdSec' no painel."
 EOF
 chmod +x /usr/local/bin/fw-install-crowdsec.sh
 
@@ -276,18 +279,22 @@ echo "[FW] Zeek instalado em /opt/zeek! Configure a interface passiva em 'NGFW 4
 EOF
 chmod +x /usr/local/bin/fw-install-zeek.sh
 
-# Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) sem derrubar a rede atual
+# Auto-detectar mapeamento inicial das 4 portas (WAN1, WAN2, LAN, LAN_BACKUP) e inicializar tabelas base nftables
 "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' || true
 import sys
 sys.path.insert(0, "/opt/fw")
 from app.config import load_settings
 from app.network_manager import NetworkManager
-from app.iptables_manager import IptablesManager
+from app.nftables_manager import NftablesManager
 from app.zones_manager import ZonesManager
 
 cfg = load_settings()
 net = NetworkManager(cfg)
-fw = IptablesManager(cfg, net)
+fw = NftablesManager(cfg, net)
+try:
+    fw.ensure_base_tables()
+except Exception:
+    pass
 zm = ZonesManager(cfg, net, fw)
 data = zm.ensure_initial_config()
 print("      Mapeamento inicial de portas (/etc/fw/interfaces.json):")
@@ -313,13 +320,13 @@ fi
 
 echo ""
 echo "============================================================"
-echo "  Instalação FW concluída com sucesso!"
+echo "  Instalação FW v8.0 (nftables) concluída com sucesso!"
 echo "============================================================"
 echo "  Serviço : systemctl status fw"
 echo "  Logs    : journalctl -u fw -f"
 echo "  Config  : ${ENV_FILE}"
-echo "  Regras  : ${DATA_DIR}/rules.v4"
-echo "  Versão  : $(iptables --version 2>&1 || true)"
+echo "  Regras  : ${DATA_DIR}/rules.nft"
+echo "  Versão  : $(nft --version 2>&1 || true)"
 echo ""
 echo "  Acesse o painel web em um dos IPs desta VM:"
 ip -4 -o addr show scope global 2>/dev/null | awk -v port="${FW_PORT}" '{split($4,a,"/"); printf "    -> http://%s:%s\n", a[1], port}' || echo "    -> http://<IP_DA_VM>:${FW_PORT}"

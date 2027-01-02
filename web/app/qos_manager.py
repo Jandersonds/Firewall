@@ -10,7 +10,7 @@ import uuid
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 from .models import QosRuleCreate, QosSettingsUpdate
 
 DEFAULT_QOS_CONFIG: dict[str, Any] = {
@@ -44,7 +44,7 @@ class QosManager:
     def __init__(
         self,
         settings: Settings,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones_manager: Optional[Any] = None,
     ):
         self.settings = settings

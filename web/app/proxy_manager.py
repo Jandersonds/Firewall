@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _ip_family_keyword, _nft_quote
 from .models import (
     ProxyCategoryUpdate,
     ProxyGroupCreate,
@@ -197,7 +197,7 @@ class ProxyManager:
         self,
         settings: Settings,
         network: NetworkManager,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones: ZonesManager,
         vlans: VlanManager,
         dhcp_manager: Optional[Any] = None,
@@ -905,63 +905,39 @@ class ProxyManager:
         return list(dict.fromkeys(ips))
 
     def _reset_nat_chain(self, chain: str) -> None:
-        try:
-            self.firewall._exec_iptables("nat", ["-F", chain])
-        except IptablesError:
-            try:
-                self.firewall._exec_iptables("nat", ["-N", chain])
-            except IptablesError:
-                pass
+        self.firewall.replace_chain_rules_atomic("nat", chain, [])
 
     def _remove_nat_chain(self, chain: str) -> None:
-        try:
-            self.firewall._exec_iptables("nat", ["-F", chain])
-            self.firewall._exec_iptables("nat", ["-X", chain])
-        except IptablesError:
-            pass
+        self.firewall.remove_chain_safe("nat", chain)
 
     def _sync_proxy_firewall_rules(
         self,
         cfg: dict[str, Any],
         ac_cfg: Optional[dict[str, Any]] = None,
     ) -> list[str]:
-        # Remove old proxy-managed rules in filter/{INPUT,FORWARD} and nat/PREROUTING first
-        for table, chains in (("filter", ("INPUT", "FORWARD")), ("nat", ("PREROUTING",))):
-            try:
-                data = self.firewall.list_table(table)
-            except IptablesError:
-                continue
-            for chain in data["chains"]:
-                if chain["name"] not in chains:
-                    continue
-                nums = [
-                    r["num"]
-                    for r in chain["rules"]
-                    if (r.get("comment") or "").startswith("fw-proxy-")
-                ]
-                for num in sorted(nums, reverse=True):
-                    try:
-                        self.firewall._exec_iptables(table, ["-D", chain["name"], str(num)])
-                    except IptablesError:
-                        pass
-
+        self.firewall.ensure_base_tables()
+        # Remove old proxy-managed rules atomically
+        self.firewall.delete_rules_by_comment_prefix("filter", "fw-proxy-", ("INPUT", "FORWARD"))
+        self.firewall.delete_rules_by_comment_prefix("nat", "fw-proxy-", ("PREROUTING",))
         self._remove_nat_chain(CHAIN_PROXY_NAT)
         self._remove_nat_chain(CHAIN_PROXY_REDIR)
 
         if not cfg.get("enabled"):
             return []
 
-        executed: list[str] = []
-        port = str(cfg.get("port", 3128))
+        tf = TABLE_MAP["filter"]
+        tn = TABLE_MAP["nat"]
+        cmds: list[str] = []
+        port = int(cfg.get("port", 3128))
         transparent_mode = bool(cfg.get("transparent_mode", False))
-        t_http_port = str(cfg.get("transparent_http_port", 3129))
-        t_https_port = str(cfg.get("transparent_https_port", 3130))
+        t_http_port = int(cfg.get("transparent_http_port", 3129))
+        t_https_port = int(cfg.get("transparent_https_port", 3130))
         local_ifaces, wan_ifaces = self._get_local_and_wan_ifaces()
 
         # 1. Allow explicit proxy port, WPAD/PAC web port, and transparent intercept ports in INPUT
         if cfg.get("ensure_firewall_input", True):
-            panel_port = str(self.settings.port)
-            ports_to_allow: list[tuple[str, str]] = [(port, "in")]
+            panel_port = int(self.settings.port)
+            ports_to_allow: list[tuple[int, str]] = [(port, "in")]
             if panel_port != port:
                 ports_to_allow.append((panel_port, "wpad"))
             if transparent_mode:
@@ -970,107 +946,31 @@ class ProxyManager:
             if local_ifaces:
                 for iface in local_ifaces:
                     for pnum, kind in ports_to_allow:
-                        args = [
-                            "-I",
-                            "INPUT",
-                            "1",
-                            "-i",
-                            iface,
-                            "-p",
-                            "tcp",
-                            "--dport",
-                            pnum,
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"fw-proxy-{kind}-{iface}",
-                            "-j",
-                            "ACCEPT",
-                        ]
-                        self.firewall._exec_iptables("filter", args)
-                        executed.append(f"iptables -t filter {' '.join(args)}")
+                        cmds.append(
+                            f"insert rule {NFT_FAMILY} {tf} INPUT iifname {_nft_quote(iface)} tcp dport {pnum} counter accept comment {_nft_quote(f'fw-proxy-{kind}-{iface}')}"
+                        )
             else:
                 for pnum, kind in ports_to_allow:
-                    args = [
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-p",
-                        "tcp",
-                        "--dport",
-                        pnum,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-{kind}-all",
-                        "-j",
-                        "ACCEPT",
-                    ]
-                    self.firewall._exec_iptables("filter", args)
-                    executed.append(f"iptables -t filter {' '.join(args)}")
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} INPUT tcp dport {pnum} counter accept comment {_nft_quote(f'fw-proxy-{kind}-all')}"
+                    )
 
         # 2. Transparent Mode (Zero-Config HTTP 80->3129 & HTTPS SNI 443->3130 + QUIC UDP/443 reject)
         if transparent_mode and local_ifaces:
-            self._reset_nat_chain(CHAIN_PROXY_REDIR)
-            self._reset_nat_chain(CHAIN_PROXY_NAT)
+            redir_rules = [
+                f'tcp dport 80 counter redirect to :{t_http_port} comment "fw-proxy-redir-http"',
+                f'tcp dport 443 counter redirect to :{t_https_port} comment "fw-proxy-redir-https"',
+            ]
+            nat_rules: list[str] = []
 
-            for dport, target_port, lbl in (
-                ("80", t_http_port, "http"),
-                ("443", t_https_port, "https"),
-            ):
-                r_args = [
-                    "-A",
-                    CHAIN_PROXY_REDIR,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    dport,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-proxy-redir-{lbl}",
-                    "-j",
-                    "REDIRECT",
-                    "--to-ports",
-                    target_port,
-                ]
-                self.firewall._exec_iptables("nat", r_args)
-                executed.append(f"iptables -t nat {' '.join(r_args)}")
-
-            # Skip traffic addressed directly to the FW appliance itself
             for lip in self._get_firewall_local_ips():
-                skip_self = [
-                    "-A",
-                    CHAIN_PROXY_NAT,
-                    "-d",
-                    lip,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-proxy-self-{lip}",
-                    "-j",
-                    "RETURN",
-                ]
-                self.firewall._exec_iptables("nat", skip_self)
+                fam = _ip_family_keyword(lip)
+                nat_rules.append(f"{fam} daddr {lip} counter return comment {_nft_quote(f'fw-proxy-self-{lip}')}")
 
-            # Skip explicit bypass_ips
             for bip in cfg.get("bypass_ips") or []:
-                skip_bip = [
-                    "-A",
-                    CHAIN_PROXY_NAT,
-                    "-s",
-                    bip,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-proxy-natbyp-{bip}",
-                    "-j",
-                    "RETURN",
-                ]
-                self.firewall._exec_iptables("nat", skip_bip)
+                fam = _ip_family_keyword(bip)
+                nat_rules.append(f"{fam} saddr {bip} counter return comment {_nft_quote(f'fw-proxy-natbyp-{bip}')}")
 
-            # If Access Control (MAC / Captive Portal) is enabled, ONLY intercept authorized clients!
-            # Unauthorized clients return to PREROUTING/FORWARD so they hit Captive Portal (80) or REJECT (443).
             if ac_cfg is None:
                 ac_cfg = {}
                 if self.access_control is not None:
@@ -1081,260 +981,71 @@ class ProxyManager:
             ac_enabled = bool(ac_cfg.get("enabled", False))
 
             if ac_enabled:
-                arp_ip_by_mac: dict[str, str] = {}
-                if self.dhcp is not None:
-                    try:
-                        for n in self.dhcp.read_arp_neighbors():
-                            if n.get("mac") and n.get("ip"):
-                                arp_ip_by_mac[str(n["mac"]).lower()] = n["ip"]
-                        for l in self.dhcp.read_leases():
-                            if l.get("mac") and l.get("ip"):
-                                arp_ip_by_mac.setdefault(str(l["mac"]).lower(), l["ip"])
-                    except Exception:
-                        pass
-
                 for m in ac_cfg.get("allowed_macs") or []:
                     if not m.get("enabled", True):
                         continue
-                    mac = m["mac"]
-                    fb_ip = arp_ip_by_mac.get(mac) or m.get("ip_hint") or ""
-                    mac_rule = [
-                        "-A",
-                        CHAIN_PROXY_NAT,
-                        "-m",
-                        "mac",
-                        "--mac-source",
-                        mac,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-acmac-{mac}",
-                        "-j",
-                        CHAIN_PROXY_REDIR,
-                    ]
-                    try:
-                        self.firewall._exec_iptables("nat", mac_rule)
-                        executed.append(f"iptables -t nat {' '.join(mac_rule)}")
-                    except IptablesError:
-                        if fb_ip:
-                            fb_rule = [
-                                "-A",
-                                CHAIN_PROXY_NAT,
-                                "-s",
-                                fb_ip,
-                                "-m",
-                                "comment",
-                                "--comment",
-                                f"fw-proxy-acmacip-{mac}",
-                                "-j",
-                                CHAIN_PROXY_REDIR,
-                            ]
-                            self.firewall._exec_iptables("nat", fb_rule)
-                            executed.append(f"iptables -t nat {' '.join(fb_rule)}")
-
+                    mac = m["mac"].lower()
+                    nat_rules.append(f"ether saddr {mac} counter jump {CHAIN_PROXY_REDIR} comment {_nft_quote(f'fw-proxy-acmac-{mac}')}")
                 if ac_cfg.get("mode", "mac_and_portal") == "mac_and_portal":
                     for s in ac_cfg.get("sessions") or []:
                         sip = s.get("ip")
                         if not sip:
                             continue
-                        sess_rule = [
-                            "-A",
-                            CHAIN_PROXY_NAT,
-                            "-s",
-                            sip,
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"fw-proxy-acsess-{sip}",
-                            "-j",
-                            CHAIN_PROXY_REDIR,
-                        ]
-                        self.firewall._exec_iptables("nat", sess_rule)
-                        executed.append(f"iptables -t nat {' '.join(sess_rule)}")
+                        fam = _ip_family_keyword(sip)
+                        nat_rules.append(f"{fam} saddr {sip} counter jump {CHAIN_PROXY_REDIR} comment {_nft_quote(f'fw-proxy-acsess-{sip}')}")
             else:
-                # Access Control disabled -> transparently inspect all LAN/VLAN TCP 80 & 443
-                all_redir = [
-                    "-A",
-                    CHAIN_PROXY_NAT,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    "fw-proxy-redir-all",
-                    "-j",
-                    CHAIN_PROXY_REDIR,
-                ]
-                self.firewall._exec_iptables("nat", all_redir)
-                executed.append(f"iptables -t nat {' '.join(all_redir)}")
+                nat_rules.append(f'counter jump {CHAIN_PROXY_REDIR} comment "fw-proxy-redir-all"')
 
-            # APPEND (-A) to nat/PREROUTING so FW_PORTAL_NAT (inserted at position 1) ALWAYS runs first!
+            cmds.append(f"add chain {NFT_FAMILY} {tn} {CHAIN_PROXY_REDIR}")
+            cmds.append(f"flush chain {NFT_FAMILY} {tn} {CHAIN_PROXY_REDIR}")
+            cmds.extend(f"add rule {NFT_FAMILY} {tn} {CHAIN_PROXY_REDIR} {e}" for e in redir_rules)
+
+            cmds.append(f"add chain {NFT_FAMILY} {tn} {CHAIN_PROXY_NAT}")
+            cmds.append(f"flush chain {NFT_FAMILY} {tn} {CHAIN_PROXY_NAT}")
+            cmds.extend(f"add rule {NFT_FAMILY} {tn} {CHAIN_PROXY_NAT} {e}" for e in nat_rules)
+
+            # APPEND to nat/PREROUTING so FW_PORTAL_NAT (inserted at top) always runs first!
             for lif in local_ifaces:
-                for dport, lbl in (("80", "http"), ("443", "https")):
-                    j_nat = [
-                        "-A",
-                        "PREROUTING",
-                        "-i",
-                        lif,
-                        "-p",
-                        "tcp",
-                        "--dport",
-                        dport,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-nat-{lbl}-{lif}",
-                        "-j",
-                        CHAIN_PROXY_NAT,
-                    ]
-                    self.firewall._exec_iptables("nat", j_nat)
-                    executed.append(f"iptables -t nat {' '.join(j_nat)}")
+                for dport, lbl in ((80, "http"), (443, "https")):
+                    cmds.append(
+                        f"add rule {NFT_FAMILY} {tn} PREROUTING iifname {_nft_quote(lif)} tcp dport {dport} counter jump {CHAIN_PROXY_NAT} comment {_nft_quote(f'fw-proxy-nat-{lbl}-{lif}')}"
+                    )
 
-            # Block UDP 443 (HTTP/3 QUIC) so Chrome/Edge/Firefox cleanly fall back to TCP 443 TLS with SNI
+            # Block UDP 443 (QUIC) so browsers fall back to TCP 443 TLS with SNI
             if wan_ifaces:
                 for lif in local_ifaces:
                     for wif in wan_ifaces:
-                        quic_args = [
-                            "-I",
-                            "FORWARD",
-                            "1",
-                            "-i",
-                            lif,
-                            "-o",
-                            wif,
-                            "-p",
-                            "udp",
-                            "--dport",
-                            "443",
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"fw-proxy-sni-quic-{lif}-{wif}",
-                            "-j",
-                            "REJECT",
-                            "--reject-with",
-                            "icmp-port-unreachable",
-                        ]
-                        self.firewall._exec_iptables("filter", quic_args)
-                        executed.append(f"iptables -t filter {' '.join(quic_args)}")
+                        cmds.append(
+                            f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lif)} oifname {_nft_quote(wif)} udp dport 443 counter reject with icmpx type port-unreachable comment {_nft_quote(f'fw-proxy-sni-quic-{lif}-{wif}')}"
+                        )
                 for bip in cfg.get("bypass_ips") or []:
-                    byp_quic = [
-                        "-I",
-                        "FORWARD",
-                        "1",
-                        "-s",
-                        bip,
-                        "-p",
-                        "udp",
-                        "--dport",
-                        "443",
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-bypass-quic-{bip}",
-                        "-j",
-                        "ACCEPT",
-                    ]
-                    self.firewall._exec_iptables("filter", byp_quic)
-                    executed.append(f"iptables -t filter {' '.join(byp_quic)}")
+                    fam = _ip_family_keyword(bip)
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} FORWARD {fam} saddr {bip} udp dport 443 counter accept comment {_nft_quote(f'fw-proxy-bypass-quic-{bip}')}"
+                    )
 
         # 3. Optional Force Explicit Proxy (only when Transparent Mode is OFF)
         elif cfg.get("force_proxy_block_direct", False) and local_ifaces and wan_ifaces:
             for lif in local_ifaces:
                 for wif in wan_ifaces:
-                    tcp_rej_args = [
-                        "-I",
-                        "FORWARD",
-                        "1",
-                        "-i",
-                        lif,
-                        "-o",
-                        wif,
-                        "-p",
-                        "tcp",
-                        "-m",
-                        "multiport",
-                        "--dports",
-                        "80,443",
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-force-{lif}-{wif}",
-                        "-j",
-                        "REJECT",
-                        "--reject-with",
-                        "tcp-reset",
-                    ]
-                    self.firewall._exec_iptables("filter", tcp_rej_args)
-                    executed.append(f"iptables -t filter {' '.join(tcp_rej_args)}")
-
-                    quic_args = [
-                        "-I",
-                        "FORWARD",
-                        "1",
-                        "-i",
-                        lif,
-                        "-o",
-                        wif,
-                        "-p",
-                        "udp",
-                        "--dport",
-                        "443",
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-proxy-force-quic-{lif}-{wif}",
-                        "-j",
-                        "REJECT",
-                        "--reject-with",
-                        "icmp-port-unreachable",
-                    ]
-                    self.firewall._exec_iptables("filter", quic_args)
-                    executed.append(f"iptables -t filter {' '.join(quic_args)}")
-
-            # Insert bypass_ips ABOVE the forced REJECT rules so exempt servers still reach 80/443 directly
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lif)} oifname {_nft_quote(wif)} tcp dport {{ 80, 443 }} counter reject with tcp reset comment {_nft_quote(f'fw-proxy-force-{lif}-{wif}')}"
+                    )
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lif)} oifname {_nft_quote(wif)} udp dport 443 counter reject with icmpx type port-unreachable comment {_nft_quote(f'fw-proxy-force-quic-{lif}-{wif}')}"
+                    )
             for bip in cfg.get("bypass_ips") or []:
-                byp_args = [
-                    "-I",
-                    "FORWARD",
-                    "1",
-                    "-s",
-                    bip,
-                    "-p",
-                    "tcp",
-                    "-m",
-                    "multiport",
-                    "--dports",
-                    "80,443",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-proxy-bypass-{bip}",
-                    "-j",
-                    "ACCEPT",
-                ]
-                self.firewall._exec_iptables("filter", byp_args)
-                executed.append(f"iptables -t filter {' '.join(byp_args)}")
+                fam = _ip_family_keyword(bip)
+                cmds.append(
+                    f"insert rule {NFT_FAMILY} {tf} FORWARD {fam} saddr {bip} tcp dport {{ 80, 443 }} counter accept comment {_nft_quote(f'fw-proxy-bypass-{bip}')}"
+                )
+                cmds.append(
+                    f"insert rule {NFT_FAMILY} {tf} FORWARD {fam} saddr {bip} udp dport 443 counter accept comment {_nft_quote(f'fw-proxy-bypass-quic-{bip}')}"
+                )
 
-                byp_quic_args = [
-                    "-I",
-                    "FORWARD",
-                    "1",
-                    "-s",
-                    bip,
-                    "-p",
-                    "udp",
-                    "--dport",
-                    "443",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-proxy-bypass-quic-{bip}",
-                    "-j",
-                    "ACCEPT",
-                ]
-                self.firewall._exec_iptables("filter", byp_quic_args)
-                executed.append(f"iptables -t filter {' '.join(byp_quic_args)}")
-
-        return executed
+        if cmds:
+            self.firewall.exec_rule_batch(cmds)
+        return [f"nft {c}" for c in cmds]
 
     # --- Service Status & Apply ---
 

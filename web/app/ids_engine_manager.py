@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager
 from .models import IdsEngineSettingsUpdate, IpsBanCreate
 
 IDS_RULE_ACTION_RE = re.compile(
@@ -534,7 +534,7 @@ class IdsEngineManager:
     def __init__(
         self,
         settings: Settings,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones_manager: Optional[Any] = None,
         ips_manager: Optional[Any] = None,
         alert_callback: Optional[Callable[[str, str, str], None]] = None,
@@ -760,40 +760,24 @@ rule-files:
 
     def _sync_nfqueue_rules(self, cfg: dict[str, Any]) -> list[str]:
         executed: list[str] = []
-        try:
-            data = self.firewall.list_table("filter")
-            for c in data.get("chains", []):
-                nums = [r["num"] for r in c.get("rules", []) if (r.get("comment") or "").startswith("fw-suri-nfq-")]
-                for num in sorted(nums, reverse=True):
-                    self.firewall._exec_iptables("filter", ["-D", c["name"], str(num)])
-        except IptablesError:
-            pass
+        self.firewall.ensure_base_tables()
+        self.firewall.delete_rules_by_comment_prefix("filter", "fw-suri-nfq-")
 
         if not (cfg.get("suricata_enabled") and cfg.get("suricata_mode") == "ips"):
             return executed
 
-        qnum = str(int(cfg.get("suricata_nfq_num", 0)))
-        bypass = ["--queue-bypass"] if cfg.get("suricata_nfq_bypass", True) else []
-        for chain in ("INPUT", "FORWARD"):
-            args = [
-                "-I",
-                chain,
-                "1",
-                "-j",
-                "NFQUEUE",
-                "--queue-num",
-                qnum,
-                *bypass,
-                "-m",
-                "comment",
-                "--comment",
-                f"fw-suri-nfq-{chain.lower()}",
-            ]
-            try:
-                self.firewall._exec_iptables("filter", args)
-                executed.append(f"iptables {' '.join(args)}")
-            except IptablesError:
-                pass
+        qnum = int(cfg.get("suricata_nfq_num", 0))
+        bypass = " bypass" if cfg.get("suricata_nfq_bypass", True) else ""
+        tf = TABLE_MAP["filter"]
+        cmds = [
+            f'insert rule {NFT_FAMILY} {tf} {chain} counter queue num {qnum}{bypass} comment "fw-suri-nfq-{chain.lower()}"'
+            for chain in ("INPUT", "FORWARD")
+        ]
+        try:
+            self.firewall.exec_rule_batch(cmds)
+            executed = [f"nft {c}" for c in cmds]
+        except NftablesError:
+            pass
         return executed
 
     def update_settings(self, req: IdsEngineSettingsUpdate, actor: str) -> dict[str, Any]:

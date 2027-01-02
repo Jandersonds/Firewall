@@ -1,4 +1,4 @@
-"""Runtime configuration for FW (IPTables Web Firewall)."""
+"""Runtime configuration for FW (NGFW Web Firewall — nftables)."""
 
 from __future__ import annotations
 
@@ -22,9 +22,7 @@ class Settings:
     secret_key: str
     session_ttl_seconds: int
     rollback_timeout_seconds: int
-    iptables_bin: str
-    iptables_save_bin: str
-    iptables_restore_bin: str
+    nft_bin: str
     ip_bin: str
     conntrack_bin: str
     admin_auth_file: Path = None  # type: ignore[assignment]
@@ -88,15 +86,13 @@ def load_settings() -> Settings:
         admin_password=admin_password,
         using_default_password=using_default_password,
         data_dir=data_dir,
-        rules_file=data_dir / "rules.v4",
+        rules_file=data_dir / "rules.nft",
         snapshots_dir=data_dir / "snapshots",
         audit_file=data_dir / "audit.jsonl",
         secret_key=_load_or_create_secret(data_dir),
         session_ttl_seconds=int(os.getenv("FIREWALL_SESSION_TTL", "43200")),
         rollback_timeout_seconds=int(os.getenv("FIREWALL_ROLLBACK_TIMEOUT", "60")),
-        iptables_bin=os.getenv("IPTABLES_BIN", "iptables"),
-        iptables_save_bin=os.getenv("IPTABLES_SAVE_BIN", "iptables-save"),
-        iptables_restore_bin=os.getenv("IPTABLES_RESTORE_BIN", "iptables-restore"),
+        nft_bin=os.getenv("NFT_BIN", "nft"),
         ip_bin=os.getenv("IP_BIN", "ip"),
         conntrack_bin=os.getenv("CONNTRACK_BIN", "conntrack"),
         admin_auth_file=data_dir / "admin_auth.json",

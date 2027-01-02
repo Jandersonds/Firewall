@@ -2289,6 +2289,25 @@
   }
 
   function drawChains(data) {
+    const setsStrip = $("nft-sets-strip");
+    if (setsStrip) {
+      const sets = data.sets || [];
+      if (sets.length) {
+        setsStrip.classList.remove("hidden");
+        setsStrip.innerHTML =
+          `<span class="badge badge-accept" style="margin-right:4px">nftables inet · Sets O(1)</span>` +
+          sets
+            .map((s) => {
+              const flags = (s.flags || []).join(",");
+              return `<span class="pkg-cat-badge mono" title="flags: ${escapeHtml(flags || 'estático')}">@${escapeHtml(s.name)}: ${Number(s.count || 0)}</span>`;
+            })
+            .join("");
+      } else {
+        setsStrip.classList.add("hidden");
+        setsStrip.innerHTML = "";
+      }
+    }
+
     const query = ($("rules-search").value || "").trim().toLowerCase();
     const targetFilter = state.ruleTargetFilter || "ALL";
     const container = $("chains-container");
@@ -4099,7 +4118,7 @@
     const drops = totals.drops || {};
 
     $("ips-kpi-state").textContent = cfg.enabled ? "ATIVO" : "DESATIVADO";
-    $("ips-kpi-ipset").textContent = data.ipset_available ? "ipset disponível" : "fallback iptables";
+    $("ips-kpi-ipset").textContent = (data.nft_sets_available ?? data.ipset_available) ? "nftables sets O(1)" : "nft ausente";
     $("ips-kpi-bans").textContent = String(totals.banned_count || 0);
     $("ips-kpi-feeds").textContent = String((totals.feed_entries || 0) + (totals.geoip_entries || 0));
     $("ips-kpi-drops").textContent = String(drops.total || 0);
@@ -4988,7 +5007,7 @@
       ].filter(Boolean).length;
       fpEl.innerHTML = `
         <div class="faceplate-brand">
-          <strong>FW APPLIANCE v7.0</strong>
+          <strong>FW APPLIANCE v8.0 · nftables</strong>
           <span>${escapeHtml(data.system?.hostname || "fw")} · Up ${escapeHtml(formatUptime(health.uptime_seconds))}</span>
         </div>
         <div class="faceplate-ports">${portsHtml}</div>

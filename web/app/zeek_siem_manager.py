@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 
 HOST_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
 IFACE_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]{1,20}$")
@@ -152,7 +152,7 @@ def send_siem_event(cfg: dict[str, Any], event: dict[str, Any], hostname: str = 
 
 
 class ZeekSiemManager:
-    def __init__(self, settings: Settings, firewall: IptablesManager, zones_manager: Optional[Any] = None):
+    def __init__(self, settings: Settings, firewall: NftablesManager, zones_manager: Optional[Any] = None):
         self.settings = settings
         self.firewall = firewall
         self.zones = zones_manager
@@ -215,7 +215,7 @@ class ZeekSiemManager:
             self.config_file.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     def render_local_zeek(self, cfg: dict[str, Any]) -> str:
-        return f"""# Gerado automaticamente pelo FW v7.0 (Zeek Passive Forensics — JSON Logs)
+        return f"""# Gerado automaticamente pelo FW v8.0 (Zeek Passive Forensics — JSON Logs)
 @load policy/tuning/json-logs.zeek
 @load protocols/conn/known-hosts
 @load protocols/conn/known-services
@@ -280,7 +280,7 @@ redef LogAscii::json_timestamps = JSON::TS_ISO8601;
                 "category": "diagnostics",
                 "severity": 6,
                 "actor": actor,
-                "message": f"FW v7.0 SIEM test event enviado por {actor} ({cfg['siem_format']}/{cfg['siem_protocol']})",
+                "message": f"FW v8.0 SIEM test event enviado por {actor} ({cfg['siem_format']}/{cfg['siem_protocol']})",
             },
             hostname=hostname,
         )
@@ -320,7 +320,7 @@ redef LogAscii::json_timestamps = JSON::TS_ISO8601;
                 "category": "exploit",
                 "severity": 2,
                 "src_ip": "198.51.100.42",
-                "message": "Exemplo de evento enviado ao Graylog / Wazuh pelo FW v7.0",
+                "message": "Exemplo de evento enviado ao Graylog / Wazuh pelo FW v8.0",
             },
             fmt=cfg.get("siem_format") or "gelf",
             hostname=os.uname().nodename if hasattr(os, "uname") else "fw",

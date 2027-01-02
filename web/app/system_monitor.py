@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesManager
+from .nftables_manager import NftablesManager
 from .models import AlertSettingsUpdate, DiagRequest
 
 DEFAULT_ALERT_CONFIG: dict[str, Any] = {
@@ -52,7 +52,7 @@ class SystemMonitor:
     def __init__(
         self,
         settings: Settings,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         proxy_manager: Optional[Any] = None,
         dhcp_manager: Optional[Any] = None,
         access_control_manager: Optional[Any] = None,

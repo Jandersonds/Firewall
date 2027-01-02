@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _ip_family_keyword, _nft_quote
 from .models import AccessControlSettingsUpdate, AllowedMacCreate
 from .network_manager import NetworkManager
 from .proxy_manager import DEFAULT_CATEGORIES, ProxyManager
@@ -36,7 +36,7 @@ class AccessControlManager:
         self,
         settings: Settings,
         network: NetworkManager,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones: ZonesManager,
         vlans: VlanManager,
         dhcp: Any,
@@ -159,7 +159,7 @@ class AccessControlManager:
                 if cfg.get("enabled"):
                     try:
                         self.sync_firewall(cfg)
-                    except IptablesError:
+                    except NftablesError:
                         pass
         if removed > 0:
             self._notify_proxy_identities()
@@ -345,391 +345,138 @@ class AccessControlManager:
             pass
         return ""
 
-    # --- IPTables Enforcement (MAC Whitelist + Captive Portal Redirect + Forced DNS) ---
+    # --- nftables Enforcement (MAC Whitelist + Captive Portal Redirect + Forced DNS) ---
 
     def _delete_tagged_rules(self, table: str, chains: tuple[str, ...], prefix: str) -> None:
-        try:
-            data = self.firewall.list_table(table)
-        except IptablesError:
-            return
-        for ch in data["chains"]:
-            if ch["name"] not in chains:
-                continue
-            nums = [
-                r["num"]
-                for r in ch["rules"]
-                if (r.get("comment") or "").startswith(prefix)
-            ]
-            for num in sorted(nums, reverse=True):
-                try:
-                    self.firewall._exec_iptables(table, ["-D", ch["name"], str(num)])
-                except IptablesError:
-                    pass
+        self.firewall.delete_rules_by_comment_prefix(table, prefix, chains=chains)
 
     def _reset_custom_chain(self, table: str, chain: str) -> None:
-        try:
-            self.firewall._exec_iptables(table, ["-F", chain])
-        except IptablesError:
-            try:
-                self.firewall._exec_iptables(table, ["-N", chain])
-            except IptablesError:
-                pass
+        self.firewall.replace_chain_rules_atomic(table, chain, [])
 
     def _remove_custom_chain(self, table: str, chain: str) -> None:
-        try:
-            self.firewall._exec_iptables(table, ["-F", chain])
-            self.firewall._exec_iptables(table, ["-X", chain])
-        except IptablesError:
-            pass
+        self.firewall.remove_chain_safe(table, chain)
 
     def sync_firewall(self, cfg: dict[str, Any]) -> list[str]:
         executed: list[str] = []
         local_ifaces, wan_ifaces, local_ips = self._get_local_and_wan_ifaces(cfg)
-        panel_port = str(self.settings.port)
+        panel_port = int(self.settings.port)
+        tf = TABLE_MAP["filter"]
+        tn = TABLE_MAP["nat"]
 
+        self.firewall.ensure_base_tables()
         # Clean up previous jump/input rules tagged fw-ac-
         self._delete_tagged_rules("filter", ("INPUT", "FORWARD"), "fw-ac-")
         self._delete_tagged_rules("nat", ("PREROUTING",), "fw-ac-")
 
+        cmds: list[str] = []
+
         # 1. MAC Whitelist + Captive Portal Enforcement
         if cfg.get("enabled") and local_ifaces:
-            self._reset_custom_chain("filter", CHAIN_ACCESS_FWD)
-            self._reset_custom_chain("nat", CHAIN_PORTAL_NAT)
+            fwd_rules: list[str] = []
+            nat_rules: list[str] = []
 
             # Allow Portal HTTP port + DNS on INPUT from local interfaces so portal & DNS always respond
             for lif in local_ifaces:
                 for proto, dport, label in (
                     ("tcp", panel_port, "portal"),
-                    ("udp", "53", "dnsu"),
-                    ("tcp", "53", "dnst"),
+                    ("udp", 53, "dnsu"),
+                    ("tcp", 53, "dnst"),
                 ):
-                    in_args = [
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-i",
-                        lif,
-                        "-p",
-                        proto,
-                        "--dport",
-                        dport,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-ac-in-{label}-{lif}",
-                        "-j",
-                        "ACCEPT",
-                    ]
-                    self.firewall._exec_iptables("filter", in_args)
-                    executed.append(f"iptables -t filter {' '.join(in_args)}")
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} INPUT iifname {_nft_quote(lif)} {proto} dport {dport} counter accept comment {_nft_quote(f'fw-ac-in-{label}-{lif}')}"
+                    )
 
             # Skip portal redirect for traffic already destined to the FW's own local IPs
             for lip in local_ips:
-                skip_fw = [
-                    "-A",
-                    CHAIN_PORTAL_NAT,
-                    "-d",
-                    lip,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-self-{lip}",
-                    "-j",
-                    "RETURN",
-                ]
-                self.firewall._exec_iptables("nat", skip_fw)
+                fam = _ip_family_keyword(lip)
+                nat_rules.append(f"{fam} daddr {lip} counter return comment {_nft_quote(f'fw-ac-self-{lip}')}")
 
             # Authorized MACs (VIP whitelist — bypass both FORWARD block and Portal redirect)
-            arp_ip_by_mac: dict[str, str] = {}
-            try:
-                for n in self.dhcp.read_arp_neighbors():
-                    if n.get("mac") and n.get("ip"):
-                        arp_ip_by_mac[str(n["mac"]).lower()] = n["ip"]
-                for l in self.dhcp.read_leases():
-                    if l.get("mac") and l.get("ip"):
-                        arp_ip_by_mac.setdefault(str(l["mac"]).lower(), l["ip"])
-            except Exception:
-                pass
-
             for m in cfg.get("allowed_macs") or []:
                 if not m.get("enabled", True):
                     continue
-                mac = m["mac"]
-                fallback_ip = arp_ip_by_mac.get(mac) or m.get("ip_hint") or ""
-                fwd_mac = [
-                    "-A",
-                    CHAIN_ACCESS_FWD,
-                    "-m",
-                    "mac",
-                    "--mac-source",
-                    mac,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-mac-{mac}",
-                    "-j",
-                    "RETURN",
-                ]
-                try:
-                    self.firewall._exec_iptables("filter", fwd_mac)
-                    executed.append(f"iptables -t filter {' '.join(fwd_mac)}")
-                except IptablesError:
-                    if fallback_ip:
-                        fb_fwd = ["-A", CHAIN_ACCESS_FWD, "-s", fallback_ip, "-m", "comment", "--comment", f"fw-ac-macip-{mac}", "-j", "RETURN"]
-                        self.firewall._exec_iptables("filter", fb_fwd)
-                        executed.append(f"iptables -t filter {' '.join(fb_fwd)}")
-                    else:
-                        raise
-
-                nat_mac = [
-                    "-A",
-                    CHAIN_PORTAL_NAT,
-                    "-m",
-                    "mac",
-                    "--mac-source",
-                    mac,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-natmac-{mac}",
-                    "-j",
-                    "RETURN",
-                ]
-                try:
-                    self.firewall._exec_iptables("nat", nat_mac)
-                except IptablesError:
-                    if fallback_ip:
-                        fb_nat = ["-A", CHAIN_PORTAL_NAT, "-s", fallback_ip, "-m", "comment", "--comment", f"fw-ac-natmacip-{mac}", "-j", "RETURN"]
-                        self.firewall._exec_iptables("nat", fb_nat)
+                mac = m["mac"].lower()
+                fwd_rules.append(f"ether saddr {mac} counter return comment {_nft_quote(f'fw-ac-mac-{mac}')}")
+                nat_rules.append(f"ether saddr {mac} counter return comment {_nft_quote(f'fw-ac-natmac-{mac}')}")
 
             # Active Captive Portal sessions (when mode == mac_and_portal)
             if cfg.get("mode", "mac_and_portal") == "mac_and_portal":
                 for s in cfg.get("sessions") or []:
                     sip = s.get("ip")
-                    smac = s.get("mac") or ""
+                    smac = (s.get("mac") or "").lower()
                     if not sip:
                         continue
-                    fwd_sess = ["-A", CHAIN_ACCESS_FWD, "-s", sip]
-                    if smac:
-                        fwd_sess.extend(["-m", "mac", "--mac-source", smac])
-                    fwd_sess.extend(["-m", "comment", "--comment", f"fw-ac-sess-{sip}", "-j", "RETURN"])
                     try:
-                        self.firewall._exec_iptables("filter", fwd_sess)
-                        executed.append(f"iptables -t filter {' '.join(fwd_sess)}")
-                    except IptablesError:
-                        fb_sess = ["-A", CHAIN_ACCESS_FWD, "-s", sip, "-m", "comment", "--comment", f"fw-ac-sess-{sip}", "-j", "RETURN"]
-                        self.firewall._exec_iptables("filter", fb_sess)
-                        executed.append(f"iptables -t filter {' '.join(fb_sess)}")
-
-                    nat_sess = ["-A", CHAIN_PORTAL_NAT, "-s", sip]
-                    if smac:
-                        nat_sess.extend(["-m", "mac", "--mac-source", smac])
-                    nat_sess.extend(["-m", "comment", "--comment", f"fw-ac-natsess-{sip}", "-j", "RETURN"])
-                    try:
-                        self.firewall._exec_iptables("nat", nat_sess)
-                    except IptablesError:
-                        fb_nsess = ["-A", CHAIN_PORTAL_NAT, "-s", sip, "-m", "comment", "--comment", f"fw-ac-natsess-{sip}", "-j", "RETURN"]
-                        self.firewall._exec_iptables("nat", fb_nsess)
+                        fam = _ip_family_keyword(sip)
+                    except ValueError:
+                        continue
+                    mac_clause = f"ether saddr {smac} " if smac else ""
+                    fwd_rules.append(f"{fam} saddr {sip} {mac_clause}counter return comment {_nft_quote(f'fw-ac-sess-{sip}')}")
+                    nat_rules.append(f"{fam} saddr {sip} {mac_clause}counter return comment {_nft_quote(f'fw-ac-natsess-{sip}')}")
 
             # Allow DNS outbound so unauthenticated clients can resolve domains and trigger Captive Portal
             for proto in ("udp", "tcp"):
-                dns_pass = [
-                    "-A",
-                    CHAIN_ACCESS_FWD,
-                    "-p",
-                    proto,
-                    "--dport",
-                    "53",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-dns-{proto}",
-                    "-j",
-                    "RETURN",
-                ]
-                self.firewall._exec_iptables("filter", dns_pass)
+                fwd_rules.append(f"{proto} dport 53 counter return comment {_nft_quote(f'fw-ac-dns-{proto}')}")
 
-            # Default block for unauthorized LAN/VLAN clients in FW_ACCESS_FWD (instant REJECT)
-            rej_tcp = [
-                "-A",
-                CHAIN_ACCESS_FWD,
-                "-p",
-                "tcp",
-                "-m",
-                "comment",
-                "--comment",
-                "fw-ac-deny-tcp",
-                "-j",
-                "REJECT",
-                "--reject-with",
-                "tcp-reset",
-            ]
-            rej_all = [
-                "-A",
-                CHAIN_ACCESS_FWD,
-                "-m",
-                "comment",
-                "--comment",
-                "fw-ac-deny-all",
-                "-j",
-                "REJECT",
-                "--reject-with",
-                "icmp-port-unreachable",
-            ]
-            self.firewall._exec_iptables("filter", rej_tcp)
-            self.firewall._exec_iptables("filter", rej_all)
+            # Default block for unauthorized LAN/VLAN clients in FW_ACCESS_FWD
+            fwd_rules.append('meta l4proto tcp counter reject with tcp reset comment "fw-ac-deny-tcp"')
+            fwd_rules.append('counter reject with icmpx type port-unreachable comment "fw-ac-deny-all"')
 
             # Redirect unauthorized HTTP port 80 to our Captive Portal web server
-            redir_args = [
-                "-A",
-                CHAIN_PORTAL_NAT,
-                "-p",
-                "tcp",
-                "--dport",
-                "80",
-                "-m",
-                "comment",
-                "--comment",
-                "fw-ac-portal-redir",
-                "-j",
-                "REDIRECT",
-                "--to-ports",
-                panel_port,
-            ]
-            self.firewall._exec_iptables("nat", redir_args)
-            executed.append(f"iptables -t nat {' '.join(redir_args)}")
+            nat_rules.append(f'tcp dport 80 counter redirect to :{panel_port} comment "fw-ac-portal-redir"')
+
+            cmds.append(f"add chain {NFT_FAMILY} {tf} {CHAIN_ACCESS_FWD}")
+            cmds.append(f"flush chain {NFT_FAMILY} {tf} {CHAIN_ACCESS_FWD}")
+            cmds.extend(f"add rule {NFT_FAMILY} {tf} {CHAIN_ACCESS_FWD} {e}" for e in fwd_rules)
+
+            cmds.append(f"add chain {NFT_FAMILY} {tn} {CHAIN_PORTAL_NAT}")
+            cmds.append(f"flush chain {NFT_FAMILY} {tn} {CHAIN_PORTAL_NAT}")
+            cmds.extend(f"add rule {NFT_FAMILY} {tn} {CHAIN_PORTAL_NAT} {e}" for e in nat_rules)
 
             # Hook FW_ACCESS_FWD in filter/FORWARD for each LAN/VLAN -> WAN pair
             if wan_ifaces:
                 for lif in local_ifaces:
                     for wif in wan_ifaces:
-                        j_args = [
-                            "-I",
-                            "FORWARD",
-                            "1",
-                            "-i",
-                            lif,
-                            "-o",
-                            wif,
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"fw-ac-jump-{lif}-{wif}",
-                            "-j",
-                            CHAIN_ACCESS_FWD,
-                        ]
-                        self.firewall._exec_iptables("filter", j_args)
-                        executed.append(f"iptables -t filter {' '.join(j_args)}")
+                        cmds.append(
+                            f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lif)} oifname {_nft_quote(wif)} counter jump {CHAIN_ACCESS_FWD} comment {_nft_quote(f'fw-ac-jump-{lif}-{wif}')}"
+                        )
             else:
                 for lif in local_ifaces:
-                    j_args = [
-                        "-I",
-                        "FORWARD",
-                        "1",
-                        "-i",
-                        lif,
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-ac-jump-{lif}",
-                        "-j",
-                        CHAIN_ACCESS_FWD,
-                    ]
-                    self.firewall._exec_iptables("filter", j_args)
-                    executed.append(f"iptables -t filter {' '.join(j_args)}")
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lif)} counter jump {CHAIN_ACCESS_FWD} comment {_nft_quote(f'fw-ac-jump-{lif}')}"
+                    )
 
             # Hook FW_PORTAL_NAT in nat/PREROUTING for each local interface on TCP 80
             for lif in local_ifaces:
-                nat_j = [
-                    "-I",
-                    "PREROUTING",
-                    "1",
-                    "-i",
-                    lif,
-                    "-p",
-                    "tcp",
-                    "--dport",
-                    "80",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-portal-{lif}",
-                    "-j",
-                    CHAIN_PORTAL_NAT,
-                ]
-                self.firewall._exec_iptables("nat", nat_j)
-                executed.append(f"iptables -t nat {' '.join(nat_j)}")
+                cmds.append(
+                    f"insert rule {NFT_FAMILY} {tn} PREROUTING iifname {_nft_quote(lif)} tcp dport 80 counter jump {CHAIN_PORTAL_NAT} comment {_nft_quote(f'fw-ac-portal-{lif}')}"
+                )
         else:
             self._remove_custom_chain("filter", CHAIN_ACCESS_FWD)
             self._remove_custom_chain("nat", CHAIN_PORTAL_NAT)
 
         # 2. Forced DNS Redirect (port 53 -> local dnsmasq DNS filter) so clients cannot bypass with 8.8.8.8
         if cfg.get("dns_filter_enabled") and cfg.get("force_dns_redirect", True) and local_ifaces:
-            self._reset_custom_chain("nat", CHAIN_DNS_NAT)
+            cmds.append(f"add chain {NFT_FAMILY} {tn} {CHAIN_DNS_NAT}")
+            cmds.append(f"flush chain {NFT_FAMILY} {tn} {CHAIN_DNS_NAT}")
             for proto in ("udp", "tcp"):
-                r_dns = [
-                    "-A",
-                    CHAIN_DNS_NAT,
-                    "-p",
-                    proto,
-                    "--dport",
-                    "53",
-                    "-m",
-                    "comment",
-                    "--comment",
-                    f"fw-ac-dns-redir-{proto}",
-                    "-j",
-                    "REDIRECT",
-                    "--to-ports",
-                    "53",
-                ]
-                self.firewall._exec_iptables("nat", r_dns)
-                executed.append(f"iptables -t nat {' '.join(r_dns)}")
+                cmds.append(f"add rule {NFT_FAMILY} {tn} {CHAIN_DNS_NAT} {proto} dport 53 counter redirect to :53 comment {_nft_quote(f'fw-ac-dns-redir-{proto}')}")
 
             for lif in local_ifaces:
-                # Ensure INPUT allows UDP/TCP 53 even if MAC/Portal itself is disabled
                 for proto, lbl in (("udp", "dnsf-u"), ("tcp", "dnsf-t")):
-                    in_dns = [
-                        "-I",
-                        "INPUT",
-                        "1",
-                        "-i",
-                        lif,
-                        "-p",
-                        proto,
-                        "--dport",
-                        "53",
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-ac-{lbl}-{lif}",
-                        "-j",
-                        "ACCEPT",
-                    ]
-                    self.firewall._exec_iptables("filter", in_dns)
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tf} INPUT iifname {_nft_quote(lif)} {proto} dport 53 counter accept comment {_nft_quote(f'fw-ac-{lbl}-{lif}')}"
+                    )
                 for proto in ("udp", "tcp"):
-                    j_dns = [
-                        "-I",
-                        "PREROUTING",
-                        "1",
-                        "-i",
-                        lif,
-                        "-p",
-                        proto,
-                        "--dport",
-                        "53",
-                        "-m",
-                        "comment",
-                        "--comment",
-                        f"fw-ac-dnsj-{proto}-{lif}",
-                        "-j",
-                        CHAIN_DNS_NAT,
-                    ]
-                    self.firewall._exec_iptables("nat", j_dns)
-                    executed.append(f"iptables -t nat {' '.join(j_dns)}")
+                    cmds.append(
+                        f"insert rule {NFT_FAMILY} {tn} PREROUTING iifname {_nft_quote(lif)} {proto} dport 53 counter jump {CHAIN_DNS_NAT} comment {_nft_quote(f'fw-ac-dnsj-{proto}-{lif}')}"
+                    )
         else:
             self._remove_custom_chain("nat", CHAIN_DNS_NAT)
 
+        if cmds:
+            self.firewall.exec_rule_batch(cmds)
+            executed = [f"nft {c}" for c in cmds]
         return executed
 
     # --- Transparent DNS Sinkhole Filter (dnsmasq drop-in /etc/dnsmasq.d/98-fw-dns-filter.conf) ---

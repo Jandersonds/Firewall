@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _ip_family_keyword, _nft_quote
 from .models import FailoverConfig, ZONE_ROLES, ZonePortConfig, ZonesApplyRequest
 from .network_manager import NetworkManager
 
@@ -63,7 +63,7 @@ def _natural_sort_key(name: str) -> tuple[Any, ...]:
 
 
 class ZonesManager:
-    def __init__(self, settings: Settings, network: NetworkManager, firewall: IptablesManager):
+    def __init__(self, settings: Settings, network: NetworkManager, firewall: NftablesManager):
         self.settings = settings
         self.network = network
         self.firewall = firewall
@@ -313,21 +313,9 @@ class ZonesManager:
     # --- Firewall Rules Generation for 4-Port Dual-WAN + LAN + Backup LAN ---
 
     def _remove_zone_managed_rules(self) -> None:
-        """Delete previous rules tagged with comment prefix 'fw-zone-' so re-apply is idempotent."""
+        """Delete previous rules tagged with comment prefix 'fw-zone-' atomically via handles."""
         for table in ("nat", "filter"):
-            data = self.firewall.list_table(table)
-            for chain in data["chains"]:
-                # Delete from highest line number downwards to preserve indices
-                matching_nums = [
-                    r["num"]
-                    for r in chain["rules"]
-                    if (r.get("comment") or "").startswith("fw-zone-")
-                ]
-                for num in sorted(matching_nums, reverse=True):
-                    try:
-                        self.firewall._exec_iptables(table, ["-D", chain["name"], str(num)])
-                    except IptablesError:
-                        pass
+            self.firewall.delete_rules_by_comment_prefix(table, "fw-zone-")
 
     def _apply_zone_firewall_rules(
         self,
@@ -342,47 +330,23 @@ class ZonesManager:
         except Exception:
             pass
 
+        self.firewall.ensure_base_tables()
         self._remove_zone_managed_rules()
 
         wan_roles = [r for r in ("WAN1", "WAN2") if r in by_role]
         lan_roles = [r for r in ("LAN", "LAN_BACKUP") if r in by_role]
+        tf = TABLE_MAP["filter"]
+        tn = TABLE_MAP["nat"]
+        cmds: list[str] = []
 
         # 1. MASQUERADE on each assigned WAN
         for wr in wan_roles:
             wan_if = by_role[wr].interface
             tag = f"fw-zone-nat-{wr.lower()}"
-            args = [
-                "-A",
-                "POSTROUTING",
-                "-o",
-                wan_if,
-                "-m",
-                "comment",
-                "--comment",
-                tag,
-                "-j",
-                "MASQUERADE",
-            ]
-            self.firewall._exec_iptables("nat", args)
-            executed.append(f"iptables -t nat {' '.join(args)}")
+            cmds.append(f"add rule {NFT_FAMILY} {tn} POSTROUTING oifname {_nft_quote(wan_if)} counter masquerade comment {_nft_quote(tag)}")
 
         # 2. Stateful return traffic in FORWARD
-        ret_args = [
-            "-A",
-            "FORWARD",
-            "-m",
-            "conntrack",
-            "--ctstate",
-            "ESTABLISHED,RELATED",
-            "-m",
-            "comment",
-            "--comment",
-            "fw-zone-fwd-established",
-            "-j",
-            "ACCEPT",
-        ]
-        self.firewall._exec_iptables("filter", ret_args)
-        executed.append(f"iptables -t filter {' '.join(ret_args)}")
+        cmds.append(f'add rule {NFT_FAMILY} {tf} FORWARD ct state established,related counter accept comment "fw-zone-fwd-established"')
 
         # 3. Allow LAN and LAN_BACKUP outbound to WAN1 & WAN2
         for lr in lan_roles:
@@ -390,18 +354,14 @@ class ZonesManager:
             lan_cidr = None
             if lan_p.address:
                 try:
-                    lan_cidr = str(ipaddress.IPv4Interface(lan_p.address).network)
+                    lan_cidr = str(ipaddress.ip_interface(lan_p.address).network)
                 except ValueError:
                     lan_cidr = None
             for wr in wan_roles:
                 wan_if = by_role[wr].interface
                 tag = f"fw-zone-{lr.lower()}-to-{wr.lower()}"
-                fwd = ["-A", "FORWARD", "-i", lan_p.interface, "-o", wan_if]
-                if lan_cidr:
-                    fwd.extend(["-s", lan_cidr])
-                fwd.extend(["-m", "comment", "--comment", tag, "-j", "ACCEPT"])
-                self.firewall._exec_iptables("filter", fwd)
-                executed.append(f"iptables -t filter {' '.join(fwd)}")
+                src_clause = f"{_ip_family_keyword(lan_cidr)} saddr {lan_cidr} " if lan_cidr else ""
+                cmds.append(f"add rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(lan_p.interface)} oifname {_nft_quote(wan_if)} {src_clause}counter accept comment {_nft_quote(tag)}")
 
         # 4. Inter-LAN traffic (LAN <-> LAN_BACKUP)
         if allow_lan_to_backup and "LAN" in by_role and "LAN_BACKUP" in by_role:
@@ -411,39 +371,19 @@ class ZonesManager:
                 (lan_if, bkp_if, "fw-zone-lan-to-backup"),
                 (bkp_if, lan_if, "fw-zone-backup-to-lan"),
             ):
-                fwd = [
-                    "-A",
-                    "FORWARD",
-                    "-i",
-                    src_if,
-                    "-o",
-                    dst_if,
-                    "-m",
-                    "comment",
-                    "--comment",
-                    tag,
-                    "-j",
-                    "ACCEPT",
-                ]
-                self.firewall._exec_iptables("filter", fwd)
-                executed.append(f"iptables -t filter {' '.join(fwd)}")
+                cmds.append(f"add rule {NFT_FAMILY} {tf} FORWARD iifname {_nft_quote(src_if)} oifname {_nft_quote(dst_if)} counter accept comment {_nft_quote(tag)}")
 
+        self.firewall.exec_rule_batch(cmds)
+        executed = [f"nft {c}" for c in cmds]
         return executed
 
     def apply_pbr_rules(self, ports: list[ZonePortConfig], pbr_rules: list[Any]) -> list[str]:
-        """Configure Policy-Based Routing (fwmark + routing tables 101/102) per source CIDR."""
+        """Configure Policy-Based Routing (nftables meta mark + routing tables 101/102) per source CIDR."""
         executed: list[str] = []
         by_role = {p.role: p for p in ports if p.interface}
 
-        # Clear existing fw-pbr-* mangle rules & ip rules
-        try:
-            mdata = self.firewall.list_table("mangle")
-            for c in mdata.get("chains", []):
-                nums = [r["num"] for r in c.get("rules", []) if (r.get("comment") or "").startswith("fw-pbr-")]
-                for num in sorted(nums, reverse=True):
-                    self.firewall._exec_iptables("mangle", ["-D", c["name"], str(num)])
-        except IptablesError:
-            pass
+        self.firewall.ensure_base_tables()
+        self.firewall.delete_rules_by_comment_prefix("mangle", "fw-pbr-")
 
         for table_id, mark_hex in (("101", "0x101"), ("102", "0x102")):
             while self._run([self.settings.ip_bin, "rule", "del", "fwmark", mark_hex, "table", table_id]).returncode == 0:
@@ -463,21 +403,20 @@ class ZonesManager:
                 self._run([self.settings.ip_bin, "route", "replace", "default", "via", gw, "dev", p.interface, "table", table_id])
             self._run([self.settings.ip_bin, "rule", "add", "fwmark", mark_hex, "table", table_id, "priority", table_id])
 
+        tm = TABLE_MAP["mangle"]
+        cmds: list[str] = []
         for idx, r in enumerate(active_rules):
             src = r.source if hasattr(r, "source") else r["source"]
             target_wan = r.target_wan if hasattr(r, "target_wan") else r["target_wan"]
             mark_hex = "0x101" if target_wan == "WAN1" else "0x102"
             tag = f"fw-pbr-{idx}-{target_wan.lower()}"
-            args = [
-                "-A", "PREROUTING", "-s", src,
-                "-m", "comment", "--comment", tag,
-                "-j", "MARK", "--set-mark", mark_hex,
-            ]
-            try:
-                self.firewall._exec_iptables("mangle", args)
-                executed.append(f"iptables -t mangle {' '.join(args)}")
-            except IptablesError:
-                pass
+            fam = _ip_family_keyword(src)
+            cmds.append(f"add rule {NFT_FAMILY} {tm} PREROUTING {fam} saddr {src} meta mark set {mark_hex} counter comment {_nft_quote(tag)}")
+        try:
+            self.firewall.exec_rule_batch(cmds)
+            executed = [f"nft {c}" for c in cmds]
+        except NftablesError:
+            pass
         return executed
 
     def apply_zones(self, req: ZonesApplyRequest, actor: str) -> dict[str, Any]:

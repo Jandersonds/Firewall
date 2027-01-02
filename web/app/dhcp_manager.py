@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .config import Settings
-from .iptables_manager import IptablesError, IptablesManager
+from .nftables_manager import NFT_FAMILY, TABLE_MAP, NftablesError, NftablesManager, _nft_quote, parse_nft_chain_counters
 from .models import DhcpPoolConfig, DhcpPoolsUpdateRequest, DhcpReservation
 from .network_manager import NetworkManager
 from .vlan_manager import VlanManager
@@ -49,7 +49,7 @@ class HostTrafficTracker:
     without touching the filter table.
     """
 
-    def __init__(self, settings: Settings, firewall: IptablesManager):
+    def __init__(self, settings: Settings, firewall: NftablesManager):
         self.settings = settings
         self.firewall = firewall
         self.state_file = settings.data_dir / "host_traffic.json"
@@ -108,53 +108,47 @@ class HostTrafficTracker:
 
     @staticmethod
     def _parse_chain_counters(output: str, direction: str) -> dict[str, tuple[int, int]]:
-        """Parse `iptables -t mangle -L <chain> -v -n -x` output into {ip: (packets, bytes)}."""
+        """Parse nftables JSON chain counters (or textual nft chain output) into {ip: (packets, bytes)}."""
+        raw = (output or "").strip()
+        if raw.startswith("{"):
+            try:
+                return parse_nft_chain_counters(json.loads(raw), direction)
+            except json.JSONDecodeError:
+                return {}
         parsed: dict[str, tuple[int, int]] = {}
-        for raw_line in (output or "").splitlines():
+        for raw_line in raw.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("Chain ") or line.startswith("pkts"):
+            if not line:
                 continue
-            parts = line.split()
-            if len(parts) < 9:
-                continue
-            if not (parts[0].isdigit() and parts[1].isdigit()):
-                continue
-            pkts = int(parts[0])
-            nbytes = int(parts[1])
-
             ip_match = _ACCT_COMMENT_RE.search(line)
-            if ip_match:
-                ip = ip_match.group(1)
-            else:
-                # Fallback to source column (index 7) for upload or destination (index 8) for download
-                cand = parts[7] if direction == "up" else parts[8]
-                if not _IPV4_SIMPLE_RE.match(cand) or cand == "0.0.0.0":
-                    continue
-                ip = cand
-            parsed[ip] = (pkts, nbytes)
+            cnt_match = re.search(r"packets\s+(\d+)\s+bytes\s+(\d+)", line)
+            if ip_match and cnt_match:
+                parsed[ip_match.group(1)] = (int(cnt_match.group(1)), int(cnt_match.group(2)))
         return parsed
 
     def _read_or_create_chain(self, chain_name: str, hook_chain: str, ensure_jump: bool) -> Optional[str]:
-        created = False
+        tm = TABLE_MAP["mangle"]
         try:
-            out = self.firewall._exec_iptables("mangle", ["-L", chain_name, "-v", "-n", "-x"])
-        except IptablesError:
+            self.firewall.ensure_base_tables()
+            data = self.firewall.list_chain_json("mangle", chain_name)
+        except NftablesError:
             try:
-                self.firewall._exec_iptables("mangle", ["-N", chain_name])
-                created = True
-                out = self.firewall._exec_iptables("mangle", ["-L", chain_name, "-v", "-n", "-x"])
-            except IptablesError:
+                self.firewall.ensure_chain("mangle", chain_name)
+                data = self.firewall.list_chain_json("mangle", chain_name)
+            except NftablesError:
                 return None
 
-        if created or ensure_jump:
+        if ensure_jump:
             try:
-                self.firewall._exec_iptables("mangle", ["-C", hook_chain, "-j", chain_name])
-            except IptablesError:
-                try:
-                    self.firewall._exec_iptables("mangle", ["-I", hook_chain, "1", "-j", chain_name])
-                except IptablesError:
-                    return None
-        return out
+                m_tbl = self.firewall.list_table("mangle")
+                hook_obj = next((c for c in m_tbl["chains"] if c["name"] == hook_chain), {"rules": []})
+                if not any(r.get("target") == chain_name for r in hook_obj.get("rules", [])):
+                    self.firewall.exec_rule_batch([
+                        f'insert rule {NFT_FAMILY} {tm} {hook_chain} counter jump {chain_name} comment "fw-acct-jump-{chain_name.lower()}"'
+                    ])
+            except NftablesError:
+                return None
+        return json.dumps(data)
 
     def _ensure_host_rules(
         self,
@@ -173,47 +167,20 @@ class HostTrafficTracker:
             if len(valid_ips) >= MAX_TRACKED_HOSTS:
                 break
 
+        tm = TABLE_MAP["mangle"]
+        cmds: list[str] = []
         for ip in valid_ips:
             if ip not in present_up and len(present_up) < MAX_TRACKED_HOSTS:
-                try:
-                    self.firewall._exec_iptables(
-                        "mangle",
-                        [
-                            "-A",
-                            ACCT_CHAIN_UP,
-                            "-s",
-                            ip,
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"{ACCT_COMMENT_UP}{ip}",
-                            "-j",
-                            "RETURN",
-                        ],
-                    )
-                    present_up.add(ip)
-                except IptablesError:
-                    pass
+                cmds.append(f'add rule {NFT_FAMILY} {tm} {ACCT_CHAIN_UP} ip saddr {ip} counter return comment "{ACCT_COMMENT_UP}{ip}"')
+                present_up.add(ip)
             if ip not in present_down and len(present_down) < MAX_TRACKED_HOSTS:
-                try:
-                    self.firewall._exec_iptables(
-                        "mangle",
-                        [
-                            "-A",
-                            ACCT_CHAIN_DOWN,
-                            "-d",
-                            ip,
-                            "-m",
-                            "comment",
-                            "--comment",
-                            f"{ACCT_COMMENT_DOWN}{ip}",
-                            "-j",
-                            "RETURN",
-                        ],
-                    )
-                    present_down.add(ip)
-                except IptablesError:
-                    pass
+                cmds.append(f'add rule {NFT_FAMILY} {tm} {ACCT_CHAIN_DOWN} ip daddr {ip} counter return comment "{ACCT_COMMENT_DOWN}{ip}"')
+                present_down.add(ip)
+        if cmds:
+            try:
+                self.firewall.exec_rule_batch(cmds)
+            except NftablesError:
+                pass
 
     def tracked_ips(self) -> list[str]:
         with self._lock:
@@ -330,8 +297,8 @@ class HostTrafficTracker:
         with self._lock:
             for chain in (ACCT_CHAIN_UP, ACCT_CHAIN_DOWN):
                 try:
-                    self.firewall._exec_iptables("mangle", ["-Z", chain])
-                except IptablesError:
+                    self.firewall.zero_counters("mangle", chain, actor="system")
+                except NftablesError:
                     pass
             self._totals = {}
             self._last_kernel = {}
@@ -381,7 +348,7 @@ class DhcpHostManager:
         self,
         settings: Settings,
         network: NetworkManager,
-        firewall: IptablesManager,
+        firewall: NftablesManager,
         zones: ZonesManager,
         vlans: VlanManager,
         leases_file: Path = DNSMASQ_LEASES_FILE,
@@ -671,43 +638,17 @@ class DhcpHostManager:
 
     def _sync_dhcp_input_rules(self, enabled_ifaces: list[str]) -> list[str]:
         """Allow UDP/67-68 on local DHCP interfaces so INPUT=DROP never breaks DHCP."""
-        data = self.firewall.list_table("filter")
-        for chain in data["chains"]:
-            if chain["name"] != "INPUT":
-                continue
-            nums = [
-                r["num"]
-                for r in chain["rules"]
-                if (r.get("comment") or "").startswith("fw-dhcp-allow-")
-            ]
-            for num in sorted(nums, reverse=True):
-                try:
-                    self.firewall._exec_iptables("filter", ["-D", "INPUT", str(num)])
-                except IptablesError:
-                    pass
-
-        executed: list[str] = []
-        for iface in enabled_ifaces:
-            args = [
-                "-I",
-                "INPUT",
-                "1",
-                "-i",
-                iface,
-                "-p",
-                "udp",
-                "--dport",
-                "67:68",
-                "-m",
-                "comment",
-                "--comment",
-                f"fw-dhcp-allow-{iface}",
-                "-j",
-                "ACCEPT",
-            ]
-            self.firewall._exec_iptables("filter", args)
-            executed.append(f"iptables -t filter {' '.join(args)}")
-        return executed
+        self.firewall.ensure_base_tables()
+        self.firewall.delete_rules_by_comment_prefix("filter", "fw-dhcp-allow-", ("INPUT",))
+        if not enabled_ifaces:
+            return []
+        tf = TABLE_MAP["filter"]
+        cmds = [
+            f"insert rule {NFT_FAMILY} {tf} INPUT iifname {_nft_quote(iface)} udp dport 67-68 counter accept comment {_nft_quote(f'fw-dhcp-allow-{iface}')}"
+            for iface in enabled_ifaces
+        ]
+        self.firewall.exec_rule_batch(cmds)
+        return [f"nft {c}" for c in cmds]
 
     def _apply_dnsmasq(self, cfg: dict[str, Any], ensure_firewall_rules: bool = True) -> dict[str, Any]:
         enabled_pools = [p for p in cfg.get("pools", []) if p.get("enabled")]
@@ -918,7 +859,7 @@ class DhcpHostManager:
         blocked: dict[str, dict[str, Any]] = {}
         try:
             data = self.firewall.list_table("filter")
-        except IptablesError:
+        except NftablesError:
             return blocked
 
         for chain in data["chains"]:
@@ -1220,25 +1161,16 @@ class DhcpHostManager:
             if validated_ip in blocked:
                 return {"blocked": True, "ip": validated_ip, "already_blocked": True}
 
-            args = [
-                "-I",
-                "FORWARD",
-                "1",
-                "-s",
-                validated_ip,
-                "-m",
-                "comment",
-                "--comment",
-                comment[:128],
-                "-j",
-                "DROP",
-            ]
-            self.firewall._exec_iptables("filter", args)
+            tf = TABLE_MAP["filter"]
+            self.firewall.ensure_base_tables()
+            self.firewall.exec_rule_batch([
+                f"insert rule {NFT_FAMILY} {tf} FORWARD ip saddr {validated_ip} counter drop comment {_nft_quote(comment[:128])}"
+            ])
             self.firewall._dirty = True
             self.firewall.log_audit(
                 actor,
                 "block_host",
-                f"Host {validated_ip} bloqueado em filter/FORWARD" + (f" ({reason})" if reason else ""),
+                f"Host {validated_ip} bloqueado em fw_filter/FORWARD" + (f" ({reason})" if reason else ""),
                 table="filter",
             )
             return {"blocked": True, "ip": validated_ip}
@@ -1251,19 +1183,7 @@ class DhcpHostManager:
 
         tag = f"{HOST_BLOCK_PREFIX}{validated_ip}"
         with self._lock:
-            data = self.firewall.list_table("filter")
-            removed = 0
-            for chain in data["chains"]:
-                if chain["name"] != "FORWARD":
-                    continue
-                nums = [
-                    r["num"]
-                    for r in chain["rules"]
-                    if (r.get("comment") or "").startswith(tag)
-                ]
-                for num in sorted(nums, reverse=True):
-                    self.firewall._exec_iptables("filter", ["-D", "FORWARD", str(num)])
-                    removed += 1
+            removed = self.firewall.delete_rules_by_comment_prefix("filter", tag, ("FORWARD",))
             if removed == 0:
                 raise DhcpError(f"Host {validated_ip} não possui regra de bloqueio ativa.")
             self.firewall._dirty = True

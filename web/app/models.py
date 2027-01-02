@@ -1,4 +1,4 @@
-"""Pydantic schemas and strict validation for iptables and network operations."""
+"""Pydantic schemas and strict validation for nftables (inet IPv4/IPv6) and network operations."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ BUILTIN_CHAINS: dict[str, tuple[str, ...]] = {
     "nat": ("PREROUTING", "INPUT", "OUTPUT", "POSTROUTING"),
     "mangle": ("PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"),
 }
-VALID_PROTOCOLS = ("all", "tcp", "udp", "icmp", "gre", "esp", "ah")
+VALID_PROTOCOLS = ("all", "tcp", "udp", "icmp", "icmpv6", "gre", "esp", "ah")
 VALID_STATES = ("NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED")
 VALID_REJECT_WITH = (
     "icmp-port-unreachable",
@@ -46,10 +46,11 @@ def validate_ip_or_cidr(value: Optional[str], allow_negation: bool = True) -> Op
         neg = True
         cleaned = cleaned[1:].strip()
     try:
-        net = ipaddress.IPv4Network(cleaned, strict=False)
+        net = ipaddress.ip_network(cleaned, strict=False)
     except ValueError as exc:
-        raise ValueError(f"Endereço IPv4 ou CIDR inválido: '{value}'") from exc
-    normalized = str(net.network_address) if net.prefixlen == 32 else str(net)
+        raise ValueError(f"Endereço IP/CIDR inválido: '{value}'") from exc
+    max_prefix = 32 if net.version == 4 else 128
+    normalized = str(net.network_address) if net.prefixlen == max_prefix else str(net)
     return f"!{normalized}" if neg else normalized
 
 
@@ -85,7 +86,22 @@ def validate_nat_endpoint(value: Optional[str]) -> Optional[str]:
     cleaned = value.strip()
     if not cleaned:
         return None
-    if ":" in cleaned:
+    # Bracketed IPv6 with optional port: [2001:db8::1]:80
+    if cleaned.startswith("[") and "]" in cleaned:
+        ip_part, rest = cleaned[1:].split("]", 1)
+        try:
+            ipaddress.IPv6Address(ip_part)
+        except ValueError as exc:
+            raise ValueError(f"IPv6 inválido no endpoint NAT: '{ip_part}'") from exc
+        if not rest:
+            return f"[{ip_part}]"
+        if rest.startswith(":"):
+            port_part = rest[1:]
+            if port_part.isdigit() and 1 <= int(port_part) <= 65535:
+                return f"[{ip_part}]:{port_part}"
+        raise ValueError(f"Porta NAT inválida: '{rest}'")
+
+    if cleaned.count(":") == 1:
         ip_part, port_part = cleaned.rsplit(":", 1)
         try:
             ipaddress.IPv4Address(ip_part)
@@ -101,10 +117,10 @@ def validate_nat_endpoint(value: Optional[str]) -> Optional[str]:
         return f"{ip_part}:{port_part}"
 
     try:
-        ipaddress.IPv4Address(cleaned)
+        ip_obj = ipaddress.ip_address(cleaned)
     except ValueError as exc:
-        raise ValueError(f"Endereço IPv4 NAT inválido: '{cleaned}'") from exc
-    return cleaned
+        raise ValueError(f"Endereço IP NAT inválido: '{cleaned}'") from exc
+    return str(ip_obj)
 
 
 class LoginRequest(BaseModel):
@@ -120,7 +136,7 @@ class RuleCreate(BaseModel):
     out_interface: Optional[str] = None
     source: Optional[str] = None
     destination: Optional[str] = None
-    protocol: Literal["all", "tcp", "udp", "icmp", "gre", "esp", "ah"] = "all"
+    protocol: Literal["all", "tcp", "udp", "icmp", "icmpv6", "gre", "esp", "ah"] = "all"
     sport: Optional[str] = None
     dport: Optional[str] = None
     states: list[Literal["NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED"]] = Field(
@@ -1523,6 +1539,23 @@ class ZeekSiemSettingsUpdate(BaseModel):
     siem_host: str = ""
     siem_port: int = Field(default=12201, ge=1, le=65535)
     siem_sources: list[str] = Field(default_factory=lambda: ["audit", "suricata", "crowdsec", "zeek", "dnsbl"])
+
+
+# --- v8.0 Phase 1: Native nftables Sets ---
+
+
+class NftSetElementRequest(BaseModel):
+    element: str = Field(..., min_length=3, max_length=64)
+    timeout: Optional[str] = Field(default=None, max_length=12)
+
+    @field_validator("element")
+    @classmethod
+    def check_elem(cls, value: str) -> str:
+        validated = validate_ip_or_cidr(value, allow_negation=False)
+        if not validated:
+            raise ValueError("IP/CIDR inválido para o set nftables.")
+        return validated
+
 
 
 
