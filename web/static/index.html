@@ -88,13 +88,9 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           <span>Monitor de Hosts</span>
         </button>
-        <button class="nav-item" data-view="access" id="nav-access">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>
-          <span>Acesso (MAC &amp; Portal)</span>
-        </button>
         <button class="nav-item" data-view="proxy" id="nav-proxy">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
-          <span>Proxy &amp; Filtro Web</span>
+          <span>Proxy, Portal &amp; Web</span>
         </button>
         <button class="nav-item" data-view="rules" id="nav-rules">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
@@ -679,161 +675,394 @@
           </section>
         </section>
 
-        <!-- VIEW: ACCESS CONTROL (MAC WHITELIST + CAPTIVE PORTAL + DNS FILTER — ZERO WINDOWS CONFIG) -->
-        <section id="view-access" class="view hidden">
+        <!-- VIEW: UNIFIED PROXY, CAPTIVE PORTAL & WEB FILTER -->
+        <section id="view-proxy" class="view hidden">
+          <!-- 4 Unified KPI Tiles -->
           <div class="metrics-strip">
             <article class="metric-card">
-              <span class="metric-label">Controle de Acesso</span>
+              <span class="metric-label">Motor Proxy (Squid)</span>
+              <strong id="proxy-metric-service" class="metric-value mono">—</strong>
+              <span id="proxy-metric-port" class="metric-sub mono">Porta 3128</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Acesso (Portal &amp; MAC)</span>
               <strong id="ac-metric-status" class="metric-value mono">DESATIVADO</strong>
-              <span id="ac-metric-mode" class="metric-sub">Sem configurar proxy no Windows</span>
+              <span id="ac-metric-mode" class="metric-sub">0 MACs · 0 sessões</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">MACs Autorizados</span>
-              <strong id="ac-metric-macs" class="metric-value mono">0</strong>
-              <span class="metric-sub">Acesso direto sem login</span>
+              <span class="metric-label">Pessoas &amp; Políticas</span>
+              <strong id="proxy-metric-users" class="metric-value mono">0</strong>
+              <span id="proxy-metric-groups" class="metric-sub">0 grupos · 0 categorias</span>
             </article>
             <article class="metric-card">
-              <span class="metric-label">Sessões Portal Cativo</span>
-              <strong id="ac-metric-sessions" class="metric-value mono">0</strong>
-              <span id="ac-metric-users-count" class="metric-sub">0 usuários cadastrados</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Filtro DNS (Sem Proxy)</span>
+              <span class="metric-label">Filtro DNS (Porta 53)</span>
               <strong id="ac-metric-dns" class="metric-value mono">DESATIVADO</strong>
               <span id="ac-metric-dns-count" class="metric-sub">0 domínios bloqueados</span>
             </article>
           </div>
 
-          <div class="toolbar">
-            <div class="segmented-tabs" role="tablist" aria-label="Seções do Controle de Acesso">
-              <button type="button" class="seg-tab ac-subtab active" data-ac-tab="general">Geral &amp; Portal Cativo</button>
-              <button type="button" class="seg-tab ac-subtab" data-ac-tab="macs">MACs Liberados</button>
-              <button type="button" class="seg-tab ac-subtab" data-ac-tab="sessions">Sessões Ativas</button>
-              <button type="button" class="seg-tab ac-subtab" data-ac-tab="dns">Filtro DNS (Sem Proxy)</button>
+          <!-- Live Traffic Inspection Pipeline Strip -->
+          <div class="web-pipeline">
+            <div class="web-pipeline-flow">
+              <span class="pipe-node static">Clientes LAN / VLAN</span>
+              <span class="pipe-arrow">→</span>
+              <button type="button" id="pipe-portal" class="pipe-node" data-web-tab-jump="mode">
+                <span class="pipe-dot"></span>
+                <span>MAC &amp; Portal: <strong id="pipe-portal-text">OFF</strong></span>
+              </button>
+              <span class="pipe-arrow">→</span>
+              <button type="button" id="pipe-squid" class="pipe-node" data-web-tab-jump="mode">
+                <span class="pipe-dot"></span>
+                <span>Squid: <strong id="pipe-squid-text">OFF</strong></span>
+              </button>
+              <span class="pipe-arrow">→</span>
+              <button type="button" id="pipe-dns" class="pipe-node" data-web-tab-jump="filters">
+                <span class="pipe-dot"></span>
+                <span>DNS 53: <strong id="pipe-dns-text">OFF</strong></span>
+              </button>
+              <span class="pipe-arrow">→</span>
+              <span class="pipe-node static">Internet</span>
             </div>
-            <div class="toolbar-right">
-              <a id="ac-portal-preview-link" href="/portal" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">Abrir Página /portal ↗</a>
+            <div class="action-row">
+              <a id="ac-portal-preview-link" href="/portal" target="_blank" rel="noopener" class="btn btn-secondary btn-xs">Abrir /portal ↗</a>
+              <button type="button" id="btn-proxy-test" class="btn btn-ghost btn-xs">Diagnosticar Proxy</button>
             </div>
           </div>
 
-          <form id="ac-settings-form" class="form-stack">
-            <!-- Access Control Subtab: General & Captive Portal -->
-            <div id="ac-pane-general" class="ac-pane">
+          <!-- Unified 6-Tab Bar -->
+          <div class="web-tabs-bar">
+            <div class="web-tabs" role="tablist" aria-label="Controle Web, Proxy e Portal">
+              <button type="button" class="web-tab active" data-web-tab="mode">Modo &amp; Controle</button>
+              <button type="button" class="web-tab" data-web-tab="users">
+                Usuários &amp; Sessões
+                <span id="wtab-count-sessions" class="web-tab-count">0</span>
+              </button>
+              <button type="button" class="web-tab" data-web-tab="macs">
+                MACs &amp; Dispositivos
+                <span id="wtab-count-macs" class="web-tab-count">0</span>
+              </button>
+              <button type="button" class="web-tab" data-web-tab="groups">
+                Grupos &amp; Regras
+                <span id="wtab-count-groups" class="web-tab-count">0</span>
+              </button>
+              <button type="button" class="web-tab" data-web-tab="filters">Filtros (Web &amp; DNS)</button>
+              <button type="button" class="web-tab" data-web-tab="logs">Logs em Tempo Real</button>
+            </div>
+          </div>
+
+          <!-- Diagnostic / Warning Banners -->
+          <div id="proxy-no-users-warn" class="alert-banner alert-warning hidden" style="border-radius:8px;">
+            <div class="alert-text">
+              <strong>Atenção:</strong> Nenhum usuário ativo cadastrado. Crie pelo menos 1 usuário na aba <strong>Usuários &amp; Sessões</strong> para liberar logins no Portal ou Proxy.
+            </div>
+          </div>
+          <div id="proxy-test-result" class="cmd-preview hidden">
+            <span class="cmd-preview-label">Diagnóstico do Proxy / Squid</span>
+            <code id="proxy-test-output" class="mono">—</code>
+          </div>
+
+          <!-- TAB 1: MODE & UNIFIED CONTROL -->
+          <div id="web-pane-mode" class="web-pane">
+            <!-- 3 Visual Quick Mode Presets -->
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Escolha o Modo de Operação da Rede</h2>
+                  <p class="panel-subtitle">Clique em um perfil abaixo para pré-configurar automaticamente Portal Cativo, Squid e DNS — depois basta clicar em salvar.</p>
+                </div>
+                <span id="proxy-sni-badge" class="badge badge-neutral">OpenSSL SNI</span>
+              </div>
+
+              <div class="mode-cards-grid">
+                <button type="button" class="mode-card" id="mode-card-transparent" data-select-web-mode="transparent">
+                  <div class="mode-card-head">
+                    <span class="mode-card-title">Transparente SNI + Portal / MAC</span>
+                    <span class="badge badge-accept">Recomendado</span>
+                  </div>
+                  <p class="mode-card-desc">Filtra HTTP e HTTPS (SNI) por pessoa e por grupo <strong>sem configurar proxy no Windows</strong> e sem instalar certificado CA.</p>
+                  <div class="mode-card-tags">
+                    <span class="mode-tag">Zero config Windows</span>
+                    <span class="mode-tag">HTTP 3129 · SNI 3130</span>
+                    <span class="mode-tag">Portal / MAC</span>
+                  </div>
+                </button>
+
+                <button type="button" class="mode-card" id="mode-card-mac-dns" data-select-web-mode="mac_dns">
+                  <div class="mode-card-head">
+                    <span class="mode-card-title">Somente MAC + Filtro DNS</span>
+                    <span class="badge badge-nat">Leve</span>
+                  </div>
+                  <p class="mode-card-desc">Libera apenas MACs autorizados no firewall e bloqueia categorias/sites direto no DNS (<code>dnsmasq</code> porta 53), sem Squid.</p>
+                  <div class="mode-card-tags">
+                    <span class="mode-tag">Sem Squid</span>
+                    <span class="mode-tag">Whitelist MAC</span>
+                    <span class="mode-tag">DNS Forçado 53</span>
+                  </div>
+                </button>
+
+                <button type="button" class="mode-card" id="mode-card-explicit" data-select-web-mode="explicit">
+                  <div class="mode-card-head">
+                    <span class="mode-card-title">Proxy Explícito Autenticado</span>
+                    <span class="badge badge-neutral">Clássico</span>
+                  </div>
+                  <p class="mode-card-desc">Proxy Squid tradicional na porta <code>3128</code> com popup de login HTTP 407, detecção automática WPAD (DHCP 252) e bloqueio direto 80/443.</p>
+                  <div class="mode-card-tags">
+                    <span class="mode-tag">Porta 3128</span>
+                    <span class="mode-tag">WPAD DHCP 252</span>
+                    <span class="mode-tag">Auth 407</span>
+                  </div>
+                </button>
+              </div>
+            </section>
+
+            <!-- 2-Column Clean Unified Controls: Access/Portal (Left) + Squid/SNI (Right) -->
+            <div class="split-grid">
+              <!-- Left: Captive Portal & MAC Access -->
               <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Controle por MAC &amp; Portal Cativo (Zero Configuração no Windows)</h2>
-                    <p class="panel-subtitle">Libera apenas MACs autorizados ou exige login web automático no navegador — sem precisar abrir <code>inetcpl.cpl</code> ou configurar proxy nas máquinas.</p>
+                <form id="ac-settings-form" class="form-stack">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Controle de Acesso &amp; Portal Cativo</h2>
+                      <p class="panel-subtitle">Quem pode navegar: MACs autorizados ou login web em <code>/portal</code>.</p>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Acesso</button>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar</button>
-                </div>
 
-                <div class="form-row-3">
-                  <div class="field">
-                    <label class="switch-control">
-                      <input type="checkbox" id="ac-enabled" />
-                      <span>Ativar Controle de Acesso</span>
-                    </label>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label class="switch-control">
+                        <input type="checkbox" id="ac-enabled" />
+                        <span>Ativar Portal / MAC</span>
+                      </label>
+                    </div>
+                    <div class="field">
+                      <label for="ac-mode">Regra de Liberação</label>
+                      <select id="ac-mode">
+                        <option value="mac_and_portal">MACs + Login Portal</option>
+                        <option value="mac_only">Somente MACs Liberados</option>
+                      </select>
+                    </div>
                   </div>
-                  <div class="field">
-                    <label for="ac-mode">Modo de Operação</label>
-                    <select id="ac-mode">
-                      <option value="mac_and_portal">MACs Liberados + Portal Cativo (Login Web)</option>
-                      <option value="mac_only">Somente MACs Liberados (Bloqueio por MAC)</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="ac-timeout">Expiração da Sessão (minutos)</label>
-                    <input id="ac-timeout" class="mono" type="number" min="0" max="10080" value="480" />
-                  </div>
-                </div>
 
-                <div class="form-row-2 mt-md">
-                  <div class="field">
-                    <label for="ac-portal-title">Título da Tela do Portal</label>
-                    <input id="ac-portal-title" type="text" value="FW — Acesso à Internet" />
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="ac-portal-title">Título da Tela <code>/portal</code></label>
+                      <input id="ac-portal-title" type="text" value="FW — Acesso à Internet" />
+                    </div>
+                    <div class="field">
+                      <label for="ac-timeout">Expiração da Sessão (min)</label>
+                      <input id="ac-timeout" class="mono" type="number" min="0" max="10080" value="480" />
+                    </div>
                   </div>
+
                   <div class="field">
-                    <label for="ac-portal-msg">Mensagem de Boas-vindas</label>
+                    <label for="ac-portal-msg">Mensagem de Boas-vindas do Portal</label>
                     <input id="ac-portal-msg" type="text" value="Informe seu usuário e senha para liberar o acesso à rede." />
                   </div>
-                </div>
-
-                <div class="cmd-preview mt-md">
-                  <span class="cmd-preview-label">Como funciona para os clientes</span>
-                  <code id="ac-how-hint" class="mono">MACs liberados navegam direto. Demais dispositivos abrem o navegador → redirecionamento automático para /portal usando os usuários cadastrados em Proxy &amp; Filtro Web → Usuários.</code>
-                </div>
-
-                <div class="action-row mt-md">
-                  <button type="button" class="btn btn-secondary btn-sm" data-goto="proxy">Gerenciar Usuários de Login →</button>
-                </div>
+                </form>
               </section>
-            </div>
 
-            <!-- Access Control Subtab: Transparent DNS Filter -->
-            <div id="ac-pane-dns" class="ac-pane hidden">
+              <!-- Right: Squid Proxy & Transparent SNI Engine -->
               <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Filtro de Sites &amp; Categorias via DNS (Sem Proxy no Windows)</h2>
-                    <p class="panel-subtitle">Bloqueia categorias e domínios direto no <code>dnsmasq</code> — funciona em HTTP e HTTPS no Windows, Linux, Android e iPhone sem configurar proxy.</p>
+                <form id="proxy-settings-form" class="form-stack">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Motor Proxy &amp; Inspeção HTTPS SNI</h2>
+                      <p class="panel-subtitle">Aplica categorias, domínios e horários por pessoa e por grupo.</p>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Proxy</button>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Filtro DNS</button>
-                </div>
 
-                <div class="zones-options" style="margin-top:0;padding-top:0;border-top:0;">
-                  <label class="checkbox-row">
-                    <input id="ac-dns-enabled" type="checkbox" />
-                    <span><strong>Ativar Filtro DNS Transparente</strong> (<code>/etc/dnsmasq.d/98-fw-dns-filter.conf</code>)</span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input id="ac-dns-force" type="checkbox" checked />
-                    <span><strong>Forçar DNS do Firewall (porta 53):</strong> redireciona consultas <code>UDP/TCP 53</code> da rede local no <code>iptables</code> para impedir burla trocando DNS para <code>8.8.8.8</code></span>
-                  </label>
-                </div>
-
-                <div class="field mt-md">
-                  <label for="ac-dns-upstreams">Servidores DNS Upstream (separados por vírgula)</label>
-                  <input id="ac-dns-upstreams" class="mono" type="text" value="1.1.1.1, 8.8.8.8" placeholder="1.1.1.1, 8.8.8.8" />
-                </div>
-
-                <div class="field mt-md">
-                  <label>Categorias Bloqueadas por DNS</label>
-                  <div id="ac-dns-cats" class="chip-checkboxes"></div>
-                </div>
-
-                <div class="form-row-2 mt-md">
-                  <div class="field">
-                    <label for="ac-dns-blocked">Domínios Extras Bloqueados (1 por linha)</label>
-                    <textarea id="ac-dns-blocked" class="mono" rows="4" placeholder="facebook.com&#10;tiktok.com&#10;bet365.com"></textarea>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label class="switch-control">
+                        <input type="checkbox" id="proxy-enabled" />
+                        <span>Ativar Servidor Squid</span>
+                      </label>
+                    </div>
+                    <div class="field">
+                      <label class="switch-control">
+                        <input type="checkbox" id="proxy-transparent-mode" />
+                        <span>Modo Transparente SNI</span>
+                      </label>
+                    </div>
                   </div>
-                  <div class="field">
-                    <label for="ac-dns-allowed">Exceções Sempre Liberadas (1 por linha)</label>
-                    <textarea id="ac-dns-allowed" class="mono" rows="4" placeholder="youtube.com&#10;gov.br"></textarea>
+
+                  <div class="form-row-3" id="proxy-transparent-ports-row">
+                    <div class="field">
+                      <label for="proxy-t-http-port">HTTP Transparente</label>
+                      <input id="proxy-t-http-port" class="mono" type="number" min="1024" max="65535" value="3129" />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-t-https-port">HTTPS SNI</label>
+                      <input id="proxy-t-https-port" class="mono" type="number" min="1024" max="65535" value="3130" />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-port">Porta Explícita</label>
+                      <input id="proxy-port" class="mono" type="number" min="1024" max="65535" value="3128" />
+                    </div>
                   </div>
-                </div>
+
+                  <details class="advanced-drawer">
+                    <summary>Opções avançadas (Auth explícita, WPAD, sub-redes e bypass)</summary>
+                    <div class="advanced-drawer-body">
+                      <div class="field">
+                        <label for="proxy-realm">Título do Login Explícito (Realm 407)</label>
+                        <input id="proxy-realm" type="text" value="FW Proxy - Autenticacao Obrigatoria" />
+                      </div>
+                      <label class="checkbox-row">
+                        <input id="proxy-require-auth" type="checkbox" checked />
+                        <span>Exigir usuário e senha (<code>basic_ncsa_auth</code>) na porta explícita <code>3128</code></span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="proxy-wpad-dhcp" type="checkbox" checked />
+                        <span>Anunciar WPAD via DHCP (opção 252) quando em modo explícito</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="proxy-ensure-input" type="checkbox" checked />
+                        <span>Liberar automaticamente as portas do proxy em <code>filter/INPUT</code></span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="proxy-force-block" type="checkbox" />
+                        <span>Forçar proxy explícito bloqueando <code>TCP 80,443</code> diretos (se Transparente desligado)</span>
+                      </label>
+                      <div class="form-row-2">
+                        <div class="field">
+                          <label for="proxy-subnets">Sub-redes Permitidas (1 CIDR/linha)</label>
+                          <textarea id="proxy-subnets" class="mono" rows="2" placeholder="10.10.20.0/24"></textarea>
+                        </div>
+                        <div class="field">
+                          <label for="proxy-bypass">IPs com Bypass Total (1/linha)</label>
+                          <textarea id="proxy-bypass" class="mono" rows="2" placeholder="10.10.20.10"></textarea>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+                </form>
               </section>
             </div>
-          </form>
+          </div>
 
-          <!-- Access Control Subtab: Authorized MACs -->
-          <div id="ac-pane-macs" class="ac-pane hidden">
+          <!-- TAB 2: USERS & ACTIVE PORTAL SESSIONS -->
+          <div id="web-pane-users" class="web-pane hidden">
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>Sessões Ativas no Portal Cativo</h2>
+                  <p class="panel-subtitle">Pessoas autenticadas em <code>/portal</code> — o grupo de cada usuário é aplicado automaticamente na inspeção SNI.</p>
+                </div>
+                <button type="button" id="btn-ac-sessions-refresh" class="btn btn-secondary btn-xs">Atualizar</button>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Usuário</th>
+                      <th>Grupo Aplicado</th>
+                      <th>IP</th>
+                      <th>MAC</th>
+                      <th>Login (UTC)</th>
+                      <th>Expira em</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="ac-sessions-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
             <div class="split-grid-wide">
               <section class="panel">
                 <div class="panel-header">
                   <div>
-                    <h2>Lista de MACs Autorizados (Whitelist)</h2>
-                    <p class="panel-subtitle">Dispositivos nesta lista têm acesso direto à Internet mesmo sem digitar login no Portal Cativo.</p>
+                    <h2>Usuários de Acesso (Portal &amp; Proxy)</h2>
+                    <p class="panel-subtitle">Mesmo login e senha usados tanto no Portal Cativo quanto no Proxy Squid.</p>
                   </div>
                 </div>
                 <div class="table-wrap">
                   <table class="data-table">
                     <thead>
                       <tr>
-                        <th>Endereço MAC</th>
-                        <th>Descrição / Equipamento</th>
-                        <th>Grupo de Regras</th>
-                        <th>IP Ref.</th>
+                        <th>Usuário</th>
+                        <th>Nome</th>
+                        <th>Grupo</th>
+                        <th>Exceções</th>
+                        <th>Status</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="proxy-users-tbody"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <h2 id="proxy-user-form-title">Novo Usuário</h2>
+                  <button type="button" id="btn-proxy-user-reset" class="btn btn-ghost btn-xs">Limpar</button>
+                </div>
+                <form id="proxy-user-form" class="form-stack">
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pu-username">Login *</label>
+                      <input id="pu-username" class="mono" type="text" required placeholder="Ex: maria.rh" />
+                    </div>
+                    <div class="field">
+                      <label for="pu-password">Senha (obrigatória ao criar)</label>
+                      <input id="pu-password" type="password" placeholder="Mínimo 4 caracteres" />
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pu-fullname">Nome / Setor</label>
+                      <input id="pu-fullname" type="text" placeholder="Ex: Maria — RH" />
+                    </div>
+                    <div class="field">
+                      <label for="pu-group">Grupo de Regras *</label>
+                      <select id="pu-group" required></select>
+                    </div>
+                  </div>
+                  <label class="checkbox-row">
+                    <input id="pu-enabled" type="checkbox" checked />
+                    <span>Usuário ativo (desmarque para suspender imediatamente)</span>
+                  </label>
+                  <details class="advanced-drawer">
+                    <summary>Exceções individuais de domínios (opcional)</summary>
+                    <div class="advanced-drawer-body">
+                      <div class="field">
+                        <label for="pu-allowed">Domínios Liberados extras (1 por linha)</label>
+                        <textarea id="pu-allowed" class="mono" rows="2" placeholder=".linkedin.com"></textarea>
+                      </div>
+                      <div class="field">
+                        <label for="pu-blocked">Domínios Bloqueados extras (1 por linha)</label>
+                        <textarea id="pu-blocked" class="mono" rows="2" placeholder=".instagram.com"></textarea>
+                      </div>
+                    </div>
+                  </details>
+                  <button type="submit" class="btn btn-primary">Salvar Usuário</button>
+                </form>
+              </section>
+            </div>
+          </div>
+
+          <!-- TAB 3: MACs & DEVICES -->
+          <div id="web-pane-macs" class="web-pane hidden">
+            <div class="split-grid-wide">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Dispositivos Liberados por MAC</h2>
+                    <p class="panel-subtitle">Navegam sem tela de login, seguindo automaticamente as regras do <strong>Grupo</strong> escolhido.</p>
+                  </div>
+                  <input id="ac-mac-search" type="search" class="search-input" placeholder="Filtrar MAC ou nome..." style="min-width:170px;" />
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>MAC / IP</th>
+                        <th>Equipamento</th>
+                        <th>Grupo</th>
                         <th>Estado</th>
                         <th></th>
                       </tr>
@@ -846,25 +1075,28 @@
               <div class="form-stack">
                 <section class="panel">
                   <div class="panel-header">
-                    <h2>Liberar Endereço MAC</h2>
+                    <h2>Liberar / Editar MAC</h2>
+                    <button type="button" id="btn-ac-mac-reset" class="btn btn-ghost btn-xs">Limpar</button>
                   </div>
                   <form id="ac-mac-form" class="form-stack">
-                    <div class="field">
-                      <label for="ac-mac-addr">Endereço MAC *</label>
-                      <input id="ac-mac-addr" class="mono" type="text" required placeholder="aa:bb:cc:dd:ee:ff" />
-                    </div>
-                    <div class="field">
-                      <label for="ac-mac-label">Nome / Equipamento</label>
-                      <input id="ac-mac-label" type="text" placeholder="Ex: PC Diretoria, Servidor ERP" />
+                    <div class="form-row-2">
+                      <div class="field">
+                        <label for="ac-mac-addr">Endereço MAC *</label>
+                        <input id="ac-mac-addr" class="mono" type="text" required placeholder="aa:bb:cc:dd:ee:ff" />
+                      </div>
+                      <div class="field">
+                        <label for="ac-mac-ip">IP de Referência</label>
+                        <input id="ac-mac-ip" class="mono" type="text" placeholder="10.10.20.105" />
+                      </div>
                     </div>
                     <div class="form-row-2">
                       <div class="field">
-                        <label for="ac-mac-group">Grupo de Regras (Filtro Web)</label>
-                        <select id="ac-mac-group"></select>
+                        <label for="ac-mac-label">Nome / Equipamento</label>
+                        <input id="ac-mac-label" type="text" placeholder="Ex: PC Diretoria" />
                       </div>
                       <div class="field">
-                        <label for="ac-mac-ip">IP de Referência (opcional)</label>
-                        <input id="ac-mac-ip" class="mono" type="text" placeholder="10.10.20.105" />
+                        <label for="ac-mac-group">Grupo de Regras *</label>
+                        <select id="ac-mac-group"></select>
                       </div>
                     </div>
                     <label class="checkbox-row">
@@ -879,7 +1111,7 @@
                   <div class="panel-header">
                     <div>
                       <h2>Hosts Detectados na Rede</h2>
-                      <p class="panel-subtitle">Clique em <strong>Liberar MAC</strong> para autorizar em 1 clique.</p>
+                      <p class="panel-subtitle">Escolha o grupo e libere qualquer máquina detectada em 1 clique.</p>
                     </div>
                   </div>
                   <div id="ac-quick-hosts" class="compact-list"></div>
@@ -888,267 +1120,15 @@
             </div>
           </div>
 
-          <!-- Access Control Subtab: Active Portal Sessions -->
-          <div id="ac-pane-sessions" class="ac-pane hidden">
-            <section class="panel">
-              <div class="panel-header">
-                <div>
-                  <h2>Sessões Ativas no Portal Cativo</h2>
-                  <p class="panel-subtitle">Usuários que fizeram login na tela web <code>/portal</code> e estão com a Internet liberada no <code>iptables</code>.</p>
-                </div>
-                <button type="button" id="btn-ac-sessions-refresh" class="btn btn-secondary btn-sm">Atualizar Sessões</button>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Usuário</th>
-                      <th>Grupo</th>
-                      <th>IP</th>
-                      <th>MAC</th>
-                      <th>Login (UTC)</th>
-                      <th>Expira em</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody id="ac-sessions-tbody"></tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        </section>
-
-        <!-- VIEW: PROXY & WEB FILTER (SQUID) -->
-        <section id="view-proxy" class="view hidden">
-          <div class="metrics-strip">
-            <article class="metric-card">
-              <span class="metric-label">Serviço Proxy (Squid)</span>
-              <strong id="proxy-metric-service" class="metric-value mono">—</strong>
-              <span id="proxy-metric-port" class="metric-sub mono">Porta 3128</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Autenticação</span>
-              <strong id="proxy-metric-auth" class="metric-value mono">—</strong>
-              <span id="proxy-metric-force" class="metric-sub">Modo explícito</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Usuários Ativos</span>
-              <strong id="proxy-metric-users" class="metric-value mono">0</strong>
-              <span class="metric-sub">Login &amp; senha</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Grupos / Categorias</span>
-              <strong id="proxy-metric-groups" class="metric-value mono">0 / 0</strong>
-              <span class="metric-sub">Políticas de acesso</span>
-            </article>
-          </div>
-
-          <div class="toolbar">
-            <div class="segmented-tabs" role="tablist" aria-label="Seções do Proxy">
-              <button type="button" class="seg-tab proxy-subtab active" data-proxy-tab="general">Geral &amp; Filtro Global</button>
-              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="users">Usuários</button>
-              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="groups">Grupos &amp; Regras</button>
-              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="categories">Categorias (DNS)</button>
-              <button type="button" class="seg-tab proxy-subtab" data-proxy-tab="logs">Logs de Acesso</button>
-            </div>
-            <div class="toolbar-right">
-              <span class="list-row-sub mono" id="proxy-pac-hint">PAC: /proxy.pac</span>
-            </div>
-          </div>
-
-          <!-- Proxy Subtab: General -->
-          <div id="proxy-pane-general" class="proxy-pane">
-            <form id="proxy-settings-form" class="form-stack">
-              <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Configuração do Proxy Autenticado (Squid)</h2>
-                    <p class="panel-subtitle">Exige login e senha dos usuários da rede local para navegar na Internet conforme o grupo e domínio/categoria.</p>
-                  </div>
-                  <div class="action-row">
-                    <button type="button" id="btn-proxy-test" class="btn btn-secondary btn-sm">Testar Popup 407</button>
-                    <button type="submit" class="btn btn-primary btn-sm">Salvar e Aplicar Proxy</button>
-                  </div>
-                </div>
-
-                <div id="proxy-no-users-warn" class="alert-banner alert-warning hidden" style="margin-bottom:12px;border-radius:8px;">
-                  <div class="alert-text">
-                    <strong>Atenção:</strong> Nenhum usuário ativo cadastrado. Crie pelo menos 1 usuário na aba <strong>Usuários</strong> para que os clientes consigam fazer login no popup.
-                  </div>
-                </div>
-
-                <div id="proxy-test-result" class="cmd-preview hidden" style="margin-bottom:14px;">
-                  <span class="cmd-preview-label">Diagnóstico do Proxy (HTTP 407)</span>
-                  <code id="proxy-test-output" class="mono">—</code>
-                </div>
-
-                <div class="form-row-3">
-                  <div class="field">
-                    <label class="switch-control">
-                      <input type="checkbox" id="proxy-enabled" />
-                      <span>Ativar Servidor Proxy</span>
-                    </label>
-                  </div>
-                  <div class="field">
-                    <label for="proxy-port">Porta do Proxy</label>
-                    <input id="proxy-port" class="mono" type="number" min="1024" max="65535" value="3128" />
-                  </div>
-                  <div class="field">
-                    <label for="proxy-realm">Título do Login (Realm)</label>
-                    <input id="proxy-realm" type="text" value="FW Proxy - Autenticacao Obrigatoria" />
-                  </div>
-                </div>
-
-                <div class="zones-options">
-                  <label class="checkbox-row">
-                    <input id="proxy-transparent-mode" type="checkbox" />
-                    <span>
-                      <strong>Modo Transparente — Sem configurar Proxy no Windows (HTTP + HTTPS SNI por Pessoa/Grupo)</strong>
-                      <span id="proxy-sni-badge" class="badge badge-neutral" style="margin-left:6px;">OpenSSL SNI</span>
-                      <div class="list-row-sub">Intercepta TCP 80/443 no firewall (Peek &amp; Splice — <strong>sem instalar certificado CA</strong> nos clientes) e aplica regras por usuário do Portal Cativo e por grupo do MAC.</div>
-                    </span>
-                  </label>
-                  <div class="form-row-2" id="proxy-transparent-ports-row" style="margin:6px 0 8px 26px;">
-                    <div class="field">
-                      <label for="proxy-t-http-port">Porta Intercept HTTP (80 →)</label>
-                      <input id="proxy-t-http-port" class="mono" type="number" min="1024" max="65535" value="3129" />
-                    </div>
-                    <div class="field">
-                      <label for="proxy-t-https-port">Porta Intercept HTTPS SNI (443 →)</label>
-                      <input id="proxy-t-https-port" class="mono" type="number" min="1024" max="65535" value="3130" />
-                    </div>
-                  </div>
-                  <label class="checkbox-row">
-                    <input id="proxy-require-auth" type="checkbox" checked />
-                    <span>Exigir <strong>usuário e senha</strong> (<code>basic_ncsa_auth</code>) na porta explícita <code>3128</code></span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input id="proxy-wpad-dhcp" type="checkbox" checked />
-                    <span><strong>Detecção Automática WPAD via DHCP (opção 252):</strong> envia <code>/wpad.dat</code> para clientes quando em modo explícito (desativado automaticamente no modo Transparente)</span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input id="proxy-ensure-input" type="checkbox" checked />
-                    <span>Liberar automaticamente as portas do proxy e interceptação em <code>filter/INPUT</code> nas interfaces locais</span>
-                  </label>
-                  <label class="checkbox-row">
-                    <input id="proxy-force-block" type="checkbox" />
-                    <span><strong>Forçar Proxy Explícito:</strong> rejeitar navegação direta <code>TCP 80,443</code> em <code>filter/FORWARD</code> (usado apenas se Modo Transparente estiver desligado)</span>
-                  </label>
-                </div>
-
-                <div class="form-row-2 mt-md">
-                  <div class="field">
-                    <label for="proxy-subnets">Sub-redes Locais Permitidas (1 CIDR por linha)</label>
-                    <textarea id="proxy-subnets" class="mono" rows="3" placeholder="10.10.20.0/24&#10;10.10.30.0/24"></textarea>
-                  </div>
-                  <div class="field">
-                    <label for="proxy-bypass">IPs / Redes com Bypass (sem pedir login, 1 por linha)</label>
-                    <textarea id="proxy-bypass" class="mono" rows="3" placeholder="Ex: 10.10.20.10 (servidor de updates)"></textarea>
-                  </div>
-                </div>
-              </section>
-
-              <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Filtro Global (Categorias &amp; Domínios/DNS)</h2>
-                    <p class="panel-subtitle">Regras globais aplicadas por padrão; grupos e usuários podem ter políticas próprias mais flexíveis ou mais restritas.</p>
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label>Categorias Bloqueadas Globalmente</label>
-                  <div id="proxy-global-cats" class="chip-checkboxes"></div>
-                </div>
-
-                <div class="form-row-2 mt-md">
-                  <div class="field">
-                    <label for="proxy-global-blocked">Domínios Bloqueados Globalmente (1 por linha)</label>
-                    <textarea id="proxy-global-blocked" class="mono" rows="4" placeholder="Ex:&#10;.tiktok.com&#10;.exemplo-bloqueado.com"></textarea>
-                  </div>
-                  <div class="field">
-                    <label for="proxy-global-allowed">Domínios Sempre Liberados / Whitelist (1 por linha)</label>
-                    <textarea id="proxy-global-allowed" class="mono" rows="4" placeholder="Ex:&#10;.gov.br&#10;.receita.fazenda.gov.br"></textarea>
-                  </div>
-                </div>
-              </section>
-            </form>
-          </div>
-
-          <!-- Proxy Subtab: Users -->
-          <div id="proxy-pane-users" class="proxy-pane hidden">
+          <!-- TAB 4: GROUPS & POLICIES -->
+          <div id="web-pane-groups" class="web-pane hidden">
             <div class="split-grid-wide">
               <section class="panel">
                 <div class="panel-header">
-                  <h2>Usuários do Proxy</h2>
-                </div>
-                <div class="table-wrap">
-                  <table class="data-table">
-                    <thead>
-                      <tr>
-                        <th>Usuário</th>
-                        <th>Nome</th>
-                        <th>Grupo</th>
-                        <th>Exceções (Domínios)</th>
-                        <th>Status</th>
-                        <th></th>
-                      </tr>
-                    </thead>
-                    <tbody id="proxy-users-tbody"></tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section class="panel">
-                <div class="panel-header">
-                  <h2 id="proxy-user-form-title">Novo Usuário do Proxy</h2>
-                  <button type="button" id="btn-proxy-user-reset" class="btn btn-ghost btn-xs">Limpar</button>
-                </div>
-                <form id="proxy-user-form" class="form-stack">
-                  <div class="form-row-2">
-                    <div class="field">
-                      <label for="pu-username">Login *</label>
-                      <input id="pu-username" class="mono" type="text" required placeholder="Ex: joao.silva" />
-                    </div>
-                    <div class="field">
-                      <label for="pu-password">Senha (obrigatória ao criar)</label>
-                      <input id="pu-password" type="password" placeholder="Mínimo 4 caracteres" />
-                    </div>
+                  <div>
+                    <h2>Grupos e Políticas de Navegação</h2>
+                    <p class="panel-subtitle">Aplicados tanto para usuários autenticados no Portal quanto para dispositivos liberados por MAC.</p>
                   </div>
-                  <div class="form-row-2">
-                    <div class="field">
-                      <label for="pu-fullname">Nome / Setor</label>
-                      <input id="pu-fullname" type="text" placeholder="Ex: João — Financeiro" />
-                    </div>
-                    <div class="field">
-                      <label for="pu-group">Grupo de Acesso *</label>
-                      <select id="pu-group" required></select>
-                    </div>
-                  </div>
-                  <label class="checkbox-row">
-                    <input id="pu-enabled" type="checkbox" checked />
-                    <span>Usuário ativo (desmarque para suspender acesso à Internet imediatamente)</span>
-                  </label>
-                  <div class="field">
-                    <label for="pu-allowed">Domínios Liberados extras para este usuário (1 por linha)</label>
-                    <textarea id="pu-allowed" class="mono" rows="2" placeholder=".youtube.com"></textarea>
-                  </div>
-                  <div class="field">
-                    <label for="pu-blocked">Domínios Bloqueados extras para este usuário (1 por linha)</label>
-                    <textarea id="pu-blocked" class="mono" rows="2" placeholder=".instagram.com"></textarea>
-                  </div>
-                  <button type="submit" class="btn btn-primary">Salvar Usuário</button>
-                </form>
-              </section>
-            </div>
-          </div>
-
-          <!-- Proxy Subtab: Groups -->
-          <div id="proxy-pane-groups" class="proxy-pane hidden">
-            <div class="split-grid-wide">
-              <section class="panel">
-                <div class="panel-header">
-                  <h2>Grupos e Políticas de Navegação</h2>
                 </div>
                 <div id="proxy-groups-list" class="compact-list"></div>
               </section>
@@ -1162,7 +1142,7 @@
                   <div class="form-row-2">
                     <div class="field">
                       <label for="pg-name">Nome do Grupo *</label>
-                      <input id="pg-name" class="mono" type="text" required placeholder="Ex: financeiro, recepcao" />
+                      <input id="pg-name" class="mono" type="text" required placeholder="Ex: financeiro, diretoria" />
                     </div>
                     <div class="field">
                       <label for="pg-time">Horário Permitido (opcional)</label>
@@ -1177,20 +1157,22 @@
                     <label for="pg-policy">Política do Grupo</label>
                     <select id="pg-policy">
                       <option value="allow_except_blocked">Blacklist — Liberar tudo exceto categorias/domínios bloqueados</option>
-                      <option value="deny_except_allowed">Whitelist estrita — Bloquear TUDO e liberar somente domínios permitidos</option>
+                      <option value="deny_except_allowed">Whitelist estrita — Bloquear TUDO e liberar somente permitidos</option>
                     </select>
                   </div>
                   <div class="field">
                     <label>Categorias Bloqueadas (no modo Blacklist)</label>
                     <div id="proxy-group-cats" class="chip-checkboxes"></div>
                   </div>
-                  <div class="field">
-                    <label for="pg-allowed">Domínios Liberados do Grupo (1 por linha)</label>
-                    <textarea id="pg-allowed" class="mono" rows="3" placeholder=".caixa.gov.br&#10;.bb.com.br"></textarea>
-                  </div>
-                  <div class="field">
-                    <label for="pg-blocked">Domínios Bloqueados do Grupo (1 por linha)</label>
-                    <textarea id="pg-blocked" class="mono" rows="3" placeholder=".facebook.com&#10;.youtube.com"></textarea>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="pg-allowed">Domínios Liberados (1/linha)</label>
+                      <textarea id="pg-allowed" class="mono" rows="3" placeholder=".caixa.gov.br&#10;.bb.com.br"></textarea>
+                    </div>
+                    <div class="field">
+                      <label for="pg-blocked">Domínios Bloqueados (1/linha)</label>
+                      <textarea id="pg-blocked" class="mono" rows="3" placeholder=".facebook.com&#10;.youtube.com"></textarea>
+                    </div>
                   </div>
                   <button type="submit" class="btn btn-primary">Salvar Grupo</button>
                 </form>
@@ -1198,12 +1180,92 @@
             </div>
           </div>
 
-          <!-- Proxy Subtab: Categories -->
-          <div id="proxy-pane-categories" class="proxy-pane hidden">
+          <!-- TAB 5: UNIFIED FILTERS (GLOBAL WEB + TRANSPARENT DNS + CATEGORIES) -->
+          <div id="web-pane-filters" class="web-pane hidden">
+            <div class="split-grid">
+              <!-- Global Squid / SNI Filter -->
+              <section class="panel">
+                <form id="proxy-global-filter-form" class="form-stack">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Filtro Global (Proxy &amp; SNI)</h2>
+                      <p class="panel-subtitle">Padrão para dispositivos sem grupo específico; Whitelist global vale para toda a rede.</p>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Filtro Web</button>
+                  </div>
+
+                  <div class="field">
+                    <label>Categorias Bloqueadas Globalmente</label>
+                    <div id="proxy-global-cats" class="chip-checkboxes"></div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="proxy-global-blocked">Domínios Bloqueados (1/linha)</label>
+                      <textarea id="proxy-global-blocked" class="mono" rows="3" placeholder=".tiktok.com"></textarea>
+                    </div>
+                    <div class="field">
+                      <label for="proxy-global-allowed">Sempre Liberados / Whitelist</label>
+                      <textarea id="proxy-global-allowed" class="mono" rows="3" placeholder=".gov.br"></textarea>
+                    </div>
+                  </div>
+                </form>
+              </section>
+
+              <!-- Transparent DNS Sinkhole Filter (dnsmasq port 53) -->
+              <section class="panel">
+                <form id="ac-dns-filter-form" class="form-stack">
+                  <div class="panel-header">
+                    <div>
+                      <h2>Filtro DNS Transparente (Porta 53)</h2>
+                      <p class="panel-subtitle">Bloqueio direto no <code>dnsmasq</code> para toda a rede — complemento leve ao SNI.</p>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Salvar Filtro DNS</button>
+                  </div>
+
+                  <div class="form-row-2">
+                    <label class="switch-control">
+                      <input id="ac-dns-enabled" type="checkbox" />
+                      <span>Ativar Filtro DNS</span>
+                    </label>
+                    <label class="switch-control">
+                      <input id="ac-dns-force" type="checkbox" checked />
+                      <span>Forçar porta <code>53</code></span>
+                    </label>
+                  </div>
+
+                  <div class="field">
+                    <label for="ac-dns-upstreams">DNS Upstream (separados por vírgula)</label>
+                    <input id="ac-dns-upstreams" class="mono" type="text" value="1.1.1.1, 8.8.8.8" />
+                  </div>
+
+                  <div class="field">
+                    <label>Categorias Bloqueadas no DNS</label>
+                    <div id="ac-dns-cats" class="chip-checkboxes"></div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="ac-dns-blocked">Domínios Extras Bloqueados</label>
+                      <textarea id="ac-dns-blocked" class="mono" rows="3" placeholder="bet365.com"></textarea>
+                    </div>
+                    <div class="field">
+                      <label for="ac-dns-allowed">Exceções Liberadas no DNS</label>
+                      <textarea id="ac-dns-allowed" class="mono" rows="3" placeholder="youtube.com"></textarea>
+                    </div>
+                  </div>
+                </form>
+              </section>
+            </div>
+
+            <!-- Shared Domain Categories Manager -->
             <div class="split-grid-wide">
               <section class="panel">
                 <div class="panel-header">
-                  <h2>Categorias de Domínios / DNS</h2>
+                  <div>
+                    <h2>Categorias de Domínios Compartilhadas</h2>
+                    <p class="panel-subtitle">Usadas simultaneamente pelos Grupos, Filtro SNI e Filtro DNS.</p>
+                  </div>
                 </div>
                 <div id="proxy-categories-list" class="compact-list"></div>
               </section>
@@ -1226,7 +1288,7 @@
                   </div>
                   <div class="field">
                     <label for="pc-domains">Domínios da Categoria (1 por linha)</label>
-                    <textarea id="pc-domains" class="mono" rows="8" placeholder=".mercadolivre.com.br&#10;.amazon.com.br&#10;.shopee.com.br"></textarea>
+                    <textarea id="pc-domains" class="mono" rows="5" placeholder=".mercadolivre.com.br&#10;.amazon.com.br"></textarea>
                   </div>
                   <button type="submit" class="btn btn-primary">Salvar Categoria</button>
                 </form>
@@ -1234,19 +1296,24 @@
             </div>
           </div>
 
-          <!-- Proxy Subtab: Access Logs -->
-          <div id="proxy-pane-logs" class="proxy-pane hidden">
+          <!-- TAB 6: LIVE INSPECTION LOGS -->
+          <div id="web-pane-logs" class="web-pane hidden">
             <section class="panel">
               <div class="panel-header">
                 <div>
-                  <h2>Logs de Acesso do Proxy (<code>/var/log/squid/access.log</code>)</h2>
-                  <p class="panel-subtitle">Acompanhe em tempo real quem acessou quais domínios e o que foi bloqueado.</p>
+                  <h2>Logs de Inspeção Web &amp; HTTPS SNI</h2>
+                  <p class="panel-subtitle">Acompanhe em tempo real quem acessou quais domínios, qual grupo foi aplicado e o que foi bloqueado.</p>
                 </div>
                 <div class="toolbar-right">
-                  <input id="proxy-logs-search" type="search" class="search-input" placeholder="Filtrar usuário, IP ou domínio..." />
+                  <div class="quick-filter-pills" role="group" aria-label="Filtro rápido de logs">
+                    <button type="button" class="qpill active" data-log-filter="all">Todos</button>
+                    <button type="button" class="qpill" data-log-filter="denied">Bloqueados</button>
+                    <button type="button" class="qpill" data-log-filter="sni">HTTPS SNI</button>
+                  </div>
+                  <input id="proxy-logs-search" type="search" class="search-input" placeholder="Filtrar usuário, IP, domínio..." style="min-width:175px;" />
                   <label class="checkbox-row">
-                    <input id="proxy-logs-only-denied" type="checkbox" />
-                    <span>Só Bloqueados</span>
+                    <input id="proxy-logs-live" type="checkbox" checked />
+                    <span>Auto 5s</span>
                   </label>
                   <button type="button" id="btn-proxy-logs-refresh" class="btn btn-secondary btn-sm">Atualizar</button>
                 </div>

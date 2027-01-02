@@ -14,8 +14,8 @@
     vlans: "VLANs (802.1Q)",
     dhcp: "Servidor DHCP",
     hosts: "Monitor de Hosts",
-    access: "Controle de Acesso (MAC, Portal & DNS)",
-    proxy: "Proxy & Filtro Web",
+    access: "Proxy, Portal Cativo & Filtro Web",
+    proxy: "Proxy, Portal Cativo & Filtro Web",
     rules: "Regras IPTables",
     nat: "NAT & Port Forwarding",
     presets: "Templates de Segurança",
@@ -42,10 +42,11 @@
     trafficPollTimer: null,
     overviewWanTimer: null,
     accessData: null,
-    accessTab: "general",
     proxyData: null,
     proxyLogs: [],
-    proxyTab: "general",
+    proxyLogsTimer: null,
+    webTab: "mode",
+    logFilter: "all",
     rollbackInterval: null,
     rollbackExpiresAt: null,
   };
@@ -152,6 +153,10 @@
       clearInterval(state.overviewWanTimer);
       state.overviewWanTimer = null;
     }
+    if (state.proxyLogsTimer) {
+      clearInterval(state.proxyLogsTimer);
+      state.proxyLogsTimer = null;
+    }
   }
 
   function syncHostsPolling() {
@@ -176,6 +181,16 @@
           renderOverviewWanWidget().catch(() => {});
         }
       }, 4000);
+    } else if (
+      state.currentView === "proxy" &&
+      state.webTab === "logs" &&
+      $("proxy-logs-live")?.checked
+    ) {
+      state.proxyLogsTimer = setInterval(() => {
+        if (state.authenticated && state.currentView === "proxy" && state.webTab === "logs" && !document.hidden) {
+          loadProxyLogs(true).catch(() => {});
+        }
+      }, 5000);
     }
   }
 
@@ -277,16 +292,17 @@
   // --- Navigation ---
 
   function switchView(viewName) {
-    state.currentView = viewName;
-    $("page-title").textContent = VIEW_TITLES[viewName] || "Firewall";
+    const resolved = viewName === "access" ? "proxy" : viewName;
+    state.currentView = resolved;
+    $("page-title").textContent = VIEW_TITLES[resolved] || "Firewall";
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
+      btn.classList.toggle("active", btn.dataset.view === resolved);
     });
     document.querySelectorAll(".view").forEach((sec) => {
-      sec.classList.toggle("hidden", sec.id !== `view-${viewName}`);
+      sec.classList.toggle("hidden", sec.id !== `view-${resolved}`);
     });
     $("sidebar").classList.remove("open");
-    loadView(viewName);
+    loadView(resolved);
     syncHostsPolling();
   }
 
@@ -298,8 +314,7 @@
       else if (viewName === "vlans") await renderVlansView();
       else if (viewName === "dhcp") await renderDhcpView();
       else if (viewName === "hosts") await renderHostsView();
-      else if (viewName === "access") await renderAccessView();
-      else if (viewName === "proxy") await renderProxyView();
+      else if (viewName === "access" || viewName === "proxy") await renderProxyView();
       else if (viewName === "rules") await renderRulesTable(state.currentTable);
       else if (viewName === "nat") await renderNatView();
       else if (viewName === "presets") await renderPresetsView();
@@ -1502,125 +1517,296 @@
       .join("");
   }
 
-  // --- View: Access Control (MAC Whitelist + Captive Portal + DNS Filter) ---
+  // --- Unified View: Proxy, Captive Portal, MACs, Groups, Filters & Live SNI Logs ---
 
-  function switchAccessTab(tabName) {
-    state.accessTab = tabName;
-    document.querySelectorAll(".ac-subtab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.acTab === tabName);
-    });
-    document.querySelectorAll(".ac-pane").forEach((p) => {
-      p.classList.toggle("hidden", p.id !== `ac-pane-${tabName}`);
-    });
+  function splitLines(text) {
+    return String(text || "")
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
 
-  async function renderAccessView() {
-    const [data, hostsRes] = await Promise.all([
+  function switchWebTab(tabName) {
+    state.webTab = tabName || "mode";
+    document.querySelectorAll(".web-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.webTab === state.webTab);
+    });
+    document.querySelectorAll(".web-pane").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `web-pane-${state.webTab}`);
+    });
+    if (state.webTab === "logs") {
+      loadProxyLogs();
+    }
+    syncHostsPolling();
+  }
+
+  function renderCategoryCheckboxes(containerId, categories, checkedIds, inputName) {
+    const el = $(containerId);
+    if (!el) return;
+    const set = new Set(checkedIds || []);
+    el.innerHTML = Object.entries(categories || {})
+      .map(
+        ([id, cat]) => `
+        <label>
+          <input type="checkbox" name="${inputName}" value="${escapeHtml(id)}" ${set.has(id) ? "checked" : ""} />
+          <span>${escapeHtml(cat.label)} (${(cat.domains || []).length})</span>
+        </label>`
+      )
+      .join("");
+  }
+
+  function updateActiveModeCards(proxyData, acData) {
+    const cards = {
+      transparent: $("mode-card-transparent"),
+      mac_dns: $("mode-card-mac-dns"),
+      explicit: $("mode-card-explicit"),
+    };
+    Object.values(cards).forEach((c) => c && c.classList.remove("active"));
+    if (proxyData?.enabled && proxyData?.transparent_mode) {
+      cards.transparent?.classList.add("active");
+    } else if (!proxyData?.enabled && (acData?.enabled || acData?.dns_filter_enabled)) {
+      cards.mac_dns?.classList.add("active");
+    } else if (proxyData?.enabled && !proxyData?.transparent_mode) {
+      cards.explicit?.classList.add("active");
+    }
+  }
+
+  function applyWebModePreset(modeKey) {
+    if (modeKey === "transparent") {
+      $("ac-enabled").checked = true;
+      $("ac-mode").value = "mac_and_portal";
+      $("proxy-enabled").checked = true;
+      $("proxy-transparent-mode").checked = true;
+      $("proxy-force-block").checked = false;
+      $("proxy-transparent-ports-row")?.classList.remove("hidden");
+      toast("Perfil 'Transparente SNI + Portal / MAC' pré-configurado. Clique em 'Salvar Acesso' e 'Salvar Proxy' para aplicar.", "info");
+    } else if (modeKey === "mac_dns") {
+      $("ac-enabled").checked = true;
+      $("ac-mode").value = "mac_only";
+      $("ac-dns-enabled").checked = true;
+      $("ac-dns-force").checked = true;
+      $("proxy-enabled").checked = false;
+      $("proxy-transparent-mode").checked = false;
+      $("proxy-transparent-ports-row")?.classList.add("hidden");
+      toast("Perfil 'Somente MAC + Filtro DNS' pré-configurado. Clique em 'Salvar Acesso' e 'Salvar Proxy' para aplicar.", "info");
+    } else if (modeKey === "explicit") {
+      $("ac-enabled").checked = false;
+      $("proxy-enabled").checked = true;
+      $("proxy-transparent-mode").checked = false;
+      $("proxy-require-auth").checked = true;
+      $("proxy-wpad-dhcp").checked = true;
+      $("proxy-force-block").checked = true;
+      $("proxy-transparent-ports-row")?.classList.add("hidden");
+      toast("Perfil 'Proxy Explícito Autenticado (3128 + WPAD)' pré-configurado. Clique em 'Salvar Proxy' para aplicar.", "info");
+    }
+
+    document.querySelectorAll(".mode-card").forEach((c) => {
+      c.classList.toggle("active", c.dataset.selectWebMode === modeKey);
+    });
+    $("ac-settings-form")?.querySelector('button[type="submit"]')?.classList.add("dirty");
+    $("proxy-settings-form")?.querySelector('button[type="submit"]')?.classList.add("dirty");
+  }
+
+  function drawAuthorizedMacs() {
+    const macTbody = $("ac-macs-tbody");
+    if (!macTbody) return;
+    const macs = state.accessData?.allowed_macs || [];
+    const q = ($("ac-mac-search")?.value || "").trim().toLowerCase();
+    const filtered = macs.filter((m) => {
+      if (!q) return true;
+      return `${m.mac} ${m.label || ""} ${m.group || ""} ${m.ip_hint || ""}`.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      macTbody.innerHTML = `<tr><td colspan="5" class="empty-state">${
+        q ? "Nenhum MAC corresponde à busca." : 'Nenhum MAC liberado ainda. Adicione ao lado ou clique em "Liberar" nos hosts detectados.'
+      }</td></tr>`;
+      return;
+    }
+    macTbody.innerHTML = filtered
+      .map(
+        (m) => `
+      <tr>
+        <td class="mono">
+          <div><strong>${escapeHtml(m.mac)}</strong></div>
+          ${m.ip_hint ? `<div class="list-row-sub">${escapeHtml(m.ip_hint)}</div>` : ""}
+        </td>
+        <td>${escapeHtml(m.label || "—")}</td>
+        <td><span class="badge badge-nat">${escapeHtml(m.group || "padrao")}</span></td>
+        <td><span class="badge ${m.enabled !== false ? "badge-accept" : "badge-neutral"}">${m.enabled !== false ? "LIBERADO" : "INATIVO"}</span></td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-secondary btn-xs" data-edit-ac-mac="${escapeHtml(m.mac)}">Editar</button>
+            <button class="btn btn-danger-outline btn-xs" data-del-ac-mac="${escapeHtml(m.mac)}">Remover</button>
+          </div>
+        </td>
+      </tr>`
+      )
+      .join("");
+  }
+
+  async function renderProxyView() {
+    const [data, acData, hostsRes] = await Promise.all([
+      api("/api/proxy"),
       api("/api/access-control"),
       api("/api/hosts").catch(() => ({ hosts: [] })),
     ]);
-    state.accessData = data;
-    const macs = data.allowed_macs || [];
+    state.proxyData = data;
+    state.accessData = acData;
+
+    const svc = data.service || {};
+    const users = data.users || [];
+    const activeUsers = users.filter((u) => u.enabled).length;
+    const groups = data.groups || [];
+    const macs = acData.allowed_macs || [];
     const activeMacs = macs.filter((m) => m.enabled !== false).length;
-    const sessions = data.sessions || [];
+    const sessions = acData.sessions || [];
+    const catCount = Object.keys(data.categories || {}).length;
 
-    $("ac-metric-status").textContent = data.enabled ? "ATIVO" : "DESATIVADO";
-    $("ac-metric-mode").textContent =
-      data.mode === "mac_only" ? "Somente MACs Autorizados" : "MACs + Portal Cativo";
-    $("ac-metric-macs").textContent = `${activeMacs}/${macs.length}`;
-    $("ac-metric-sessions").textContent = String(sessions.length);
-    $("ac-metric-users-count").textContent = `${data.portal_users_count || 0} usuário(s) de login`;
-    $("ac-metric-dns").textContent = data.dns_filter_enabled ? "ATIVO" : "DESATIVADO";
-    $("ac-metric-dns-count").textContent = `${data.dns_blocked_count || 0} domínios bloqueados`;
+    // 1. Unified KPI Strip
+    $("proxy-metric-service").textContent = !svc.installed
+      ? "AUSENTE"
+      : svc.active
+      ? "ATIVO"
+      : "PARADO";
+    $("proxy-metric-port").textContent = data.transparent_mode
+      ? `SNI HTTP ${data.transparent_http_port || 3129} · HTTPS ${data.transparent_https_port || 3130}`
+      : `Porta ${data.port} · ${data.require_auth ? "Auth 407" : "Aberto"}`;
 
-    const previewLink = $("ac-portal-preview-link");
-    if (previewLink) {
-      previewLink.href = "/portal";
+    $("ac-metric-status").textContent = !acData.enabled
+      ? "LIVRE"
+      : acData.mode === "mac_only"
+      ? "SOMENTE MAC"
+      : "PORTAL + MAC";
+    $("ac-metric-mode").textContent = `${activeMacs} MAC(s) · ${sessions.length} sessão(ões) ativa(s)`;
+
+    $("proxy-metric-users").textContent = `${activeUsers}/${users.length}`;
+    $("proxy-metric-groups").textContent = `${groups.length} grupos · ${catCount} categorias`;
+
+    $("ac-metric-dns").textContent = acData.dns_filter_enabled ? "ATIVO" : "DESATIVADO";
+    $("ac-metric-dns-count").textContent = `${acData.dns_blocked_count || 0} domínios bloqueados`;
+
+    // 2. Live Pipeline Strip
+    const pipePortal = $("pipe-portal");
+    if (pipePortal) {
+      pipePortal.classList.toggle("on", Boolean(acData.enabled));
+      $("pipe-portal-text").textContent = !acData.enabled
+        ? "OFF"
+        : acData.mode === "mac_only"
+        ? `MAC (${activeMacs})`
+        : `PORTAL+MAC (${sessions.length + activeMacs})`;
+    }
+    const pipeSquid = $("pipe-squid");
+    if (pipeSquid) {
+      pipeSquid.classList.toggle("on", Boolean(data.enabled && svc.active));
+      $("pipe-squid-text").textContent = !data.enabled
+        ? "OFF"
+        : data.transparent_mode
+        ? `SNI ${data.transparent_http_port}/${data.transparent_https_port}`
+        : `EXPLÍCITO ${data.port}`;
+    }
+    const pipeDns = $("pipe-dns");
+    if (pipeDns) {
+      pipeDns.classList.toggle("on", Boolean(acData.dns_filter_enabled));
+      $("pipe-dns-text").textContent = acData.dns_filter_enabled
+        ? `ON (${acData.dns_blocked_count || 0})`
+        : "OFF";
     }
 
-    // General & DNS form fields
-    $("ac-enabled").checked = Boolean(data.enabled);
-    $("ac-mode").value = data.mode || "mac_and_portal";
-    $("ac-timeout").value = data.session_timeout_minutes ?? 480;
-    $("ac-portal-title").value = data.portal_title || "FW — Acesso à Internet";
-    $("ac-portal-msg").value =
-      data.portal_message || "Informe seu usuário e senha para liberar o acesso à rede.";
+    // 3. Tab Count Badges & Hints
+    if ($("wtab-count-sessions")) $("wtab-count-sessions").textContent = String(sessions.length);
+    if ($("wtab-count-macs")) $("wtab-count-macs").textContent = String(activeMacs);
+    if ($("wtab-count-groups")) $("wtab-count-groups").textContent = String(groups.length);
+    if ($("proxy-pac-hint")) {
+      $("proxy-pac-hint").textContent = data.transparent_mode
+        ? `Transparente SNI · ${data.active_identities_count || 0} identidade(s) ativa(s)`
+        : `WPAD/PAC: ${window.location.origin}/wpad.dat`;
+    }
 
-    $("ac-dns-enabled").checked = Boolean(data.dns_filter_enabled);
-    $("ac-dns-force").checked = data.force_dns_redirect !== false;
-    $("ac-dns-upstreams").value = (data.dns_upstream_servers || ["1.1.1.1", "8.8.8.8"]).join(", ");
-    $("ac-dns-blocked").value = (data.dns_blocked_domains || []).join("\n");
-    $("ac-dns-allowed").value = (data.dns_allowed_domains || []).join("\n");
-    renderCategoryCheckboxes("ac-dns-cats", data.categories, data.dns_blocked_categories, "ac-dns-cat");
+    const warnBanner = $("proxy-no-users-warn");
+    if (warnBanner) {
+      const needsUsers =
+        (data.enabled && data.require_auth && !data.transparent_mode) ||
+        (acData.enabled && acData.mode === "mac_and_portal");
+      warnBanner.classList.toggle("hidden", !(needsUsers && activeUsers === 0));
+    }
 
-    // Populate Grupo de Regras selector for MAC authorization
-    const macGrpSel = $("ac-mac-group");
-    if (macGrpSel) {
-      const prevGrp = macGrpSel.value;
-      const groups = data.groups || [];
-      macGrpSel.innerHTML = groups.length
-        ? groups
-            .map(
-              (g) =>
-                `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} — ${escapeHtml(g.description || g.policy)}</option>`
-            )
-            .join("")
-        : `<option value="padrao">padrao</option>`;
-      if (prevGrp && [...macGrpSel.options].some((o) => o.value === prevGrp)) {
-        macGrpSel.value = prevGrp;
-      } else if ([...macGrpSel.options].some((o) => o.value === "padrao")) {
-        macGrpSel.value = "padrao";
+    const sniBadge = $("proxy-sni-badge");
+    if (sniBadge) {
+      if (svc.openssl_sni_supported) {
+        sniBadge.textContent = "squid-openssl SNI OK";
+        sniBadge.className = "badge badge-accept";
+      } else if (svc.installed) {
+        sniBadge.textContent = "Requer squid-openssl (rode install.sh)";
+        sniBadge.className = "badge badge-drop";
+      } else {
+        sniBadge.textContent = "Squid não instalado";
+        sniBadge.className = "badge badge-neutral";
       }
     }
 
-    // Authorized MACs table
-    const macTbody = $("ac-macs-tbody");
-    if (!macs.length) {
-      macTbody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum MAC liberado ainda. Adicione ao lado ou clique em "Liberar MAC" nos hosts detectados.</td></tr>`;
-    } else {
-      macTbody.innerHTML = macs
-        .map(
-          (m) => `
-        <tr>
-          <td class="mono"><strong>${escapeHtml(m.mac)}</strong></td>
-          <td>${escapeHtml(m.label || "—")}</td>
-          <td><span class="badge badge-nat">${escapeHtml(m.group || "padrao")}</span></td>
-          <td class="mono">${escapeHtml(m.ip_hint || "—")}</td>
-          <td><span class="badge ${m.enabled !== false ? "badge-accept" : "badge-neutral"}">${m.enabled !== false ? "LIBERADO" : "INATIVO"}</span></td>
-          <td>
-            <div class="row-actions">
-              <button class="btn btn-secondary btn-xs" data-edit-ac-mac="${escapeHtml(m.mac)}">Editar</button>
-              <button class="btn btn-danger-outline btn-xs" data-del-ac-mac="${escapeHtml(m.mac)}">Remover</button>
-            </div>
-          </td>
-        </tr>`
-        )
-        .join("");
+    // 4. Mode Cards & Clear Dirty State
+    updateActiveModeCards(data, acData);
+    $("ac-settings-form")?.querySelector('button[type="submit"]')?.classList.remove("dirty");
+    $("proxy-settings-form")?.querySelector('button[type="submit"]')?.classList.remove("dirty");
+
+    // 5. Populate Access Control & DNS Form Fields
+    $("ac-enabled").checked = Boolean(acData.enabled);
+    $("ac-mode").value = acData.mode || "mac_and_portal";
+    $("ac-timeout").value = acData.session_timeout_minutes ?? 480;
+    $("ac-portal-title").value = acData.portal_title || "FW — Acesso à Internet";
+    $("ac-portal-msg").value =
+      acData.portal_message || "Informe seu usuário e senha para liberar o acesso à rede.";
+
+    $("ac-dns-enabled").checked = Boolean(acData.dns_filter_enabled);
+    $("ac-dns-force").checked = acData.force_dns_redirect !== false;
+    $("ac-dns-upstreams").value = (acData.dns_upstream_servers || ["1.1.1.1", "8.8.8.8"]).join(", ");
+    $("ac-dns-blocked").value = (acData.dns_blocked_domains || []).join("\n");
+    $("ac-dns-allowed").value = (acData.dns_allowed_domains || []).join("\n");
+    renderCategoryCheckboxes("ac-dns-cats", data.categories, acData.dns_blocked_categories, "ac-dns-cat");
+
+    // 6. Populate Proxy & Global Filter Form Fields
+    $("proxy-enabled").checked = Boolean(data.enabled);
+    $("proxy-port").value = data.port || 3128;
+    $("proxy-realm").value = data.auth_realm || "FW Proxy - Autenticacao Obrigatoria";
+    $("proxy-transparent-mode").checked = Boolean(data.transparent_mode);
+    $("proxy-t-http-port").value = data.transparent_http_port || 3129;
+    $("proxy-t-https-port").value = data.transparent_https_port || 3130;
+    $("proxy-transparent-ports-row")?.classList.toggle("hidden", !data.transparent_mode);
+    $("proxy-require-auth").checked = Boolean(data.require_auth);
+    $("proxy-wpad-dhcp").checked = data.wpad_dhcp_enabled !== false;
+    $("proxy-ensure-input").checked = Boolean(data.ensure_firewall_input);
+    $("proxy-force-block").checked = Boolean(data.force_proxy_block_direct);
+    $("proxy-subnets").value = (data.allowed_subnets || []).join("\n");
+    $("proxy-bypass").value = (data.bypass_ips || []).join("\n");
+    $("proxy-global-blocked").value = (data.global_blocked_domains || []).join("\n");
+    $("proxy-global-allowed").value = (data.global_allowed_domains || []).join("\n");
+
+    renderCategoryCheckboxes("proxy-global-cats", data.categories, data.global_blocked_categories, "proxy-global-cat");
+    renderCategoryCheckboxes("proxy-group-cats", data.categories, [], "proxy-group-cat");
+
+    // 7. Populate Group Selectors (Users + MACs)
+    const groupOptionsHtml = groups.length
+      ? groups
+          .map(
+            (g) =>
+              `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} — ${escapeHtml(g.description || g.policy)}</option>`
+          )
+          .join("")
+      : `<option value="padrao">padrao</option>`;
+
+    for (const selId of ["pu-group", "ac-mac-group"]) {
+      const sel = $(selId);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = groupOptionsHtml;
+      if (prev && [...sel.options].some((o) => o.value === prev)) {
+        sel.value = prev;
+      } else if ([...sel.options].some((o) => o.value === "padrao")) {
+        sel.value = "padrao";
+      }
     }
 
-    // Quick-authorize discovered LAN hosts that are not yet in MAC whitelist
-    const knownMacSet = new Set(macs.map((m) => m.mac.toLowerCase()));
-    const quickHosts = (hostsRes.hosts || []).filter((h) => h.mac && !knownMacSet.has(h.mac.toLowerCase()));
-    const quickEl = $("ac-quick-hosts");
-    if (!quickHosts.length) {
-      quickEl.innerHTML = `<div class="empty-state">Todos os hosts com MAC detectados já estão liberados (ou nenhum host descoberto ainda).</div>`;
-    } else {
-      quickEl.innerHTML = quickHosts
-        .slice(0, 12)
-        .map(
-          (h) => `
-        <div class="list-row">
-          <div class="list-row-meta">
-            <div><strong>${escapeHtml(h.hostname || h.ip)}</strong> <span class="badge badge-neutral">${escapeHtml(h.zone_role || "LAN")}</span></div>
-            <span class="list-row-sub mono">${escapeHtml(h.mac)} · ${escapeHtml(h.ip)}</span>
-          </div>
-          <button type="button" class="btn btn-primary btn-xs" data-allow-host-mac="${escapeHtml(h.mac)}|${escapeHtml(h.hostname || "")}|${escapeHtml(h.ip)}">Liberar MAC</button>
-        </div>`
-        )
-        .join("");
-    }
-
-    // Active Captive Portal sessions table
+    // 8. Active Captive Portal Sessions Table
     const sessBody = $("ac-sessions-tbody");
     if (!sessions.length) {
       sessBody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhuma sessão ativa no Portal Cativo no momento.</td></tr>`;
@@ -1644,136 +1830,11 @@
         )
         .join("");
     }
-  }
 
-  // --- View: Proxy & Web Filter (Squid) ---
-
-  function splitLines(text) {
-    return String(text || "")
-      .split(/[\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-
-  function switchProxyTab(tabName) {
-    state.proxyTab = tabName;
-    document.querySelectorAll(".proxy-subtab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.proxyTab === tabName);
-    });
-    document.querySelectorAll(".proxy-pane").forEach((p) => {
-      p.classList.toggle("hidden", p.id !== `proxy-pane-${tabName}`);
-    });
-    if (tabName === "logs") {
-      loadProxyLogs();
-    }
-  }
-
-  function renderCategoryCheckboxes(containerId, categories, checkedIds, inputName) {
-    const el = $(containerId);
-    const set = new Set(checkedIds || []);
-    el.innerHTML = Object.entries(categories || {})
-      .map(
-        ([id, cat]) => `
-        <label>
-          <input type="checkbox" name="${inputName}" value="${escapeHtml(id)}" ${set.has(id) ? "checked" : ""} />
-          <span>${escapeHtml(cat.label)} (${(cat.domains || []).length})</span>
-        </label>`
-      )
-      .join("");
-  }
-
-  async function renderProxyView() {
-    const data = await api("/api/proxy");
-    state.proxyData = data;
-    const svc = data.service || {};
-
-    $("proxy-metric-service").textContent = !svc.installed
-      ? "AUSENTE"
-      : svc.active
-      ? "ATIVO"
-      : "PARADO";
-    $("proxy-metric-port").textContent = data.transparent_mode
-      ? `SNI HTTP ${data.transparent_http_port || 3129} · HTTPS ${data.transparent_https_port || 3130}`
-      : `Porta ${data.port} · ${svc.ncsa_auth_available ? "NCSA Auth OK" : "basic_ncsa_auth"}`;
-    $("proxy-metric-auth").textContent = data.transparent_mode
-      ? "TRANSPARENTE SNI"
-      : data.require_auth
-      ? "OBRIGATÓRIA"
-      : "ABERTA";
-    $("proxy-metric-force").textContent = data.transparent_mode
-      ? `Sem proxy no Windows · ${data.active_identities_count || 0} identidade(s) ativa(s)`
-      : data.force_proxy_block_direct
-      ? data.wpad_dhcp_enabled
-        ? "Forçado + WPAD DHCP"
-        : "Forçado (80/443 bloqueadas)"
-      : data.wpad_dhcp_enabled
-      ? "WPAD automático (DHCP 252)"
-      : "Modo explícito";
-    const activeUsers = (data.users || []).filter((u) => u.enabled).length;
-    $("proxy-metric-users").textContent = `${activeUsers}/${(data.users || []).length}`;
-    $("proxy-metric-groups").textContent = `${(data.groups || []).length} / ${Object.keys(data.categories || {}).length}`;
-    $("proxy-pac-hint").textContent = data.transparent_mode
-      ? `Transparente SNI: 80→${data.transparent_http_port || 3129} · 443→${data.transparent_https_port || 3130}`
-      : `WPAD/PAC: ${window.location.origin}/wpad.dat`;
-
-    const warnBanner = $("proxy-no-users-warn");
-    if (warnBanner) {
-      warnBanner.classList.toggle(
-        "hidden",
-        !(data.enabled && data.require_auth && !data.transparent_mode && activeUsers === 0)
-      );
-    }
-
-    const sniBadge = $("proxy-sni-badge");
-    if (sniBadge) {
-      if (svc.openssl_sni_supported) {
-        sniBadge.textContent = "squid-openssl SNI OK";
-        sniBadge.className = "badge badge-accept";
-      } else if (svc.installed) {
-        sniBadge.textContent = "Requer squid-openssl (rode install.sh)";
-        sniBadge.className = "badge badge-drop";
-      } else {
-        sniBadge.textContent = "Squid não instalado";
-        sniBadge.className = "badge badge-neutral";
-      }
-    }
-
-    // General form
-    $("proxy-enabled").checked = Boolean(data.enabled);
-    $("proxy-port").value = data.port || 3128;
-    $("proxy-realm").value = data.auth_realm || "FW Proxy - Autenticacao Obrigatoria";
-    $("proxy-transparent-mode").checked = Boolean(data.transparent_mode);
-    $("proxy-t-http-port").value = data.transparent_http_port || 3129;
-    $("proxy-t-https-port").value = data.transparent_https_port || 3130;
-    const portsRow = $("proxy-transparent-ports-row");
-    if (portsRow) portsRow.classList.toggle("hidden", !data.transparent_mode);
-    $("proxy-require-auth").checked = Boolean(data.require_auth);
-    $("proxy-wpad-dhcp").checked = data.wpad_dhcp_enabled !== false;
-    $("proxy-ensure-input").checked = Boolean(data.ensure_firewall_input);
-    $("proxy-force-block").checked = Boolean(data.force_proxy_block_direct);
-    $("proxy-subnets").value = (data.allowed_subnets || []).join("\n");
-    $("proxy-bypass").value = (data.bypass_ips || []).join("\n");
-    $("proxy-global-blocked").value = (data.global_blocked_domains || []).join("\n");
-    $("proxy-global-allowed").value = (data.global_allowed_domains || []).join("\n");
-
-    renderCategoryCheckboxes("proxy-global-cats", data.categories, data.global_blocked_categories, "proxy-global-cat");
-    renderCategoryCheckboxes("proxy-group-cats", data.categories, [], "proxy-group-cat");
-
-    // Populate group dropdown in user form
-    const grpSel = $("pu-group");
-    const prevGrp = grpSel.value;
-    grpSel.innerHTML = (data.groups || [])
-      .map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} — ${escapeHtml(g.description || g.policy)}</option>`)
-      .join("");
-    if (prevGrp && [...grpSel.options].some((o) => o.value === prevGrp)) {
-      grpSel.value = prevGrp;
-    }
-
-    // Users table
+    // 9. Users Table
     const usersBody = $("proxy-users-tbody");
-    const users = data.users || [];
     if (!users.length) {
-      usersBody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum usuário cadastrado. Crie usuários ao lado para exigir login e senha na navegação.</td></tr>`;
+      usersBody.innerHTML = `<tr><td colspan="6" class="empty-state">Nenhum usuário cadastrado. Crie usuários ao lado para o Portal Cativo e Proxy.</td></tr>`;
     } else {
       usersBody.innerHTML = users
         .map((u) => {
@@ -1798,20 +1859,60 @@
         .join("");
     }
 
-    // Groups list
+    // 10. Authorized MACs Table & Quick Discovered Hosts (with inline group selector!)
+    drawAuthorizedMacs();
+    const knownMacSet = new Set(macs.map((m) => m.mac.toLowerCase()));
+    const quickHosts = (hostsRes.hosts || []).filter((h) => h.mac && !knownMacSet.has(h.mac.toLowerCase()));
+    const quickEl = $("ac-quick-hosts");
+    const shortGrpOpts = groups.length
+      ? groups
+          .map(
+            (g) =>
+              `<option value="${escapeHtml(g.name)}" ${g.name === "padrao" ? "selected" : ""}>${escapeHtml(g.name)}</option>`
+          )
+          .join("")
+      : `<option value="padrao">padrao</option>`;
+
+    if (!quickHosts.length) {
+      quickEl.innerHTML = `<div class="empty-state">Todos os hosts com MAC detectados já estão liberados (ou nenhum host descoberto ainda).</div>`;
+    } else {
+      quickEl.innerHTML = quickHosts
+        .slice(0, 12)
+        .map(
+          (h) => `
+        <div class="host-quick-row">
+          <div class="list-row-meta">
+            <div><strong>${escapeHtml(h.hostname || h.ip)}</strong> <span class="badge badge-neutral">${escapeHtml(h.zone_role || "LAN")}</span></div>
+            <span class="list-row-sub mono">${escapeHtml(h.mac)} · ${escapeHtml(h.ip)}</span>
+          </div>
+          <div class="host-quick-actions">
+            <select class="quick-mac-group-sel" aria-label="Grupo">${shortGrpOpts}</select>
+            <button type="button" class="btn btn-primary btn-xs" data-allow-host-mac="${escapeHtml(h.mac)}|${escapeHtml(h.hostname || "")}|${escapeHtml(h.ip)}">Liberar</button>
+          </div>
+        </div>`
+        )
+        .join("");
+    }
+
+    // 11. Groups List (showing both Users count and MACs count!)
     const groupsEl = $("proxy-groups-list");
-    const memberCount = {};
+    const userCount = {};
+    const macCount = {};
     users.forEach((u) => {
-      memberCount[u.group] = (memberCount[u.group] || 0) + 1;
+      userCount[u.group] = (userCount[u.group] || 0) + 1;
     });
-    groupsEl.innerHTML = (data.groups || [])
+    macs.forEach((m) => {
+      const g = m.group || "padrao";
+      macCount[g] = (macCount[g] || 0) + 1;
+    });
+    groupsEl.innerHTML = groups
       .map((g) => {
         const policyBadge =
           g.policy === "deny_except_allowed"
             ? `<span class="badge badge-reject">WHITELIST ESTRITA</span>`
             : `<span class="badge badge-accept">BLACKLIST</span>`;
         const catsText = (g.blocked_categories || []).length
-          ? `Bloqueia categorias: ${(g.blocked_categories || []).join(", ")}`
+          ? `Bloqueia: ${(g.blocked_categories || []).join(", ")}`
           : "Sem categorias bloqueadas";
         const timeText = g.time_window ? ` · Horário: ${g.time_window}` : "";
         return `
@@ -1820,7 +1921,7 @@
             <div>
               <strong class="mono">${escapeHtml(g.name)}</strong>
               ${policyBadge}
-              <span class="badge badge-neutral">${memberCount[g.name] || 0} usuários</span>
+              <span class="badge badge-neutral">${userCount[g.name] || 0} usu. · ${macCount[g.name] || 0} MAC</span>
             </div>
             <span class="list-row-sub">${escapeHtml(g.description || "")}</span>
             <span class="list-row-sub mono">${escapeHtml(catsText)}${escapeHtml(timeText)}</span>
@@ -1833,7 +1934,7 @@
       })
       .join("");
 
-    // Categories list
+    // 12. Categories List
     const catsEl = $("proxy-categories-list");
     catsEl.innerHTML = Object.entries(data.categories || {})
       .map(
@@ -1855,30 +1956,83 @@
       )
       .join("");
 
-    switchProxyTab(state.proxyTab);
+    switchWebTab(state.webTab);
   }
 
-  async function loadProxyLogs() {
+  const renderAccessView = renderProxyView;
+
+  async function saveAccessControlSettings() {
+    const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
+    const res = await api("/api/access-control/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: $("ac-enabled").checked,
+        mode: $("ac-mode").value,
+        session_timeout_minutes: Number($("ac-timeout").value || 480),
+        portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
+        portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
+        protected_interfaces: [],
+        dns_filter_enabled: $("ac-dns-enabled").checked,
+        force_dns_redirect: $("ac-dns-force").checked,
+        dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
+        dns_blocked_categories: dnsCats,
+        dns_blocked_domains: splitLines($("ac-dns-blocked").value),
+        dns_allowed_domains: splitLines($("ac-dns-allowed").value),
+      }),
+    });
+    toast((res.notes && res.notes.join(" ")) || "Controle de Acesso e DNS aplicados.", "success");
+    await renderProxyView();
+  }
+
+  async function saveProxySettings() {
+    const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
+    const res = await api("/api/proxy/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: $("proxy-enabled").checked,
+        port: Number($("proxy-port").value || 3128),
+        transparent_mode: Boolean($("proxy-transparent-mode")?.checked),
+        transparent_http_port: Number($("proxy-t-http-port")?.value || 3129),
+        transparent_https_port: Number($("proxy-t-https-port")?.value || 3130),
+        require_auth: $("proxy-require-auth").checked,
+        auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
+        allowed_subnets: splitLines($("proxy-subnets").value),
+        bypass_ips: splitLines($("proxy-bypass").value),
+        force_proxy_block_direct: $("proxy-force-block").checked,
+        wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
+        ensure_firewall_input: $("proxy-ensure-input").checked,
+        global_blocked_categories: globalCats,
+        global_blocked_domains: splitLines($("proxy-global-blocked").value),
+        global_allowed_domains: splitLines($("proxy-global-allowed").value),
+      }),
+    });
+    toast((res.notes && res.notes.join(" ")) || "Configurações do Proxy aplicadas.", "success");
+    await renderProxyView();
+  }
+
+  async function loadProxyLogs(silent = false) {
     try {
-      const res = await api("/api/proxy/logs?limit=150");
+      const res = await api("/api/proxy/logs?limit=180");
       state.proxyLogs = res.entries || [];
       drawProxyLogs();
     } catch (err) {
-      toast(err.message, "error");
+      if (!silent) toast(err.message, "error");
     }
   }
 
   function drawProxyLogs() {
     const q = ($("proxy-logs-search")?.value || "").trim().toLowerCase();
-    const onlyDenied = Boolean($("proxy-logs-only-denied")?.checked);
+    const filter = state.logFilter || "all";
     const tbody = $("proxy-logs-tbody");
+    if (!tbody) return;
     const rows = state.proxyLogs.filter((e) => {
-      if (onlyDenied && e.action !== "DENIED") return false;
+      if (filter === "denied" && e.action !== "DENIED") return false;
+      if (filter === "sni" && e.method !== "HTTPS/SNI") return false;
       if (!q) return true;
       return `${e.username} ${e.group || ""} ${e.client_ip} ${e.url} ${e.result}`.toLowerCase().includes(q);
     });
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhum registro de acesso encontrado no log do Squid.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Nenhum registro de acesso encontrado para os filtros selecionados.</td></tr>`;
       return;
     }
     tbody.innerHTML = rows
@@ -1902,8 +2056,9 @@
   // --- View: Rules ---
 
   async function renderRulesTable(tableName) {
+    if (!tableName || !["filter", "nat", "mangle"].includes(tableName)) return;
     state.currentTable = tableName;
-    document.querySelectorAll(".seg-tab").forEach((t) => {
+    document.querySelectorAll("#view-rules .seg-tab[data-table]").forEach((t) => {
       t.classList.toggle("active", t.dataset.table === tableName);
     });
 
@@ -2479,7 +2634,7 @@
     });
 
     // Table tabs & search
-    document.querySelectorAll(".seg-tab").forEach((tab) => {
+    document.querySelectorAll("#view-rules .seg-tab[data-table]").forEach((tab) => {
       tab.addEventListener("click", () => renderRulesTable(tab.dataset.table));
     });
 
@@ -2910,37 +3065,42 @@
       }
     });
 
-    // Access Control (MAC Whitelist + Captive Portal + DNS Filter) events
-    document.querySelectorAll(".ac-subtab").forEach((btn) => {
-      btn.addEventListener("click", () => switchAccessTab(btn.dataset.acTab));
+    // Unified Proxy, Captive Portal, MAC, Groups, Filters & Logs events
+    document.querySelectorAll(".web-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchWebTab(btn.dataset.webTab));
+    });
+
+    document.querySelectorAll("[data-web-tab-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => switchWebTab(btn.dataset.webTabJump));
+    });
+
+    document.querySelectorAll("[data-select-web-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => applyWebModePreset(btn.dataset.selectWebMode));
     });
 
     $("ac-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const dnsCats = [...document.querySelectorAll('input[name="ac-dns-cat"]:checked')].map((el) => el.value);
-        const res = await api("/api/access-control/settings", {
-          method: "PUT",
-          body: JSON.stringify({
-            enabled: $("ac-enabled").checked,
-            mode: $("ac-mode").value,
-            session_timeout_minutes: Number($("ac-timeout").value || 480),
-            portal_title: $("ac-portal-title").value.trim() || "FW — Acesso à Internet",
-            portal_message: $("ac-portal-msg").value.trim() || "Informe seu usuário e senha.",
-            protected_interfaces: [],
-            dns_filter_enabled: $("ac-dns-enabled").checked,
-            force_dns_redirect: $("ac-dns-force").checked,
-            dns_upstream_servers: splitLines($("ac-dns-upstreams").value),
-            dns_blocked_categories: dnsCats,
-            dns_blocked_domains: splitLines($("ac-dns-blocked").value),
-            dns_allowed_domains: splitLines($("ac-dns-allowed").value),
-          }),
-        });
-        toast((res.notes && res.notes.join(" ")) || "Controle de Acesso aplicado.", "success");
-        await renderAccessView();
+        await saveAccessControlSettings();
       } catch (err) {
         toast(err.message, "error");
       }
+    });
+
+    $("ac-dns-filter-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await saveAccessControlSettings();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("ac-mac-search")?.addEventListener("input", drawAuthorizedMacs);
+
+    $("btn-ac-mac-reset")?.addEventListener("click", () => {
+      $("ac-mac-form").reset();
+      $("ac-mac-enabled").checked = true;
     });
 
     $("ac-mac-form").addEventListener("submit", async (e) => {
@@ -2959,18 +3119,13 @@
         $("ac-mac-form").reset();
         $("ac-mac-enabled").checked = true;
         toast("MAC autorizado e grupo aplicado com sucesso.", "success");
-        await renderAccessView();
+        await renderProxyView();
       } catch (err) {
         toast(err.message, "error");
       }
     });
 
-    $("btn-ac-sessions-refresh").addEventListener("click", renderAccessView);
-
-    // Proxy & Web Filter events
-    document.querySelectorAll(".proxy-subtab").forEach((btn) => {
-      btn.addEventListener("click", () => switchProxyTab(btn.dataset.proxyTab));
-    });
+    $("btn-ac-sessions-refresh").addEventListener("click", renderProxyView);
 
     $("proxy-transparent-mode")?.addEventListener("change", () => {
       const portsRow = $("proxy-transparent-ports-row");
@@ -2980,29 +3135,16 @@
     $("proxy-settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
-        const globalCats = [...document.querySelectorAll('input[name="proxy-global-cat"]:checked')].map((el) => el.value);
-        const res = await api("/api/proxy/settings", {
-          method: "PUT",
-          body: JSON.stringify({
-            enabled: $("proxy-enabled").checked,
-            port: Number($("proxy-port").value || 3128),
-            transparent_mode: Boolean($("proxy-transparent-mode")?.checked),
-            transparent_http_port: Number($("proxy-t-http-port")?.value || 3129),
-            transparent_https_port: Number($("proxy-t-https-port")?.value || 3130),
-            require_auth: $("proxy-require-auth").checked,
-            auth_realm: $("proxy-realm").value.trim() || "FW Proxy",
-            allowed_subnets: splitLines($("proxy-subnets").value),
-            bypass_ips: splitLines($("proxy-bypass").value),
-            force_proxy_block_direct: $("proxy-force-block").checked,
-            wpad_dhcp_enabled: $("proxy-wpad-dhcp").checked,
-            ensure_firewall_input: $("proxy-ensure-input").checked,
-            global_blocked_categories: globalCats,
-            global_blocked_domains: splitLines($("proxy-global-blocked").value),
-            global_allowed_domains: splitLines($("proxy-global-allowed").value),
-          }),
-        });
-        toast((res.notes && res.notes.join(" ")) || "Configurações do Proxy aplicadas.", "success");
-        await renderProxyView();
+        await saveProxySettings();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("proxy-global-filter-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await saveProxySettings();
       } catch (err) {
         toast(err.message, "error");
       }
@@ -3018,8 +3160,11 @@
         const res = await api("/api/proxy/test", { method: "POST" });
         box.classList.remove("hidden");
         if (res.ok) {
-          out.textContent = `OK! ${res.probe_target} → ${res.status_line} (${res.auth_challenge || "sem auth"}) · ${res.enabled_users} usuário(s) ativo(s) · WPAD: ${res.wpad_url}`;
-          toast("Proxy pronto! Resposta HTTP 407 confirmada.", "success");
+          const modeTxt = res.transparent_mode
+            ? `SNI Transparente (${res.openssl_sni_supported ? "OpenSSL OK" : "sem OpenSSL"})`
+            : `Explícito (${res.auth_challenge || "sem auth"})`;
+          out.textContent = `OK! ${res.probe_target} → ${res.status_line} · ${modeTxt} · ${res.enabled_users} usuário(s) ativo(s)`;
+          toast("Diagnóstico OK! Serviço Squid respondendo normalmente.", "success");
         } else {
           const detail = (res.issues || []).join(" | ") || res.status_line || "Proxy indisponível";
           out.textContent = `ATENÇÃO (${res.probe_target}): ${detail}`;
@@ -3031,7 +3176,7 @@
         toast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "Testar Popup 407";
+        btn.textContent = "Diagnosticar Proxy";
       }
     });
 
@@ -3039,7 +3184,7 @@
       $("proxy-user-form").reset();
       $("pu-username").readOnly = false;
       $("pu-enabled").checked = true;
-      $("proxy-user-form-title").textContent = "Novo Usuário do Proxy";
+      $("proxy-user-form-title").textContent = "Novo Usuário";
     });
 
     $("proxy-user-form").addEventListener("submit", async (e) => {
@@ -3061,8 +3206,8 @@
         $("proxy-user-form").reset();
         $("pu-username").readOnly = false;
         $("pu-enabled").checked = true;
-        $("proxy-user-form-title").textContent = "Novo Usuário do Proxy";
-        toast("Usuário do proxy salvo e aplicado.", "success");
+        $("proxy-user-form-title").textContent = "Novo Usuário";
+        toast("Usuário salvo e aplicado.", "success");
         await renderProxyView();
       } catch (err) {
         toast(err.message, "error");
@@ -3125,9 +3270,22 @@
       }
     });
 
-    $("proxy-logs-search").addEventListener("input", drawProxyLogs);
-    $("proxy-logs-only-denied").addEventListener("change", drawProxyLogs);
-    $("btn-proxy-logs-refresh").addEventListener("click", loadProxyLogs);
+    document.querySelectorAll(".qpill[data-log-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.logFilter = btn.dataset.logFilter || "all";
+        document.querySelectorAll(".qpill[data-log-filter]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        drawProxyLogs();
+      });
+    });
+
+    $("proxy-logs-search")?.addEventListener("input", drawProxyLogs);
+    $("proxy-logs-live")?.addEventListener("change", () => {
+      syncHostsPolling();
+      if ($("proxy-logs-live").checked) loadProxyLogs(true);
+    });
+    $("btn-proxy-logs-refresh")?.addEventListener("click", () => loadProxyLogs(false));
 
     // PRTG WAN & NIC Telemetry Dashboard events
     document.querySelectorAll(".traffic-win-btn").forEach((btn) => {
@@ -3247,18 +3405,21 @@
       const allowMacBtn = e.target.closest("[data-allow-host-mac]");
       if (allowMacBtn) {
         const [mac, label, ipHint] = allowMacBtn.dataset.allowHostMac.split("|");
+        const inlineGrp =
+          allowMacBtn.closest(".host-quick-row")?.querySelector(".quick-mac-group-sel")?.value || "padrao";
         try {
           await api("/api/access-control/macs", {
             method: "POST",
             body: JSON.stringify({
               mac,
               label: label || `Host ${ipHint || mac}`,
+              group: inlineGrp,
               ip_hint: ipHint || null,
               enabled: true,
             }),
           });
-          toast(`MAC ${mac} liberado para acesso direto à Internet!`, "success");
-          if (state.currentView === "access") await renderAccessView();
+          toast(`MAC ${mac} liberado no grupo '${inlineGrp}'!`, "success");
+          if (state.currentView === "proxy" || state.currentView === "access") await renderProxyView();
         } catch (err) {
           toast(err.message, "error");
         }
