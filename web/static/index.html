@@ -832,6 +832,7 @@
                       <tr>
                         <th>Endereço MAC</th>
                         <th>Descrição / Equipamento</th>
+                        <th>Grupo de Regras</th>
                         <th>IP Ref.</th>
                         <th>Estado</th>
                         <th></th>
@@ -856,9 +857,15 @@
                       <label for="ac-mac-label">Nome / Equipamento</label>
                       <input id="ac-mac-label" type="text" placeholder="Ex: PC Diretoria, Servidor ERP" />
                     </div>
-                    <div class="field">
-                      <label for="ac-mac-ip">IP de Referência (opcional)</label>
-                      <input id="ac-mac-ip" class="mono" type="text" placeholder="10.10.20.105" />
+                    <div class="form-row-2">
+                      <div class="field">
+                        <label for="ac-mac-group">Grupo de Regras (Filtro Web)</label>
+                        <select id="ac-mac-group"></select>
+                      </div>
+                      <div class="field">
+                        <label for="ac-mac-ip">IP de Referência (opcional)</label>
+                        <input id="ac-mac-ip" class="mono" type="text" placeholder="10.10.20.105" />
+                      </div>
                     </div>
                     <label class="checkbox-row">
                       <input id="ac-mac-enabled" type="checkbox" checked />
@@ -994,20 +1001,38 @@
 
                 <div class="zones-options">
                   <label class="checkbox-row">
+                    <input id="proxy-transparent-mode" type="checkbox" />
+                    <span>
+                      <strong>Modo Transparente — Sem configurar Proxy no Windows (HTTP + HTTPS SNI por Pessoa/Grupo)</strong>
+                      <span id="proxy-sni-badge" class="badge badge-neutral" style="margin-left:6px;">OpenSSL SNI</span>
+                      <div class="list-row-sub">Intercepta TCP 80/443 no firewall (Peek &amp; Splice — <strong>sem instalar certificado CA</strong> nos clientes) e aplica regras por usuário do Portal Cativo e por grupo do MAC.</div>
+                    </span>
+                  </label>
+                  <div class="form-row-2" id="proxy-transparent-ports-row" style="margin:6px 0 8px 26px;">
+                    <div class="field">
+                      <label for="proxy-t-http-port">Porta Intercept HTTP (80 →)</label>
+                      <input id="proxy-t-http-port" class="mono" type="number" min="1024" max="65535" value="3129" />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-t-https-port">Porta Intercept HTTPS SNI (443 →)</label>
+                      <input id="proxy-t-https-port" class="mono" type="number" min="1024" max="65535" value="3130" />
+                    </div>
+                  </div>
+                  <label class="checkbox-row">
                     <input id="proxy-require-auth" type="checkbox" checked />
-                    <span>Exigir <strong>usuário e senha</strong> (<code>basic_ncsa_auth</code>) para todos os clientes da rede local</span>
+                    <span>Exigir <strong>usuário e senha</strong> (<code>basic_ncsa_auth</code>) na porta explícita <code>3128</code></span>
                   </label>
                   <label class="checkbox-row">
                     <input id="proxy-wpad-dhcp" type="checkbox" checked />
-                    <span><strong>Detecção Automática WPAD via DHCP (opção 252):</strong> envia <code>/wpad.dat</code> automaticamente para clientes Windows/Linux/macOS abrirem o popup sem configurar proxy manual</span>
+                    <span><strong>Detecção Automática WPAD via DHCP (opção 252):</strong> envia <code>/wpad.dat</code> para clientes quando em modo explícito (desativado automaticamente no modo Transparente)</span>
                   </label>
                   <label class="checkbox-row">
                     <input id="proxy-ensure-input" type="checkbox" checked />
-                    <span>Liberar automaticamente as portas do proxy e WPAD em <code>filter/INPUT</code> nas interfaces locais</span>
+                    <span>Liberar automaticamente as portas do proxy e interceptação em <code>filter/INPUT</code> nas interfaces locais</span>
                   </label>
                   <label class="checkbox-row">
                     <input id="proxy-force-block" type="checkbox" />
-                    <span><strong>Forçar uso do Proxy:</strong> rejeitar navegação direta <code>TCP 80,443</code> e <code>UDP 443 (QUIC)</code> em <code>filter/FORWARD</code> (impede burlar o proxy)</span>
+                    <span><strong>Forçar Proxy Explícito:</strong> rejeitar navegação direta <code>TCP 80,443</code> em <code>filter/FORWARD</code> (usado apenas se Modo Transparente estiver desligado)</span>
                   </label>
                 </div>
 
@@ -1232,10 +1257,11 @@
                     <tr>
                       <th>Horário (UTC)</th>
                       <th>Ação</th>
-                      <th>Usuário</th>
+                      <th>Pessoa / MAC</th>
+                      <th>Grupo</th>
                       <th>IP Cliente</th>
-                      <th>Método</th>
-                      <th>Domínio / URL</th>
+                      <th>Protocolo</th>
+                      <th>Domínio / SNI / URL</th>
                     </tr>
                   </thead>
                   <tbody id="proxy-logs-tbody"></tbody>

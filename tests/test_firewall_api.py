@@ -1124,6 +1124,195 @@ def test_access_control_mac_portal_and_dns_filter(tmp_path: Path):
     assert len(disc.json()["status"]["sessions"]) == 0
 
 
+def test_transparent_sni_per_user_and_group(tmp_path: Path):
+    from app.access_control_manager import AccessControlManager
+    from app.dhcp_manager import DhcpHostManager
+    from app.proxy_manager import ProxyManager
+    from app.vlan_manager import VlanManager
+    from app.zones_manager import ZonesManager
+
+    cfg = make_settings(tmp_path)
+    net = MagicMock(spec=NetworkManager)
+    net.get_hostname.return_value = "fw-test"
+    net.get_interfaces.return_value = [
+        {"name": "ens4", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["200.1.1.2/30"], "ipv6": []},
+        {"name": "ens6", "state": "UP", "mtu": 1500, "mac": "", "flags": [], "ipv4": ["10.10.20.1/24"], "ipv6": []},
+    ]
+    net.get_routes.return_value = []
+    fw = IptablesManager(cfg, net)
+    fw.list_table = MagicMock(
+        return_value={
+            "table": "filter",
+            "chains": [
+                {"name": "INPUT", "rules": []},
+                {"name": "FORWARD", "rules": []},
+                {"name": "PREROUTING", "rules": []},
+            ],
+        }
+    )  # type: ignore[method-assign]
+    fw._exec_iptables = MagicMock(return_value="")  # type: ignore[method-assign]
+
+    zm = ZonesManager(cfg, net, fw)
+    zm.save_config(
+        {
+            "ports": [
+                {"role": "WAN1", "interface": "ens4", "mode": "dhcp"},
+                {"role": "LAN", "interface": "ens6", "mode": "static", "address": "10.10.20.1/24"},
+            ]
+        }
+    )
+    vm = VlanManager(cfg, net, fw, zm)
+    vm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    leases_file = tmp_path / "leases"
+    leases_file.write_text("1900000000 aa:bb:cc:dd:ee:10 10.10.20.10 pc-diretoria *\n", encoding="utf-8")
+    dm = DhcpHostManager(cfg, net, fw, zm, vm, leases_file=leases_file, conf_file=tmp_path / "99-fw-dhcp.conf")
+    dm._run = MagicMock(return_value=subprocess.CompletedProcess(args=["ip"], returncode=0, stdout="[]", stderr=""))  # type: ignore[method-assign]
+
+    squid_conf = tmp_path / "squid.conf"
+    access_log = tmp_path / "access.log"
+    access_log.write_text(
+        "1735760000.123 12 10.10.20.50 NONE_NONE/200 0 CONNECT 157.240.22.35:443 - HIER_NONE/- - terminate www.tiktok.com\n"
+        "1735760005.456 85 10.10.20.10 TCP_TUNNEL/200 4521 CONNECT 142.250.218.78:443 - ORIGINAL_DST/142.250.218.78 - splice www.youtube.com\n",
+        encoding="utf-8",
+    )
+
+    pm = ProxyManager(cfg, net, fw, zm, vm, dhcp_manager=dm, squid_conf_file=squid_conf, access_log_file=access_log)
+    pm._hash_password = MagicMock(side_effect=lambda u, p: f"{u}:$6$saltsalt$hashedpw")  # type: ignore[method-assign]
+    pm._run = MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=["squid"],
+            returncode=0,
+            stdout="Squid Cache: Version 6.13\nconfigure options: '--with-openssl' '--enable-ssl-crtd'\n",
+            stderr="",
+        )
+    )  # type: ignore[method-assign]
+    pm.verify_user_credentials = MagicMock(
+        side_effect=lambda u, p: {"username": "maria", "full_name": "Maria RH", "group": "restrito"}
+        if (u == "maria" and p == "Senha123")
+        else None
+    )  # type: ignore[method-assign]
+
+    ac = AccessControlManager(cfg, net, fw, zm, vm, dm, pm, dns_filter_conf=tmp_path / "98-fw-dns-filter.conf")
+    ac._run = MagicMock(return_value=subprocess.CompletedProcess(args=["dnsmasq"], returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
+
+    app = create_app(
+        settings=cfg,
+        iptables_manager=fw,
+        network_manager=net,
+        zones_manager=zm,
+        vlan_manager=vm,
+        dhcp_manager=dm,
+        proxy_manager=pm,
+        access_control_manager=ac,
+    )
+    client = TestClient(app)
+    client.post("/api/auth/login", json={"username": "admin", "password": "secret-test-password"})
+
+    # 1. Create user 'maria' in group 'restrito' with personal allowed domain linkedin.com
+    u_res = client.post(
+        "/api/proxy/users",
+        json={
+            "username": "maria",
+            "password": "Senha123",
+            "full_name": "Maria RH",
+            "group": "restrito",
+            "enabled": True,
+            "allowed_domains": ["linkedin.com"],
+            "blocked_domains": ["globo.com"],
+        },
+    )
+    assert u_res.status_code == 201
+
+    # 2. Authorize Director MAC bound directly to 'administradores' group
+    mac_res = client.post(
+        "/api/access-control/macs",
+        json={
+            "mac": "aa:bb:cc:dd:ee:10",
+            "label": "PC Diretoria",
+            "group": "administradores",
+            "ip_hint": "10.10.20.10",
+            "enabled": True,
+        },
+    )
+    assert mac_res.status_code == 201
+    assert mac_res.json()["mac"]["group"] == "administradores"
+
+    # 3. Simulate active Captive Portal session for 'maria' on IP 10.10.20.50
+    ac_cfg = ac.load_config()
+    ac_cfg["sessions"] = [
+        {
+            "ip": "10.10.20.50",
+            "mac": "aa:bb:cc:dd:ee:50",
+            "username": "maria",
+            "full_name": "Maria RH",
+            "group": "restrito",
+            "login_at": "2027-01-01T12:00:00+00:00",
+            "expires_at": None,
+        }
+    ]
+    ac.save_config(ac_cfg)
+
+    # 4. Enable Transparent HTTP + HTTPS SNI Peek-and-Splice mode (zero Windows proxy config!)
+    s_res = client.put(
+        "/api/proxy/settings",
+        json={
+            "enabled": True,
+            "port": 3128,
+            "transparent_mode": True,
+            "transparent_http_port": 3129,
+            "transparent_https_port": 3130,
+            "require_auth": True,
+            "allowed_subnets": ["10.10.20.0/24"],
+            "global_blocked_categories": ["adulto", "apostas"],
+            "global_allowed_domains": ["gov.br"],
+        },
+    )
+    assert s_res.status_code == 200
+    assert s_res.json()["status"]["transparent_mode"] is True
+    assert s_res.json()["status"]["active_identities_count"] == 2
+
+    conf_text = squid_conf.read_text(encoding="utf-8")
+    # Transparent HTTP + HTTPS SNI ports & Peek-and-Splice logformat
+    assert "http_port 0.0.0.0:3129 intercept" in conf_text
+    assert "https_port 0.0.0.0:3130 intercept ssl-bump" in conf_text
+    assert "logformat fw_sni" in conf_text
+    assert "%ssl::bump_mode %ssl::>sni" in conf_text
+    assert "http_access allow localnet ssl_intercept" in conf_text
+    assert "ssl_bump peek step1" in conf_text
+    # Per-person exception & per-group SNI rules
+    assert "acl t_usr_maria src 10.10.20.50" in conf_text
+    assert "ssl_bump splice t_usr_maria sni_usr_maria_allow" in conf_text
+    assert "ssl_bump terminate t_usr_maria sni_usr_maria_block" in conf_text
+    assert "acl t_grp_restrito src 10.10.20.50" in conf_text
+    assert "ssl_bump terminate t_grp_restrito sni_cat_redes_sociais" in conf_text
+    assert "acl t_grp_administradores src 10.10.20.10" in conf_text
+    assert "ssl_bump splice t_grp_administradores" in conf_text
+    assert "ssl_bump splice all" in conf_text
+    # Never decrypts TLS (no ssl_bump bump)
+    assert "ssl_bump bump" not in conf_text
+
+    # WPAD returns DIRECT in transparent mode so Windows never opens 407 popup
+    wpad = client.get("/wpad.dat", headers={"host": "10.10.20.1:8080"})
+    assert 'return "DIRECT";' in wpad.text
+
+    # Enriched access logs resolve SNI domain + Portal user + MAC label + groups!
+    logs = client.get("/api/proxy/logs").json()["entries"]
+    assert len(logs) == 2
+    by_ip = {e["client_ip"]: e for e in logs}
+    assert by_ip["10.10.20.50"]["action"] == "DENIED"
+    assert by_ip["10.10.20.50"]["url"] == "www.tiktok.com"
+    assert by_ip["10.10.20.50"]["method"] == "HTTPS/SNI"
+    assert by_ip["10.10.20.50"]["username"] == "maria"
+    assert by_ip["10.10.20.50"]["group"] == "restrito"
+
+    assert by_ip["10.10.20.10"]["action"] == "ALLOWED"
+    assert by_ip["10.10.20.10"]["url"] == "www.youtube.com"
+    assert "PC Diretoria" in by_ip["10.10.20.10"]["username"]
+    assert by_ip["10.10.20.10"]["group"] == "administradores"
+
+
+
 
 
 

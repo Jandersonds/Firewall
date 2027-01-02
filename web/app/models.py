@@ -767,6 +767,9 @@ def normalize_domain_list(values: list[str]) -> list[str]:
 class ProxySettingsUpdate(BaseModel):
     enabled: bool = False
     port: int = Field(default=3128, ge=1024, le=65535)
+    transparent_mode: bool = False
+    transparent_http_port: int = Field(default=3129, ge=1024, le=65535)
+    transparent_https_port: int = Field(default=3130, ge=1024, le=65535)
     require_auth: bool = True
     auth_realm: str = Field(default="FW Proxy - Autenticacao Obrigatoria", min_length=2, max_length=80)
     allowed_subnets: list[str] = Field(default_factory=list)
@@ -816,6 +819,16 @@ class ProxySettingsUpdate(BaseModel):
         if len(cleaned) < 2:
             raise ValueError("Mensagem de autenticação inválida.")
         return cleaned
+
+    @model_validator(mode="after")
+    def check_distinct_ports(self) -> "ProxySettingsUpdate":
+        if self.transparent_mode:
+            ports = {self.port, self.transparent_http_port, self.transparent_https_port}
+            if len(ports) < 3:
+                raise ValueError(
+                    "As portas do Proxy explícito, Transparente HTTP e Transparente HTTPS SNI devem ser diferentes entre si."
+                )
+        return self
 
 
 class ProxyCategoryUpdate(BaseModel):
@@ -924,6 +937,7 @@ class AllowedMacCreate(BaseModel):
     mac: str = Field(..., min_length=11, max_length=24)
     label: Optional[str] = None
     ip_hint: Optional[str] = None
+    group: str = "padrao"
     enabled: bool = True
 
     @field_validator("mac")
@@ -932,6 +946,14 @@ class AllowedMacCreate(BaseModel):
         cleaned = value.strip().lower().replace("-", ":")
         if not MAC_RE.match(cleaned):
             raise ValueError(f"Endereço MAC inválido (ex: aa:bb:cc:dd:ee:ff): '{value}'")
+        return cleaned
+
+    @field_validator("group")
+    @classmethod
+    def check_group(cls, value: str) -> str:
+        cleaned = (value or "padrao").strip().lower()
+        if not PROXY_GROUP_RE.match(cleaned):
+            raise ValueError("Grupo de regras inválido.")
         return cleaned
 
     @field_validator("label")

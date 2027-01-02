@@ -161,7 +161,86 @@ class AccessControlManager:
                         self.sync_firewall(cfg)
                     except IptablesError:
                         pass
+                self._notify_proxy_identities()
             return removed
+
+    def _notify_proxy_identities(self) -> None:
+        """Hot-reload Transparent HTTP/HTTPS SNI ACLs & NAT rules if Transparent Proxy is enabled."""
+        if self.proxy is None:
+            return
+        sync_fn = getattr(self.proxy, "sync_transparent_identities", None)
+        if callable(sync_fn):
+            try:
+                sync_fn()
+            except Exception:
+                pass
+
+    def get_active_identities(self) -> list[dict[str, Any]]:
+        """Resolve all active LAN/VLAN client IPs to their person/device and filtering group.
+
+        Precedence:
+        1. Active Captive Portal sessions (logged-in user -> user's group & personal exceptions)
+        2. Authorized MACs (resolved via live ARP table, DHCP leases, and optional ip_hint -> MAC's group)
+        """
+        cfg = self.load_config()
+        by_ip: dict[str, dict[str, Any]] = {}
+
+        # 1. Active Captive Portal logins (highest priority — real user identity)
+        for s in cfg.get("sessions") or []:
+            ip = (s.get("ip") or "").strip()
+            if not ip:
+                continue
+            by_ip[ip] = {
+                "ip": ip,
+                "mac": (s.get("mac") or "").lower(),
+                "username": s.get("username") or "",
+                "label": s.get("full_name") or s.get("username") or ip,
+                "group": s.get("group") or "padrao",
+                "source": "portal",
+            }
+
+        # 2. Authorized MACs -> resolve current IP(s) via ARP, DHCP leases, and ip_hint
+        ips_by_mac: dict[str, list[str]] = {}
+        try:
+            for n in self.dhcp.read_arp_neighbors():
+                mac = (n.get("mac") or "").lower()
+                ip = (n.get("ip") or "").strip()
+                if mac and ip:
+                    ips_by_mac.setdefault(mac, [])
+                    if ip not in ips_by_mac[mac]:
+                        ips_by_mac[mac].append(ip)
+            for l in self.dhcp.read_leases():
+                mac = (l.get("mac") or "").lower()
+                ip = (l.get("ip") or "").strip()
+                if mac and ip:
+                    ips_by_mac.setdefault(mac, [])
+                    if ip not in ips_by_mac[mac]:
+                        ips_by_mac[mac].append(ip)
+        except Exception:
+            pass
+
+        for m in cfg.get("allowed_macs") or []:
+            if not m.get("enabled", True):
+                continue
+            mac = (m.get("mac") or "").lower()
+            group = m.get("group") or "padrao"
+            label = m.get("label") or mac
+            candidate_ips = list(ips_by_mac.get(mac, []))
+            hint = (m.get("ip_hint") or "").strip()
+            if hint and hint not in candidate_ips:
+                candidate_ips.append(hint)
+            for ip in candidate_ips:
+                if ip not in by_ip:
+                    by_ip[ip] = {
+                        "ip": ip,
+                        "mac": mac,
+                        "username": "",
+                        "label": label,
+                        "group": group,
+                        "source": "mac",
+                    }
+
+        return list(by_ip.values())
 
     # --- Local Interfaces & Client Identity ---
 
@@ -689,6 +768,7 @@ class AccessControlManager:
             "bogus-priv",
             "no-resolv",
             "bind-dynamic",
+            "min-cache-ttl=300",
             "listen-address=127.0.0.1",
         ]
         for lip in local_ips:
@@ -769,9 +849,14 @@ class AccessControlManager:
         cfg = self.load_config()
         proxy_cfg = self.proxy.load_config()
         categories = proxy_cfg.get("categories") or DEFAULT_CATEGORIES
+        groups = proxy_cfg.get("groups") or []
         active_users = [u for u in (proxy_cfg.get("users") or []) if u.get("enabled", True)]
         local_ifaces, wan_ifaces, local_ips = self._get_local_and_wan_ifaces(cfg)
         blocked_dns = self._collect_blocked_dns_domains(cfg)
+        macs = [
+            {**m, "group": m.get("group") or "padrao"}
+            for m in (cfg.get("allowed_macs") or [])
+        ]
 
         return {
             "enabled": bool(cfg.get("enabled", False)),
@@ -783,7 +868,7 @@ class AccessControlManager:
             "effective_local_interfaces": local_ifaces,
             "wan_interfaces": wan_ifaces,
             "portal_url": f"http://{local_ips[0] if local_ips else '10.10.20.1'}:{self.settings.port}/portal",
-            "allowed_macs": cfg.get("allowed_macs") or [],
+            "allowed_macs": macs,
             "sessions": cfg.get("sessions") or [],
             "dns_filter_enabled": bool(cfg.get("dns_filter_enabled", False)),
             "force_dns_redirect": bool(cfg.get("force_dns_redirect", True)),
@@ -793,6 +878,7 @@ class AccessControlManager:
             "dns_allowed_domains": cfg.get("dns_allowed_domains") or [],
             "dns_blocked_count": len(blocked_dns),
             "categories": categories,
+            "groups": groups,
             "portal_users_count": len(active_users),
         }
 
@@ -815,6 +901,7 @@ class AccessControlManager:
 
             dns_notes = self._apply_dns_filter(cfg)
             fw_cmds = self.sync_firewall(cfg)
+            self._notify_proxy_identities()
             notes = list(dns_notes)
             if req.enabled:
                 notes.append(
@@ -835,10 +922,15 @@ class AccessControlManager:
             cfg = self.load_config()
             macs = cfg.get("allowed_macs") or []
             existing = next((m for m in macs if m["mac"] == req.mac), None)
+            group_names = {g["name"] for g in (self.proxy.load_config().get("groups") or [])}
+            group = req.group or (existing.get("group") if existing else "padrao") or "padrao"
+            if group_names and group not in group_names:
+                raise AccessControlError(f"Grupo de regras '{group}' não existe no Proxy.")
             record = {
                 "mac": req.mac,
                 "label": req.label or (existing.get("label") if existing else "") or "",
                 "ip_hint": req.ip_hint or (existing.get("ip_hint") if existing else "") or "",
+                "group": group,
                 "enabled": req.enabled,
                 "created_at": (existing.get("created_at") if existing else None)
                 or datetime.now(timezone.utc).isoformat(),
@@ -850,10 +942,11 @@ class AccessControlManager:
             self.save_config(cfg)
 
             fw_cmds = self.sync_firewall(cfg) if cfg.get("enabled") else []
+            self._notify_proxy_identities()
             self.firewall.log_audit(
                 actor,
                 "access_control_allow_mac",
-                f"MAC {req.mac} ({record['label'] or 'sem nome'}) ativo={req.enabled}",
+                f"MAC {req.mac} ({record['label'] or 'sem nome'}, grupo={group}) ativo={req.enabled}",
             )
             return {"mac": record, "firewall_commands": fw_cmds, "status": self.get_status()}
 
@@ -869,6 +962,7 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
+            self._notify_proxy_identities()
             self.firewall.log_audit(actor, "access_control_remove_mac", f"MAC removido: {cleaned}")
             return {"deleted": cleaned, "status": self.get_status()}
 
@@ -884,6 +978,7 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
+            self._notify_proxy_identities()
             self.firewall.log_audit(actor, "portal_disconnect", f"Sessão encerrada para IP {cleaned}")
             return {"disconnected": cleaned, "status": self.get_status()}
 
@@ -964,11 +1059,12 @@ class AccessControlManager:
 
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
+            self._notify_proxy_identities()
 
             self.firewall.log_audit(
                 user["username"],
                 "portal_login",
-                f"Internet liberada no Portal Cativo para {client_ip} (MAC {client_mac or 'N/A'})",
+                f"Internet liberada no Portal Cativo para {client_ip} (MAC {client_mac or 'N/A'}, grupo={session['group']})",
             )
             return {"authorized": True, "session": session}
 
@@ -981,6 +1077,7 @@ class AccessControlManager:
             self.save_config(cfg)
             if cfg.get("enabled"):
                 self.sync_firewall(cfg)
+            self._notify_proxy_identities()
             self.firewall.log_audit("portal", "portal_logout", f"Desconectado pelo portal: {client_ip}")
             return {"authorized": False, "ip": client_ip}
 

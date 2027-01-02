@@ -44,7 +44,8 @@ apt-get install -y --no-install-recommends \
   iputils-ping \
   vlan \
   dnsmasq \
-  squid \
+  squid-openssl \
+  openssl \
   apache2-utils \
   procps \
   tcpdump \
@@ -75,11 +76,23 @@ if [ -d /run/systemd/system ]; then
   if [ ! -f /etc/fw/proxy.json ]; then
     systemctl stop squid >/dev/null 2>&1 || true
     systemctl disable squid >/dev/null 2>&1 || true
-    echo "      squid instalado (será ativado ao habilitar o Proxy no painel)."
+    echo "      squid-openssl instalado (será ativado ao habilitar o Proxy/Inspeção no painel)."
   fi
 fi
 mkdir -p /etc/dnsmasq.d /var/lib/misc /etc/fw/proxy_lists
 chmod 755 /etc/fw /etc/fw/proxy_lists
+
+# Certificado local descartável exigido pelo squid-openssl para inspecionar SNI (peek/splice) sem precisar instalar CA nos clientes
+if [ ! -f /etc/fw/squid-sni.pem ]; then
+  openssl req -new -x509 -nodes -days 3650 -newkey rsa:2048 \
+    -keyout /etc/fw/squid-sni.pem -out /etc/fw/squid-sni.pem \
+    -subj "/CN=fw-sni-inspector" >/dev/null 2>&1 || true
+fi
+if [ -f /etc/fw/squid-sni.pem ]; then
+  chown root:proxy /etc/fw/squid-sni.pem 2>/dev/null || true
+  chmod 640 /etc/fw/squid-sni.pem 2>/dev/null || true
+fi
+
 if [ -f /etc/dnsmasq.conf ] && ! grep -Eq '^\s*conf-dir=/etc/dnsmasq\.d' /etc/dnsmasq.conf; then
   echo "conf-dir=/etc/dnsmasq.d/,*.conf" >> /etc/dnsmasq.conf
 fi

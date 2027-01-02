@@ -77,6 +77,7 @@ def create_app(
     proxy = proxy_manager or ProxyManager(cfg, net, fw, zones, vlans, dhcp_manager=dhcp)
     traffic = traffic_monitor or InterfaceTrafficMonitor(net, zones, vlans)
     access_control = access_control_manager or AccessControlManager(cfg, net, fw, zones, vlans, dhcp, proxy)
+    proxy.access_control = access_control
     require_user = make_auth_dependency(cfg)
 
     app = FastAPI(
@@ -120,6 +121,13 @@ def create_app(
             if ac_cfg.get("enabled") or ac_cfg.get("dns_filter_enabled"):
                 access_control.sync_firewall(ac_cfg)
             access_control.start_expiry_monitor(interval=30)
+        except Exception:
+            pass
+    if proxy_manager is None and iptables_manager is None:
+        try:
+            p_cfg = proxy.load_config()
+            if p_cfg.get("enabled") and p_cfg.get("transparent_mode"):
+                proxy.sync_transparent_identities()
         except Exception:
             pass
 

@@ -28,6 +28,8 @@ from .zones_manager import ZonesManager
 
 SQUID_CONF_FILE = Path("/etc/squid/squid.conf")
 SQUID_ACCESS_LOG = Path("/var/log/squid/access.log")
+CHAIN_PROXY_NAT = "FW_PROXY_NAT"
+CHAIN_PROXY_REDIR = "FW_PROXY_REDIR"
 
 DEFAULT_CATEGORIES: dict[str, dict[str, Any]] = {
     "redes_sociais": {
@@ -208,12 +210,14 @@ class ProxyManager:
         self.zones = zones
         self.vlans = vlans
         self.dhcp = dhcp_manager
+        self.access_control: Optional[Any] = None
         self.squid_conf_file = squid_conf_file
         self.access_log_file = access_log_file
 
         self.config_file = settings.data_dir / "proxy.json"
         self.passwd_file = settings.data_dir / "proxy_passwd"
         self.lists_dir = settings.data_dir / "proxy_lists"
+        self.sni_cert_file = settings.data_dir / "squid-sni.pem"
         self._lock = threading.RLock()
 
     def _run(
@@ -233,6 +237,56 @@ class ProxyManager:
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr=str(exc))
+
+    def _ensure_sni_cert(self) -> bool:
+        """Ensure the dummy PEM cert for Squid ssl-bump peek-and-splice exists (never sent to clients)."""
+        if self.sni_cert_file.exists():
+            return True
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        res = self._run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(self.sni_cert_file),
+                "-out",
+                str(self.sni_cert_file),
+                "-days",
+                "3650",
+                "-subj",
+                "/CN=fw-sni-peek",
+            ],
+            timeout=15,
+        )
+        if res.returncode == 0 and self.sni_cert_file.exists():
+            try:
+                os.chmod(self.sni_cert_file, 0o640)
+                import grp as _grp
+
+                proxy_gid = _grp.getgrnam("proxy").gr_gid
+                os.chown(self.sni_cert_file, -1, proxy_gid)
+            except Exception:
+                try:
+                    os.chmod(self.sni_cert_file, 0o644)
+                except OSError:
+                    pass
+            return True
+        return False
+
+    def _get_active_identities(self) -> list[dict[str, Any]]:
+        if self.access_control is None:
+            return []
+        fn = getattr(self.access_control, "get_active_identities", None)
+        if callable(fn):
+            try:
+                return list(fn())
+            except Exception:
+                return []
+        return []
 
     # --- Default Config & Persistence ---
 
@@ -265,6 +319,9 @@ class ProxyManager:
         return {
             "enabled": False,
             "port": 3128,
+            "transparent_mode": False,
+            "transparent_http_port": 3129,
+            "transparent_https_port": 3130,
             "require_auth": True,
             "auth_realm": "FW Proxy - Autenticacao Obrigatoria",
             "allowed_subnets": self._detect_local_subnets(),
@@ -365,7 +422,7 @@ class ProxyManager:
     # --- Squid Configuration Renderer ---
 
     def render_squid_config(self, cfg: dict[str, Any]) -> str:
-        """Render a complete, deterministic Squid config and materialize its domain list files."""
+        """Render a complete, deterministic Squid config (explicit + optional transparent HTTP/HTTPS SNI)."""
         self.lists_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.settings.data_dir, 0o755)
@@ -380,6 +437,9 @@ class ProxyManager:
                 pass
 
         port = int(cfg.get("port", 3128))
+        transparent_mode = bool(cfg.get("transparent_mode", False))
+        t_http_port = int(cfg.get("transparent_http_port", 3129))
+        t_https_port = int(cfg.get("transparent_https_port", 3130))
         require_auth = bool(cfg.get("require_auth", True))
         auth_realm = cfg.get("auth_realm", "FW Proxy - Autenticacao Obrigatoria")
         detected_nets = self._detect_local_subnets()
@@ -393,44 +453,102 @@ class ProxyManager:
         enabled_users = [u for u in users if u.get("enabled", True)]
 
         self._write_passwd_file(users)
+        if transparent_mode:
+            self._ensure_sni_cert()
+
+        # Resolve live client IP -> person/group identities (Portal sessions + MAC groups)
+        ips_by_user: dict[str, list[str]] = {}
+        ips_by_group: dict[str, list[str]] = {}
+        if transparent_mode:
+            for ident in self._get_active_identities():
+                ip = (ident.get("ip") or "").strip()
+                if not ip:
+                    continue
+                uname = (ident.get("username") or "").strip().lower()
+                gname = (ident.get("group") or "padrao").strip().lower()
+                if uname:
+                    ips_by_user.setdefault(uname, [])
+                    if ip not in ips_by_user[uname]:
+                        ips_by_user[uname].append(ip)
+                if gname:
+                    ips_by_group.setdefault(gname, [])
+                    if ip not in ips_by_group[gname]:
+                        ips_by_group[gname].append(ip)
 
         lines: list[str] = [
-            "# Gerado automaticamente pelo FW (Proxy Autenticado & Filtro Web)",
+            "# Gerado automaticamente pelo FW (Proxy Autenticado & Inspecao Transparente HTTP/HTTPS SNI)",
             "# Nao edite manualmente se gerenciar o proxy pelo painel web.",
             "",
             f"http_port 0.0.0.0:{port}",
-            "visible_hostname fw-proxy",
-            "forwarded_for delete",
-            "via off",
-            "cache deny all",
-            f"access_log daemon:{self.access_log_file} squid",
-            "",
-            "# Portas seguras",
-            "acl SSL_ports port 443",
-            "acl Safe_ports port 80",
-            "acl Safe_ports port 443",
-            "acl Safe_ports port 21",
-            "acl Safe_ports port 1025-65535",
-            "acl CONNECT method CONNECT",
-            "",
-            "# Redes locais autorizadas a usar o proxy",
         ]
+        if transparent_mode:
+            lines.extend(
+                [
+                    f"http_port 0.0.0.0:{t_http_port} intercept",
+                    f"https_port 0.0.0.0:{t_https_port} intercept ssl-bump tls-cert={self.sni_cert_file}",
+                    "host_verify_strict off",
+                ]
+            )
+        lines.extend(
+            [
+                "visible_hostname fw-proxy",
+                "forwarded_for delete",
+                "via off",
+                "cache deny all",
+            ]
+        )
+        if transparent_mode:
+            lines.extend(
+                [
+                    "logformat fw_sni %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt %ssl::bump_mode %ssl::>sni",
+                    f"access_log daemon:{self.access_log_file} fw_sni",
+                ]
+            )
+        else:
+            lines.append(f"access_log daemon:{self.access_log_file} squid")
+
+        lines.extend(
+            [
+                "",
+                "# Portas seguras",
+                "acl SSL_ports port 443",
+                "acl Safe_ports port 80",
+                "acl Safe_ports port 443",
+                "acl Safe_ports port 21",
+                "acl Safe_ports port 1025-65535",
+                "acl CONNECT method CONNECT",
+            ]
+        )
+        if transparent_mode:
+            lines.extend(
+                [
+                    f"acl http_intercept localport {t_http_port}",
+                    f"acl ssl_intercept localport {t_https_port}",
+                    "acl step1 at_step SslBump1",
+                ]
+            )
+        lines.extend(
+            [
+                "",
+                "# Redes locais autorizadas a usar o proxy",
+            ]
+        )
         for net in allowed_subnets:
             lines.append(f"acl localnet src {net}")
 
         if bypass_ips:
             lines.append("")
-            lines.append("# IPs liberados sem autenticacao (bypass)")
+            lines.append("# IPs liberados sem autenticacao/filtro (bypass)")
             for ip in bypass_ips:
                 lines.append(f"acl bypass_hosts src {ip}")
 
-        # Auth helper
+        # Auth helper (explicit proxy port 3128)
         ncsa_bin = _find_ncsa_auth_binary()
         if require_auth:
             lines.extend(
                 [
                     "",
-                    "# Autenticacao basica por login e senha",
+                    "# Autenticacao basica por login e senha (proxy explicito)",
                     f"auth_param basic program {ncsa_bin} {self.passwd_file}",
                     "auth_param basic children 5 startup=1 idle=1",
                     f"auth_param basic realm {auth_realm}",
@@ -451,10 +569,15 @@ class ProxyManager:
         lines.append("# Listas de Categorias e Dominios")
         if global_allow_path:
             lines.append(f'acl global_allowed dstdomain "{global_allow_path}"')
+            if transparent_mode:
+                lines.append(f'acl sni_global_allowed ssl::server_name "{global_allow_path}"')
         if global_block_path:
             lines.append(f'acl global_blocked dstdomain "{global_block_path}"')
+            if transparent_mode:
+                lines.append(f'acl sni_global_blocked ssl::server_name "{global_block_path}"')
 
         cat_acls: dict[str, str] = {}
+        cat_sni_acls: dict[str, str] = {}
         for cat_id, cat_data in categories.items():
             doms = cat_data.get("domains") or []
             p = self._write_domain_list_file(f"cat_{_safe_acl_id(cat_id)}.txt", doms)
@@ -462,77 +585,119 @@ class ProxyManager:
                 acl_name = f"cat_{_safe_acl_id(cat_id)}"
                 lines.append(f'acl {acl_name} dstdomain "{p}"')
                 cat_acls[cat_id] = acl_name
+                if transparent_mode:
+                    sni_name = f"sni_cat_{_safe_acl_id(cat_id)}"
+                    lines.append(f'acl {sni_name} ssl::server_name "{p}"')
+                    cat_sni_acls[cat_id] = sni_name
 
-        # Per-user ACLs (for users with custom rules)
+        # Per-user ACLs (explicit proxy_auth AND/OR transparent IP-based Portal identity)
         user_rule_blocks: list[str] = []
-        if require_auth:
-            for u in enabled_users:
-                uname = u["username"]
-                u_allow = u.get("allowed_domains") or []
-                u_block = u.get("blocked_domains") or []
-                if not u_allow and not u_block:
-                    continue
-                uid = _safe_acl_id(uname)
+        t_user_http_blocks: list[str] = []
+        t_user_sni_blocks: list[str] = []
+        for u in enabled_users:
+            uname = u["username"]
+            u_allow = u.get("allowed_domains") or []
+            u_block = u.get("blocked_domains") or []
+            if not u_allow and not u_block:
+                continue
+            trans_ips = ips_by_user.get(uname, []) if transparent_mode else []
+            need_explicit = require_auth
+            need_transparent = bool(trans_ips)
+            if not need_explicit and not need_transparent:
+                continue
+
+            uid = _safe_acl_id(uname)
+            if need_explicit:
                 lines.append(f"acl usr_{uid} proxy_auth {uname}")
-                if u_allow:
-                    p = self._write_domain_list_file(f"usr_{uid}_allow.txt", u_allow)
-                    if p:
-                        lines.append(f'acl usr_{uid}_allow dstdomain "{p}"')
+            if need_transparent:
+                lines.append(f"acl t_usr_{uid} src {' '.join(trans_ips)}")
+
+            if u_allow:
+                p = self._write_domain_list_file(f"usr_{uid}_allow.txt", u_allow)
+                if p:
+                    lines.append(f'acl usr_{uid}_allow dstdomain "{p}"')
+                    if need_explicit:
                         user_rule_blocks.append(f"http_access allow usr_{uid} usr_{uid}_allow")
-                if u_block:
-                    p = self._write_domain_list_file(f"usr_{uid}_block.txt", u_block)
-                    if p:
-                        lines.append(f'acl usr_{uid}_block dstdomain "{p}"')
+                    if need_transparent:
+                        lines.append(f'acl sni_usr_{uid}_allow ssl::server_name "{p}"')
+                        t_user_http_blocks.append(
+                            f"http_access allow http_intercept t_usr_{uid} usr_{uid}_allow"
+                        )
+                        t_user_sni_blocks.append(f"ssl_bump splice t_usr_{uid} sni_usr_{uid}_allow")
+            if u_block:
+                p = self._write_domain_list_file(f"usr_{uid}_block.txt", u_block)
+                if p:
+                    lines.append(f'acl usr_{uid}_block dstdomain "{p}"')
+                    if need_explicit:
                         user_rule_blocks.append(f"http_access deny usr_{uid} usr_{uid}_block")
+                    if need_transparent:
+                        lines.append(f'acl sni_usr_{uid}_block ssl::server_name "{p}"')
+                        t_user_http_blocks.append(
+                            f"http_access deny http_intercept t_usr_{uid} usr_{uid}_block"
+                        )
+                        t_user_sni_blocks.append(f"ssl_bump terminate t_usr_{uid} sni_usr_{uid}_block")
 
-        # Per-group ACLs
+        # Per-group ACLs (explicit proxy_auth AND/OR transparent IP-based Portal/MAC groups)
         group_rule_blocks: list[str] = []
-        if require_auth:
-            users_by_group: dict[str, list[str]] = {}
-            for u in enabled_users:
-                users_by_group.setdefault(u.get("group", "padrao"), []).append(u["username"])
+        t_group_http_blocks: list[str] = []
+        t_group_sni_blocks: list[str] = []
+        users_by_group: dict[str, list[str]] = {}
+        for u in enabled_users:
+            users_by_group.setdefault(u.get("group", "padrao"), []).append(u["username"])
 
-            for grp in groups:
-                gname = grp["name"]
-                members = users_by_group.get(gname, [])
-                if not members:
-                    continue
-                gid = _safe_acl_id(gname)
-                lines.append(f"acl grp_{gid} proxy_auth {' '.join(members)}")
+        for grp in groups:
+            gname = grp["name"]
+            explicit_members = users_by_group.get(gname, []) if require_auth else []
+            trans_ips = ips_by_group.get(gname, []) if transparent_mode else []
+            if not explicit_members and not trans_ips:
+                continue
 
-                time_acl = None
-                if grp.get("time_window"):
-                    time_acl = f"grp_{gid}_time"
-                    lines.append(f"acl {time_acl} time SMTWHFA {grp['time_window']}")
+            gid = _safe_acl_id(gname)
+            if explicit_members:
+                lines.append(f"acl grp_{gid} proxy_auth {' '.join(explicit_members)}")
+            if trans_ips:
+                lines.append(f"acl t_grp_{gid} src {' '.join(trans_ips)}")
 
-                g_allow_acl = None
-                g_allow_path = self._write_domain_list_file(
-                    f"grp_{gid}_allow.txt", grp.get("allowed_domains") or []
-                )
-                if g_allow_path:
-                    g_allow_acl = f"grp_{gid}_allow"
-                    lines.append(f'acl {g_allow_acl} dstdomain "{g_allow_path}"')
+            time_acl = None
+            if grp.get("time_window"):
+                time_acl = f"grp_{gid}_time"
+                lines.append(f"acl {time_acl} time SMTWHFA {grp['time_window']}")
 
-                g_block_acl = None
-                g_block_path = self._write_domain_list_file(
-                    f"grp_{gid}_block.txt", grp.get("blocked_domains") or []
-                )
-                if g_block_path:
-                    g_block_acl = f"grp_{gid}_block"
-                    lines.append(f'acl {g_block_acl} dstdomain "{g_block_path}"')
+            g_allow_acl = None
+            g_sni_allow_acl = None
+            g_allow_path = self._write_domain_list_file(
+                f"grp_{gid}_allow.txt", grp.get("allowed_domains") or []
+            )
+            if g_allow_path:
+                g_allow_acl = f"grp_{gid}_allow"
+                lines.append(f'acl {g_allow_acl} dstdomain "{g_allow_path}"')
+                if trans_ips:
+                    g_sni_allow_acl = f"sni_grp_{gid}_allow"
+                    lines.append(f'acl {g_sni_allow_acl} ssl::server_name "{g_allow_path}"')
 
-                # Emit ordered http_access rules for this group
+            g_block_acl = None
+            g_sni_block_acl = None
+            g_block_path = self._write_domain_list_file(
+                f"grp_{gid}_block.txt", grp.get("blocked_domains") or []
+            )
+            if g_block_path:
+                g_block_acl = f"grp_{gid}_block"
+                lines.append(f'acl {g_block_acl} dstdomain "{g_block_path}"')
+                if trans_ips:
+                    g_sni_block_acl = f"sni_grp_{gid}_block"
+                    lines.append(f'acl {g_sni_block_acl} ssl::server_name "{g_block_path}"')
+
+            # Explicit proxy rules for this group
+            if explicit_members:
                 group_rule_blocks.append(f"# Regras do grupo '{gname}' ({grp.get('policy')})")
                 if time_acl:
                     group_rule_blocks.append(f"http_access deny grp_{gid} !{time_acl}")
 
                 if grp.get("policy") == "deny_except_allowed":
-                    # Strict Whitelist mode: ONLY allowed domains pass; everything else denied
                     if g_allow_acl:
                         group_rule_blocks.append(f"http_access allow grp_{gid} {g_allow_acl}")
                     group_rule_blocks.append(f"http_access deny grp_{gid}")
                 else:
-                    # Blacklist mode: allow explicit group whitelist, deny group domains & categories, then allow group
                     if g_allow_acl:
                         group_rule_blocks.append(f"http_access allow grp_{gid} {g_allow_acl}")
                     if g_block_acl:
@@ -542,11 +707,56 @@ class ProxyManager:
                             group_rule_blocks.append(f"http_access deny grp_{gid} {cat_acls[cid]}")
                     group_rule_blocks.append(f"http_access allow grp_{gid}")
 
+            # Transparent HTTP + HTTPS SNI rules for this group (zero client config!)
+            if trans_ips:
+                t_group_http_blocks.append(f"# Transparente HTTP grupo '{gname}' ({grp.get('policy')})")
+                t_group_sni_blocks.append(f"# Transparente HTTPS SNI grupo '{gname}' ({grp.get('policy')})")
+                if time_acl:
+                    t_group_http_blocks.append(f"http_access deny http_intercept t_grp_{gid} !{time_acl}")
+                    t_group_sni_blocks.append(f"ssl_bump terminate t_grp_{gid} !{time_acl}")
+
+                if grp.get("policy") == "deny_except_allowed":
+                    if g_allow_acl:
+                        t_group_http_blocks.append(
+                            f"http_access allow http_intercept t_grp_{gid} {g_allow_acl}"
+                        )
+                    t_group_http_blocks.append(f"http_access deny http_intercept t_grp_{gid}")
+
+                    if g_sni_allow_acl:
+                        t_group_sni_blocks.append(f"ssl_bump splice t_grp_{gid} {g_sni_allow_acl}")
+                    t_group_sni_blocks.append(f"ssl_bump terminate t_grp_{gid}")
+                else:
+                    if g_allow_acl:
+                        t_group_http_blocks.append(
+                            f"http_access allow http_intercept t_grp_{gid} {g_allow_acl}"
+                        )
+                    if g_block_acl:
+                        t_group_http_blocks.append(
+                            f"http_access deny http_intercept t_grp_{gid} {g_block_acl}"
+                        )
+                    for cid in grp.get("blocked_categories") or []:
+                        if cid in cat_acls:
+                            t_group_http_blocks.append(
+                                f"http_access deny http_intercept t_grp_{gid} {cat_acls[cid]}"
+                            )
+                    t_group_http_blocks.append(f"http_access allow http_intercept t_grp_{gid}")
+
+                    if g_sni_allow_acl:
+                        t_group_sni_blocks.append(f"ssl_bump splice t_grp_{gid} {g_sni_allow_acl}")
+                    if g_sni_block_acl:
+                        t_group_sni_blocks.append(f"ssl_bump terminate t_grp_{gid} {g_sni_block_acl}")
+                    for cid in grp.get("blocked_categories") or []:
+                        if cid in cat_sni_acls:
+                            t_group_sni_blocks.append(
+                                f"ssl_bump terminate t_grp_{gid} {cat_sni_acls[cid]}"
+                            )
+                    t_group_sni_blocks.append(f"ssl_bump splice t_grp_{gid}")
+
         # Assemble http_access chain in exact priority order
         lines.extend(
             [
                 "",
-                "# Politicas de acesso (avaliadas em ordem)",
+                "# Politicas de acesso HTTP/Explicit (avaliadas em ordem)",
                 "http_access deny !Safe_ports",
                 "http_access deny CONNECT !SSL_ports",
                 "http_access allow localhost",
@@ -558,12 +768,35 @@ class ProxyManager:
         if global_allow_path:
             lines.append("http_access allow global_allowed")
 
+        if transparent_mode:
+            lines.extend(
+                [
+                    "",
+                    "# Fluxo Transparente (sem proxy configurado no Windows)",
+                    "# Porta HTTPS SNI avanca para ssl_bump peek/splice/terminate sem exigir Basic Auth",
+                    "http_access allow localnet ssl_intercept",
+                ]
+            )
+            if t_user_http_blocks:
+                lines.append("# Excecoes por pessoa (HTTP transparente)")
+                lines.extend(t_user_http_blocks)
+            if t_group_http_blocks:
+                lines.extend(t_group_http_blocks)
+            if global_block_path:
+                lines.append("http_access deny http_intercept global_blocked")
+            for cid in cfg.get("global_blocked_categories") or []:
+                if cid in cat_acls:
+                    lines.append(f"http_access deny http_intercept {cat_acls[cid]}")
+            lines.append("http_access allow localnet http_intercept")
+
         if require_auth:
+            lines.append("")
+            lines.append("# Fluxo Proxy Explicito (porta configurada com login e senha)")
             lines.append("http_access deny !authenticated")
 
         if user_rule_blocks:
             lines.append("")
-            lines.append("# Regras especificas por usuario")
+            lines.append("# Regras especificas por usuario (explicito)")
             lines.extend(user_rule_blocks)
 
         if group_rule_blocks:
@@ -584,12 +817,35 @@ class ProxyManager:
         else:
             lines.append("http_access allow localnet")
 
-        lines.extend(
-            [
-                "http_access deny all",
-                "",
-            ]
-        )
+        lines.append("http_access deny all")
+
+        # Assemble HTTPS SNI Peek-and-Splice chain (NO client certificate required!)
+        if transparent_mode:
+            lines.extend(
+                [
+                    "",
+                    "# Inspecao HTTPS transparente por SNI (Peek & Splice — sem certificado nos clientes)",
+                    "ssl_bump peek step1",
+                ]
+            )
+            if bypass_ips:
+                lines.append("ssl_bump splice bypass_hosts")
+            if global_allow_path:
+                lines.append("ssl_bump splice sni_global_allowed")
+            if t_user_sni_blocks:
+                lines.append("# Excecoes por pessoa (HTTPS SNI)")
+                lines.extend(t_user_sni_blocks)
+            if t_group_sni_blocks:
+                lines.extend(t_group_sni_blocks)
+            lines.append("# Bloqueios globais (HTTPS SNI)")
+            if global_block_path:
+                lines.append("ssl_bump terminate sni_global_blocked")
+            for cid in cfg.get("global_blocked_categories") or []:
+                if cid in cat_sni_acls:
+                    lines.append(f"ssl_bump terminate {cat_sni_acls[cid]}")
+            lines.append("ssl_bump splice all")
+
+        lines.append("")
         return "\n".join(lines)
 
     # --- Firewall Rules for Proxy (INPUT port allow + Optional Force Proxy blocking direct 80/443) ---
@@ -613,36 +869,94 @@ class ProxyManager:
             pass
         return list(dict.fromkeys(local_ifaces)), list(dict.fromkeys(wan_ifaces))
 
+    def _get_firewall_local_ips(self) -> list[str]:
+        ips: list[str] = []
+        try:
+            for iface in self.network.get_interfaces():
+                for cidr in iface.get("ipv4", []):
+                    try:
+                        addr = ipaddress.IPv4Interface(cidr).ip
+                        if not addr.is_loopback:
+                            ips.append(str(addr))
+                    except ValueError:
+                        pass
+            for p in self.zones.get_zones_status().get("ports", []):
+                cidr = (p.get("live_ipv4") or [None])[0] or p.get("address")
+                if cidr:
+                    try:
+                        ips.append(str(ipaddress.IPv4Interface(cidr).ip))
+                    except ValueError:
+                        pass
+            for v in self.vlans.list_status().get("vlans", []):
+                cidr = (v.get("live_ipv4") or [None])[0] or v.get("address")
+                if cidr:
+                    try:
+                        ips.append(str(ipaddress.IPv4Interface(cidr).ip))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+        return list(dict.fromkeys(ips))
+
+    def _reset_nat_chain(self, chain: str) -> None:
+        try:
+            self.firewall._exec_iptables("nat", ["-F", chain])
+        except IptablesError:
+            try:
+                self.firewall._exec_iptables("nat", ["-N", chain])
+            except IptablesError:
+                pass
+
+    def _remove_nat_chain(self, chain: str) -> None:
+        try:
+            self.firewall._exec_iptables("nat", ["-F", chain])
+            self.firewall._exec_iptables("nat", ["-X", chain])
+        except IptablesError:
+            pass
+
     def _sync_proxy_firewall_rules(self, cfg: dict[str, Any]) -> list[str]:
-        # Remove old proxy-managed rules first
-        data = self.firewall.list_table("filter")
-        for chain in data["chains"]:
-            if chain["name"] not in ("INPUT", "FORWARD"):
+        # Remove old proxy-managed rules in filter/{INPUT,FORWARD} and nat/PREROUTING first
+        for table, chains in (("filter", ("INPUT", "FORWARD")), ("nat", ("PREROUTING",))):
+            try:
+                data = self.firewall.list_table(table)
+            except IptablesError:
                 continue
-            nums = [
-                r["num"]
-                for r in chain["rules"]
-                if (r.get("comment") or "").startswith("fw-proxy-")
-            ]
-            for num in sorted(nums, reverse=True):
-                try:
-                    self.firewall._exec_iptables("filter", ["-D", chain["name"], str(num)])
-                except IptablesError:
-                    pass
+            for chain in data["chains"]:
+                if chain["name"] not in chains:
+                    continue
+                nums = [
+                    r["num"]
+                    for r in chain["rules"]
+                    if (r.get("comment") or "").startswith("fw-proxy-")
+                ]
+                for num in sorted(nums, reverse=True):
+                    try:
+                        self.firewall._exec_iptables(table, ["-D", chain["name"], str(num)])
+                    except IptablesError:
+                        pass
+
+        self._remove_nat_chain(CHAIN_PROXY_NAT)
+        self._remove_nat_chain(CHAIN_PROXY_REDIR)
 
         if not cfg.get("enabled"):
             return []
 
         executed: list[str] = []
         port = str(cfg.get("port", 3128))
+        transparent_mode = bool(cfg.get("transparent_mode", False))
+        t_http_port = str(cfg.get("transparent_http_port", 3129))
+        t_https_port = str(cfg.get("transparent_https_port", 3130))
         local_ifaces, wan_ifaces = self._get_local_and_wan_ifaces()
 
-        # 1. Allow proxy port AND WPAD/PAC web port in INPUT on local interfaces
+        # 1. Allow explicit proxy port, WPAD/PAC web port, and transparent intercept ports in INPUT
         if cfg.get("ensure_firewall_input", True):
             panel_port = str(self.settings.port)
-            ports_to_allow = [(port, "in")]
+            ports_to_allow: list[tuple[str, str]] = [(port, "in")]
             if panel_port != port:
                 ports_to_allow.append((panel_port, "wpad"))
+            if transparent_mode:
+                ports_to_allow.append((t_http_port, "thttp"))
+                ports_to_allow.append((t_https_port, "thttps"))
             if local_ifaces:
                 for iface in local_ifaces:
                     for pnum, kind in ports_to_allow:
@@ -685,9 +999,235 @@ class ProxyManager:
                     self.firewall._exec_iptables("filter", args)
                     executed.append(f"iptables -t filter {' '.join(args)}")
 
-        # 2. Optional Force Proxy: block direct HTTP/HTTPS (TCP 80,443 + UDP 443 QUIC) with instant REJECT
-        # so browsers do not hang 30s on TCP timeout and immediately use Proxy/WPAD!
-        if cfg.get("force_proxy_block_direct", False) and local_ifaces and wan_ifaces:
+        # 2. Transparent Mode (Zero-Config HTTP 80->3129 & HTTPS SNI 443->3130 + QUIC UDP/443 reject)
+        if transparent_mode and local_ifaces:
+            self._reset_nat_chain(CHAIN_PROXY_REDIR)
+            self._reset_nat_chain(CHAIN_PROXY_NAT)
+
+            for dport, target_port, lbl in (
+                ("80", t_http_port, "http"),
+                ("443", t_https_port, "https"),
+            ):
+                r_args = [
+                    "-A",
+                    CHAIN_PROXY_REDIR,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    dport,
+                    "-m",
+                    "comment",
+                    "--comment",
+                    f"fw-proxy-redir-{lbl}",
+                    "-j",
+                    "REDIRECT",
+                    "--to-ports",
+                    target_port,
+                ]
+                self.firewall._exec_iptables("nat", r_args)
+                executed.append(f"iptables -t nat {' '.join(r_args)}")
+
+            # Skip traffic addressed directly to the FW appliance itself
+            for lip in self._get_firewall_local_ips():
+                skip_self = [
+                    "-A",
+                    CHAIN_PROXY_NAT,
+                    "-d",
+                    lip,
+                    "-m",
+                    "comment",
+                    "--comment",
+                    f"fw-proxy-self-{lip}",
+                    "-j",
+                    "RETURN",
+                ]
+                self.firewall._exec_iptables("nat", skip_self)
+
+            # Skip explicit bypass_ips
+            for bip in cfg.get("bypass_ips") or []:
+                skip_bip = [
+                    "-A",
+                    CHAIN_PROXY_NAT,
+                    "-s",
+                    bip,
+                    "-m",
+                    "comment",
+                    "--comment",
+                    f"fw-proxy-natbyp-{bip}",
+                    "-j",
+                    "RETURN",
+                ]
+                self.firewall._exec_iptables("nat", skip_bip)
+
+            # If Access Control (MAC / Captive Portal) is enabled, ONLY intercept authorized clients!
+            # Unauthorized clients return to PREROUTING/FORWARD so they hit Captive Portal (80) or REJECT (443).
+            ac_enabled = False
+            ac_cfg: dict[str, Any] = {}
+            if self.access_control is not None:
+                try:
+                    ac_cfg = self.access_control.load_config()
+                    ac_enabled = bool(ac_cfg.get("enabled", False))
+                except Exception:
+                    ac_enabled = False
+
+            if ac_enabled:
+                arp_ip_by_mac: dict[str, str] = {}
+                if self.dhcp is not None:
+                    try:
+                        for n in self.dhcp.read_arp_neighbors():
+                            if n.get("mac") and n.get("ip"):
+                                arp_ip_by_mac[str(n["mac"]).lower()] = n["ip"]
+                        for l in self.dhcp.read_leases():
+                            if l.get("mac") and l.get("ip"):
+                                arp_ip_by_mac.setdefault(str(l["mac"]).lower(), l["ip"])
+                    except Exception:
+                        pass
+
+                for m in ac_cfg.get("allowed_macs") or []:
+                    if not m.get("enabled", True):
+                        continue
+                    mac = m["mac"]
+                    fb_ip = arp_ip_by_mac.get(mac) or m.get("ip_hint") or ""
+                    mac_rule = [
+                        "-A",
+                        CHAIN_PROXY_NAT,
+                        "-m",
+                        "mac",
+                        "--mac-source",
+                        mac,
+                        "-m",
+                        "comment",
+                        "--comment",
+                        f"fw-proxy-acmac-{mac}",
+                        "-j",
+                        CHAIN_PROXY_REDIR,
+                    ]
+                    try:
+                        self.firewall._exec_iptables("nat", mac_rule)
+                        executed.append(f"iptables -t nat {' '.join(mac_rule)}")
+                    except IptablesError:
+                        if fb_ip:
+                            fb_rule = [
+                                "-A",
+                                CHAIN_PROXY_NAT,
+                                "-s",
+                                fb_ip,
+                                "-m",
+                                "comment",
+                                "--comment",
+                                f"fw-proxy-acmacip-{mac}",
+                                "-j",
+                                CHAIN_PROXY_REDIR,
+                            ]
+                            self.firewall._exec_iptables("nat", fb_rule)
+                            executed.append(f"iptables -t nat {' '.join(fb_rule)}")
+
+                if ac_cfg.get("mode", "mac_and_portal") == "mac_and_portal":
+                    for s in ac_cfg.get("sessions") or []:
+                        sip = s.get("ip")
+                        if not sip:
+                            continue
+                        sess_rule = [
+                            "-A",
+                            CHAIN_PROXY_NAT,
+                            "-s",
+                            sip,
+                            "-m",
+                            "comment",
+                            "--comment",
+                            f"fw-proxy-acsess-{sip}",
+                            "-j",
+                            CHAIN_PROXY_REDIR,
+                        ]
+                        self.firewall._exec_iptables("nat", sess_rule)
+                        executed.append(f"iptables -t nat {' '.join(sess_rule)}")
+            else:
+                # Access Control disabled -> transparently inspect all LAN/VLAN TCP 80 & 443
+                all_redir = [
+                    "-A",
+                    CHAIN_PROXY_NAT,
+                    "-m",
+                    "comment",
+                    "--comment",
+                    "fw-proxy-redir-all",
+                    "-j",
+                    CHAIN_PROXY_REDIR,
+                ]
+                self.firewall._exec_iptables("nat", all_redir)
+                executed.append(f"iptables -t nat {' '.join(all_redir)}")
+
+            # APPEND (-A) to nat/PREROUTING so FW_PORTAL_NAT (inserted at position 1) ALWAYS runs first!
+            for lif in local_ifaces:
+                for dport, lbl in (("80", "http"), ("443", "https")):
+                    j_nat = [
+                        "-A",
+                        "PREROUTING",
+                        "-i",
+                        lif,
+                        "-p",
+                        "tcp",
+                        "--dport",
+                        dport,
+                        "-m",
+                        "comment",
+                        "--comment",
+                        f"fw-proxy-nat-{lbl}-{lif}",
+                        "-j",
+                        CHAIN_PROXY_NAT,
+                    ]
+                    self.firewall._exec_iptables("nat", j_nat)
+                    executed.append(f"iptables -t nat {' '.join(j_nat)}")
+
+            # Block UDP 443 (HTTP/3 QUIC) so Chrome/Edge/Firefox cleanly fall back to TCP 443 TLS with SNI
+            if wan_ifaces:
+                for lif in local_ifaces:
+                    for wif in wan_ifaces:
+                        quic_args = [
+                            "-I",
+                            "FORWARD",
+                            "1",
+                            "-i",
+                            lif,
+                            "-o",
+                            wif,
+                            "-p",
+                            "udp",
+                            "--dport",
+                            "443",
+                            "-m",
+                            "comment",
+                            "--comment",
+                            f"fw-proxy-sni-quic-{lif}-{wif}",
+                            "-j",
+                            "REJECT",
+                            "--reject-with",
+                            "icmp-port-unreachable",
+                        ]
+                        self.firewall._exec_iptables("filter", quic_args)
+                        executed.append(f"iptables -t filter {' '.join(quic_args)}")
+                for bip in cfg.get("bypass_ips") or []:
+                    byp_quic = [
+                        "-I",
+                        "FORWARD",
+                        "1",
+                        "-s",
+                        bip,
+                        "-p",
+                        "udp",
+                        "--dport",
+                        "443",
+                        "-m",
+                        "comment",
+                        "--comment",
+                        f"fw-proxy-bypass-quic-{bip}",
+                        "-j",
+                        "ACCEPT",
+                    ]
+                    self.firewall._exec_iptables("filter", byp_quic)
+                    executed.append(f"iptables -t filter {' '.join(byp_quic)}")
+
+        # 3. Optional Force Explicit Proxy (only when Transparent Mode is OFF)
+        elif cfg.get("force_proxy_block_direct", False) and local_ifaces and wan_ifaces:
             for lif in local_ifaces:
                 for wif in wan_ifaces:
                     tcp_rej_args = [
@@ -791,7 +1331,11 @@ class ProxyManager:
     def _get_squid_status(self) -> dict[str, Any]:
         res = self._run(["squid", "-v"])
         installed = res.returncode == 0
-        version = res.stdout.splitlines()[0].strip() if installed and res.stdout else "não instalado"
+        stdout_all = res.stdout or ""
+        version = stdout_all.splitlines()[0].strip() if installed and stdout_all else "não instalado"
+        openssl_sni_supported = bool(
+            installed and ("--with-openssl" in stdout_all or "--enable-ssl-crtd" in stdout_all)
+        )
         active = False
         if Path("/run/systemd/system").is_dir():
             st = self._run(["systemctl", "is-active", "squid"])
@@ -804,10 +1348,21 @@ class ProxyManager:
             "active": active,
             "version": version,
             "ncsa_auth_available": Path(_find_ncsa_auth_binary()).exists(),
+            "openssl_sni_supported": openssl_sni_supported,
+            "sni_cert_ready": self.sni_cert_file.exists(),
         }
 
     def _apply_squid(self, cfg: dict[str, Any]) -> dict[str, Any]:
         notes: list[str] = []
+
+        if cfg.get("enabled") and cfg.get("transparent_mode"):
+            svc = self._get_squid_status()
+            if svc.get("installed") and not svc.get("openssl_sni_supported"):
+                raise ProxyError(
+                    "Modo Transparente HTTPS SNI requer o pacote 'squid-openssl'. "
+                    "Execute 'git pull origin main && sudo bash install.sh' no Debian para atualizar o Squid."
+                )
+
         fw_cmds = self._sync_proxy_firewall_rules(cfg)
 
         if not cfg.get("enabled"):
@@ -831,14 +1386,12 @@ class ProxyManager:
         check = self._run(["squid", "-k", "parse", "-f", str(self.squid_conf_file)], timeout=12)
         if check.returncode != 0:
             err = (check.stderr or check.stdout or "Erro de sintaxe no Squid").strip()
-            # Keep only most relevant lines
             tail = "\n".join(err.splitlines()[-8:])
             raise ProxyError(f"Falha na validação do Squid: {tail}")
         notes.append(f"Configuração Squid validada em {self.squid_conf_file}.")
 
         if Path("/run/systemd/system").is_dir():
             self._run(["systemctl", "enable", "squid"])
-            # Reload if running, else restart
             st = self._run(["systemctl", "is-active", "squid"])
             action = "reload" if st.returncode == 0 else "restart"
             svc_res = self._run(["systemctl", action, "squid"], timeout=20)
@@ -853,6 +1406,14 @@ class ProxyManager:
             notes.append("Configuração validada (systemd indisponível neste ambiente).")
 
         return {"notes": notes, "firewall_commands": fw_cmds}
+
+    def sync_transparent_identities(self) -> Optional[dict[str, Any]]:
+        """Re-render and hot-reload Squid + NAT rules when Portal logins or MAC groups change."""
+        with self._lock:
+            cfg = self.load_config()
+            if not cfg.get("enabled") or not cfg.get("transparent_mode"):
+                return None
+            return self._apply_squid(cfg)
 
     # --- Public API ---
 
@@ -873,10 +1434,15 @@ class ProxyManager:
 
     def get_status(self) -> dict[str, Any]:
         cfg = self.load_config()
+        identities = self._get_active_identities()
         return {
             "service": self._get_squid_status(),
             "enabled": bool(cfg.get("enabled", False)),
             "port": int(cfg.get("port", 3128)),
+            "transparent_mode": bool(cfg.get("transparent_mode", False)),
+            "transparent_http_port": int(cfg.get("transparent_http_port", 3129)),
+            "transparent_https_port": int(cfg.get("transparent_https_port", 3130)),
+            "active_identities_count": len(identities),
             "require_auth": bool(cfg.get("require_auth", True)),
             "auth_realm": cfg.get("auth_realm", ""),
             "allowed_subnets": cfg.get("allowed_subnets") or self._detect_local_subnets(),
@@ -897,6 +1463,9 @@ class ProxyManager:
             cfg = self.load_config()
             cfg["enabled"] = req.enabled
             cfg["port"] = req.port
+            cfg["transparent_mode"] = req.transparent_mode
+            cfg["transparent_http_port"] = req.transparent_http_port
+            cfg["transparent_https_port"] = req.transparent_https_port
             cfg["require_auth"] = req.require_auth
             cfg["auth_realm"] = req.auth_realm
             cfg["allowed_subnets"] = req.allowed_subnets or self._detect_local_subnets()
@@ -921,7 +1490,11 @@ class ProxyManager:
                 except Exception as exc:
                     notes.append(f"Aviso WPAD/DHCP: {exc}")
 
-            if req.enabled and req.require_auth:
+            if req.enabled and req.transparent_mode:
+                notes.append(
+                    f"Modo Transparente ativo: HTTP :{req.transparent_http_port} + HTTPS SNI :{req.transparent_https_port} (sem configurar proxy no Windows)."
+                )
+            elif req.enabled and req.require_auth:
                 active_users = [u for u in (cfg.get("users") or []) if u.get("enabled", True)]
                 if not active_users:
                     notes.append(
@@ -932,7 +1505,7 @@ class ProxyManager:
             self.firewall.log_audit(
                 actor,
                 "proxy_update_settings",
-                f"enabled={req.enabled} port={req.port} auth={req.require_auth} force_block={req.force_proxy_block_direct} wpad={req.wpad_dhcp_enabled}",
+                f"enabled={req.enabled} port={req.port} transparent={req.transparent_mode} auth={req.require_auth} force_block={req.force_proxy_block_direct} wpad={req.wpad_dhcp_enabled}",
             )
             return {"saved": True, **apply_res, "status": self.get_status()}
 
@@ -997,6 +1570,18 @@ class ProxyManager:
                 raise ProxyError(
                     f"Grupo '{cleaned}' está em uso pelos usuários: {', '.join(in_use)}. Mova-os antes de excluir."
                 )
+            if self.access_control is not None:
+                try:
+                    macs = self.access_control.load_config().get("allowed_macs") or []
+                    macs_in_use = [m["mac"] for m in macs if (m.get("group") or "padrao") == cleaned]
+                    if macs_in_use:
+                        raise ProxyError(
+                            f"Grupo '{cleaned}' está vinculado aos MACs: {', '.join(macs_in_use)}. Altere-os antes de excluir."
+                        )
+                except ProxyError:
+                    raise
+                except Exception:
+                    pass
             cfg["groups"] = [g for g in groups if g["name"] != cleaned]
             self.save_config(cfg)
             if cfg.get("enabled"):
@@ -1101,7 +1686,7 @@ class ProxyManager:
 
     def render_pac_file(self, host_header: str, *, respect_enabled: bool = False) -> str:
         cfg = self.load_config()
-        if respect_enabled and not cfg.get("enabled", False):
+        if respect_enabled and (not cfg.get("enabled", False) or cfg.get("transparent_mode", False)):
             return 'function FindProxyForURL(url, host) {\n  return "DIRECT";\n}\n'
         port = int(cfg.get("port", 3128))
         proxy_host = host_header.split(":", 1)[0] or "10.10.20.1"
@@ -1138,11 +1723,12 @@ class ProxyManager:
         return "127.0.0.1"
 
     def test_proxy(self) -> dict[str, Any]:
-        """Probe the running Squid proxy on a LAN IP to verify HTTP 407 auth popup readiness."""
+        """Probe the running Squid proxy on a LAN IP to verify explicit 407 / transparent SNI readiness."""
         cfg = self.load_config()
         svc = self._get_squid_status()
         port = int(cfg.get("port", 3128))
         enabled = bool(cfg.get("enabled", False))
+        transparent_mode = bool(cfg.get("transparent_mode", False))
         require_auth = bool(cfg.get("require_auth", True))
         active_users = [u for u in (cfg.get("users") or []) if u.get("enabled", True)]
         passwd_ok = self.passwd_file.exists() and os.access(self.passwd_file, os.R_OK)
@@ -1189,7 +1775,9 @@ class ProxyManager:
             issues.append("O Proxy está desativado nas configurações.")
         if enabled and not svc.get("active"):
             issues.append("O serviço 'squid' não está ativo no systemd.")
-        if require_auth and not active_users:
+        if enabled and transparent_mode and not svc.get("openssl_sni_supported"):
+            issues.append("Modo Transparente HTTPS SNI requer 'squid-openssl' (rode 'bash install.sh').")
+        if require_auth and not active_users and not transparent_mode:
             issues.append("Nenhum usuário ativo cadastrado na aba 'Usuários'.")
         if require_auth and not passwd_ok:
             issues.append(f"Arquivo de senhas {self.passwd_file} ausente ou ilegível.")
@@ -1203,8 +1791,10 @@ class ProxyManager:
             issues.append(f"Resposta inesperada do Squid: {status_line or 'sem resposta'}.")
 
         return {
-            "ok": popup_ready and (not require_auth or len(active_users) > 0),
+            "ok": popup_ready and (transparent_mode or not require_auth or len(active_users) > 0),
             "popup_ready": popup_ready,
+            "transparent_mode": transparent_mode,
+            "openssl_sni_supported": bool(svc.get("openssl_sni_supported")),
             "probe_target": f"{probe_ip}:{port}",
             "http_status": http_status,
             "status_line": status_line,
@@ -1224,6 +1814,16 @@ class ProxyManager:
         except OSError:
             return {"available": False, "entries": []}
 
+        # Map live IP -> identity & username -> group so transparent SNI logs display real person & group
+        ident_by_ip: dict[str, dict[str, Any]] = {
+            ident["ip"]: ident for ident in self._get_active_identities() if ident.get("ip")
+        }
+        group_by_user: dict[str, str] = {
+            u["username"]: u.get("group", "padrao")
+            for u in (self.load_config().get("users") or [])
+            if u.get("username")
+        }
+
         entries: list[dict[str, Any]] = []
         for line in reversed(raw_lines[-limit:]):
             parts = line.split()
@@ -1239,17 +1839,44 @@ class ProxyManager:
             method = parts[5]
             url = parts[6]
             username = "" if parts[7] == "-" else parts[7]
-            denied = "DENIED" in result_status or result_status.endswith("/403")
+
+            # Optional fw_sni trailing fields: ... %Sh/%<a %mt %ssl::bump_mode %ssl::>sni
+            bump_mode = parts[10] if len(parts) >= 12 and parts[10] != "-" else ""
+            sni_host = parts[11] if len(parts) >= 12 and parts[11] != "-" else ""
+
+            if sni_host:
+                url = sni_host
+                method = "HTTPS/SNI"
+
+            group = ""
+            if username:
+                group = group_by_user.get(username, "")
+            elif client_ip in ident_by_ip:
+                ident = ident_by_ip[client_ip]
+                group = ident.get("group") or ""
+                if ident.get("username"):
+                    username = ident["username"]
+                else:
+                    username = f"{ident.get('label') or client_ip} [MAC]"
+
+            denied = (
+                "DENIED" in result_status
+                or result_status.endswith("/403")
+                or bump_mode == "terminate"
+            )
             auth_req = result_status.endswith("/407")
             entries.append(
                 {
                     "timestamp": ts,
                     "client_ip": client_ip,
-                    "result": result_status,
+                    "result": f"{result_status} ({bump_mode})" if bump_mode else result_status,
                     "bytes": size,
                     "method": method,
                     "url": url,
+                    "sni": sni_host,
+                    "bump_mode": bump_mode,
                     "username": username or "—",
+                    "group": group or "global",
                     "action": "DENIED" if denied else "AUTH" if auth_req else "ALLOWED",
                 }
             )
